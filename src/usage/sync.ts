@@ -1,21 +1,17 @@
 import { lstatSync, renameSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { join } from 'node:path';
 import { emailPattern } from '../browser/account.ts';
 import { inspectProfile, inspectProfiles, type Inspection } from '../browser/inspect.ts';
 import { assertDedicatedDirectory, assertIdentity, listProfiles, type Profile } from '../browser/profiles.ts';
 import { acquirePathLock } from '../storage/lock.ts';
-import { readLedger, writeLedger } from './ledger.ts';
+import { readLedger, resolveLedgerPath, writeLedger } from './ledger.ts';
 
 export interface SyncResult extends Inspection { profile: Profile; updated: boolean; renamed: boolean }
 
 export async function syncUsage(root: string, ledgerPath: string, profileName?: string,
   inspect: (profile: Profile) => Promise<Inspection> = inspectProfile): Promise<SyncResult[]> {
   assertDedicatedDirectory(root, true);
-  const ledgerFile = resolve(ledgerPath);
-  const difference = relative(root.toLowerCase(), ledgerFile.toLowerCase());
-  if (difference === '' || (difference !== '..' && !difference.startsWith('..' + sep) && !isAbsolute(difference))) {
-    throw new Error('The ledger must be outside the browser profile collection.');
-  }
+  const ledgerFile = resolveLedgerPath(root, ledgerPath);
   readLedger(ledgerFile);
   const releases: (() => Promise<void>)[] = [];
   try {

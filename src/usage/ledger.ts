@@ -1,13 +1,34 @@
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { parse } from 'csv-parse/sync';
 import { stringify } from 'csv-stringify/sync';
 import { emailPattern } from '../browser/account.ts';
-import { assertProfileDirectory } from '../browser/profiles.ts';
+import { assertProfileDirectory, containsPath, listProfiles, type Profile } from '../browser/profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
 
 export interface LedgerRow { kind: string; value: string; state: string }
 export interface Ledger { contents: string; rows: LedgerRow[] }
 const columns = ['kind', 'value', 'state'];
+
+export function resolveLedgerPath(root: string, ledgerPath: string): string {
+  const ledgerFile = resolve(ledgerPath);
+  if (containsPath(root, ledgerFile)) {
+    throw new Error('The ledger must be outside the browser profile collection.');
+  }
+  return ledgerFile;
+}
+
+export function findPlusProfile(root: string, ledgerPath: string): Profile {
+  const profiles = listProfiles(root);
+  const ledger = readLedger(resolveLedgerPath(root, ledgerPath));
+  if (!profiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
+  const byName = new Map(profiles.map(profile => [profile.name.toLowerCase(), profile]));
+  for (const row of ledger.rows) {
+    if (row.kind !== 'email' || row.state !== 'plus') continue;
+    const profile = byName.get(row.value.toLowerCase());
+    if (profile) return profile;
+  }
+  throw new Error('No local Plus profile found in the ledger. Run chatgpt-cli profiles sync ACCOUNTS.csv to update profiles and plans.');
+}
 
 export function readLedger(path: string): Ledger {
   assertProfileDirectory(dirname(path), true);

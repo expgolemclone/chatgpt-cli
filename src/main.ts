@@ -49,7 +49,7 @@ const commands: Record<string, Command> = {
     },
   },
   open: {
-    description: 'Open your profiles at ChatGPT Usage in Edge.',
+    description: 'Open your profiles at ChatGPT Usage in Edge, or open one Plus profile.',
     options: { profile: flags.profile },
     async run(root, { profile: name }) {
       const profiles = listProfiles(root, name);
@@ -58,6 +58,19 @@ const commands: Record<string, Command> = {
         await openProfile(profile, 'https://chatgpt.com/#settings/Usage');
         console.log(`Opened ${profile.name}.`);
       }
+    },
+    subcommands: {
+      plus: {
+        description: 'Open one local Plus profile listed in a private CSV at ChatGPT in Edge.',
+        args: ['ACCOUNTS.csv'],
+        notes: 'Use an existing CSV with kind,value,state columns. Opens the first matching local Plus profile in CSV order.',
+        async run(root, _values, [ledger]) {
+          const { findPlusProfile } = await import('./usage/ledger.ts');
+          const profile = findPlusProfile(root, ledger!);
+          await openProfile(profile, 'https://chatgpt.com/');
+          console.log(`Opened ${profile.name}.`);
+        },
+      },
     },
   },
   profiles: {
@@ -180,7 +193,7 @@ async function main([first, ...args]: string[]): Promise<void> {
   const operation = args[0];
   if (command.subcommands && operation && !operation.startsWith('-')) {
     if (!Object.hasOwn(command.subcommands, operation)) {
-      throw new Error(`Unknown profiles command: ${operation}. Run chatgpt-cli profiles --help.`);
+      throw new Error(`Unknown ${name} command: ${operation}. Run chatgpt-cli ${name} --help.`);
     }
     command = command.subcommands[operation]!;
     name += ' ' + operation;

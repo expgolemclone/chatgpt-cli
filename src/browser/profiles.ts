@@ -6,7 +6,7 @@ import { readRegularFile } from '../storage/files.ts';
 export interface Profile { name: string; path: string; id: string }
 const identityFile = '.gpt-usage-id';
 const samePath = (a: string, b: string) => normalize(a).toLowerCase() === normalize(b).toLowerCase();
-const contains = (parent: string, child: string) => {
+export const containsPath = (parent: string, child: string) => {
   const difference = relative(parent.toLowerCase(), child.toLowerCase());
   return difference === '' || (difference !== '..' && !difference.startsWith(`..${sep}`) && !isAbsolute(difference));
 };
@@ -26,7 +26,7 @@ export function profileRoot(): string {
 export function assertDedicatedDirectory(path: string, required: boolean): void {
   if (!absolute(path)) throw new Error('Dedicated profile directories must be absolute.');
   const normalEdge = join(localAppData(), 'Microsoft', 'Edge', 'User Data');
-  if (contains(normalEdge, path) || contains(path, normalEdge)) {
+  if (containsPath(normalEdge, path) || containsPath(path, normalEdge)) {
     throw new Error('Normal Edge user data and its parent directories cannot be used for automation.');
   }
   assertProfileDirectory(path, required);

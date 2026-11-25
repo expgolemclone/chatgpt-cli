@@ -39,14 +39,18 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.match(send.stdout, /five consecutive Cloudflare challenge responses/);
       assert.match(send.stdout, /cool down for 30 minutes/);
       assert.doesNotMatch(send.stdout, /--apply|--reference/);
+      assert.match(run('open', '--help').stdout, /Commands:[\s\S]*plus/);
+      assert.match(run('open', 'plus', '-h').stdout, /ACCOUNTS\.csv[\s\S]*CSV order/);
       assert.match(run('profiles', '--help').stdout, /Commands:[\s\S]*check[\s\S]*sync[\s\S]*prune/);
       assert.match(run('profiles', 'prune', '-h').stdout, /--apply[\s\S]*five-minute inspection cooldown/);
       assert.equal(existsSync(localAppData), false);
     });
 
     await t.test('an empty collection is read-only and never falls back to legacy profiles', () => {
+      const ledger = join(temporary, 'empty-ledger.csv');
+      writeFileSync(ledger, 'kind,value,state\nemail,plus@example.test,plus\n');
       assert.match(run('profiles').stdout, /No dedicated profiles/);
-      for (const args of [['send'], ['send', '--dry-run']]) {
+      for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus', ledger]]) {
         const result = run(...args);
         assert.equal(result.status, 1, result.stdout + result.stderr);
         assert.match(result.stderr, /Run chatgpt-cli login/);
@@ -58,12 +62,15 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.equal(readFileSync(join(legacy.path, '.gpt-usage-id'), 'utf8'), legacy.id);
       assert.equal(existsSync(root), false);
       rmSync(localAppData, { recursive: true });
+      rmSync(ledger);
     });
 
     await t.test('invalid commands, obsolete flags and unknown names never create state', () => {
       for (const args of [
         ['unknown'], ['constructor'], ['send', 'extra'], ['send', '--questions=1'],
         ['send', '--apply'], ['send', '--profile-root', root], ['open', '--dry-run'],
+        ['open', 'toString'], ['open', 'plus'], ['open', 'plus', ' '],
+        ['open', 'plus', 'a.csv', 'extra'], ['open', 'plus', 'a.csv', '--profile', 'one'],
         ['profiles', 'toString'], ['profiles', 'check'], ['profiles', 'check', '--profile', ' '],
         ['profiles', 'sync'], ['profiles', 'prune', '--profile', 'one'], ['profiles', 'prune', '--dry-run'],
         ['login', '--profile', 'one', '--profile', 'two'], ['login', '--profile', 'missing'],
