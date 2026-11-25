@@ -7,7 +7,7 @@ import type { Browser, BrowserContext } from 'playwright';
 import { assertIdentity, type Profile } from './profiles.ts';
 import { readRegularFile } from '../storage/files.ts';
 
-const edgeArguments = ['--no-first-run', '--no-default-browser-check', '--disable-sync',
+const edgeArguments = ['--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode',
   '--disable-features=msImplicitSignin,msEnableWebToBrowserSignIn,msEnableAADWebToBrowserSignIn,msSeamlessWebToBrowserSignIn,msEdgeOnRampImport,msEdgeFRESpartanImportAllowed,msEdgeContinuousMigrationUser'];
 
 export function edgeExecutable(): string {

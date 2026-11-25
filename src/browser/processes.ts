@@ -94,7 +94,7 @@ export async function terminateProfiles(profiles: Profile[]): Promise<{ profile:
   if (!profiles.length) return [];
   for (const profile of profiles) assertIdentity(profile);
   const terminated: { profile: Profile; pid: number }[] = [];
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 30_000;
   for (;;) {
     const targets: { profile: Profile; pid: number; handle: number | bigint }[] = [];
     try {

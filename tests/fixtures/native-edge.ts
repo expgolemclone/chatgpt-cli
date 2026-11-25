@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { terminateProfiles } from '../../src/browser/processes.ts';
-import type { Profile } from '../../src/browser/profiles.ts';
+import { containsPath, type Profile } from '../../src/browser/profiles.ts';
 
 export const manualPreload = `
   import assert from 'node:assert/strict';
@@ -29,7 +31,7 @@ export const manualPreload = `
 `;
 
 export async function closeWindow(pid: number): Promise<void> {
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + 30_000;
   let lastSignal = 0;
   while (Date.now() < deadline) {
     try { process.kill(pid, 0); } catch { return; }
@@ -44,8 +46,39 @@ export async function closeWindow(pid: number): Promise<void> {
   throw new Error('Disposable ordinary Edge window did not close.');
 }
 
+function terminateDisposableStartupBoost(temporary: string): void {
+  const root = resolve(temporary);
+  const realEdge = join(resolve(process.env.LOCALAPPDATA!), 'Microsoft', 'Edge', 'User Data');
+  if (containsPath(root, realEdge) || containsPath(realEdge, root)) return;
+  const hasFakeUserData = existsSync(root) && readdirSync(root, { withFileTypes: true }).some(entry =>
+    entry.isDirectory() && existsSync(join(root, entry.name, 'Microsoft', 'Edge', 'User Data')));
+  if (!hasFakeUserData) return;
+  // Closing a disposable Edge window with an overridden LOCALAPPDATA can leave Edge Startup Boost
+  // (--no-startup-window) holding files under the fixture's temporary User Data directory.
+  const script = `
+    $root = [IO.Path]::GetFullPath($env:FIXTURE_TEMP_ROOT).TrimEnd('\\') + '\\'
+    $all = @(Get-CimInstance Win32_Process -Filter "Name = 'msedge.exe'")
+    $byPid = @{}; foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p }
+    foreach ($p in $all) {
+      if ($p.CommandLine -and $p.CommandLine.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $parent = $byPid[[int]$p.ParentProcessId]
+        if ($parent -and $parent.CommandLine -and $parent.CommandLine -match '--no-startup-window') {
+          & taskkill.exe /PID $parent.ProcessId /T /F *> $null
+        } else {
+          & taskkill.exe /PID $p.ProcessId /F *> $null
+        }
+      }
+    }
+    exit 0
+  `;
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    stdio: 'ignore', windowsHide: true, env: { ...process.env, FIXTURE_TEMP_ROOT: root },
+  });
+}
+
 /** A detached launcher's exit does not mean every process using the disposable profile has exited. */
 export async function removeNativeFixture(temporary: string, profiles: Profile[]): Promise<void> {
   await terminateProfiles(profiles);
+  terminateDisposableStartupBoost(temporary);
   await rm(temporary, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
 }
