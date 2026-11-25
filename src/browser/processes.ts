@@ -104,20 +104,26 @@ export async function terminateProfiles(profiles: Profile[]): Promise<{ profile:
         targets.push({ profile, pid, handle: owned });
       }
       if (!targets.length) return terminated;
+      if (Date.now() >= deadline) throw new Error('Selected Edge profiles did not exit; no prompts will be sent.');
       // Finish selection before terminating anything, so discovery/permission errors cannot partially kill the batch.
+      // A child process already tearing down via its parent browser job can return ERROR_ACCESS_DENIED before its handle signals.
+      const failed: typeof targets = [];
       for (const target of targets) {
         if (wait(target.handle, 0) !== 0 && !terminate(target.handle, 1) && wait(target.handle, 0) !== 0) {
-          throw new Error('Selected Edge profile could not be terminated; no prompts will be sent.');
+          failed.push(target);
         }
       }
       while (targets.some(target => wait(target.handle, 0) !== 0)) {
-        if (Date.now() >= deadline) throw new Error('Selected Edge profiles did not exit; no prompts will be sent.');
+        if (Date.now() >= deadline) {
+          throw new Error(failed.some(target => wait(target.handle, 0) !== 0)
+            ? 'Selected Edge profile could not be terminated; no prompts will be sent.'
+            : 'Selected Edge profiles did not exit; no prompts will be sent.');
+        }
         await setTimeout(100);
       }
       terminated.push(...targets.map(({ profile, pid }) => ({ profile, pid })));
     } finally {
       for (const target of targets) close(target.handle);
     }
-    if (Date.now() >= deadline) throw new Error('Selected Edge profiles did not exit; no prompts will be sent.');
   }
 }
