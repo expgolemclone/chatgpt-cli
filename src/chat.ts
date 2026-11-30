@@ -172,7 +172,17 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
         .filter({ visible: true }).first();
       await waitUntil(async () => await send.isVisible() && await send.isEnabled(), readyTimeoutMs, 'Send control');
       await options.beforeSend?.();
-      await guard();
+      try {
+        // A native account check may start after readiness. Wait for its existing response,
+        // never issue another request or submit while its plan is unconfirmed.
+        await waitUntil(async () => hasRequiredPlan() || account.plan?.settled === true,
+          readyTimeoutMs, 'Required account plan');
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('Required account plan timed out')) {
+          throw new ProfileNotReadyError('Required account plan is no longer confirmed; no message will be sent.', { cause: error });
+        }
+        throw error;
+      }
       if ((await composerText(composer)).replaceAll('\r\n', '\n') !== filledText.replaceAll('\r\n', '\n')) {
         throw new ProfileNotReadyError('Composer changed before sending; no message will be sent.');
       }

@@ -309,7 +309,7 @@ test('chat flow uses only a disposable profile and a local HTTP fixture', async 
       assert.equal(planRequests, 2);
     });
     await t.test('a paid or unconfirmed plan after filling stops before clicking Send', async () => {
-      for (const value of ['plan-plus', 'plan-unauthorized', 'plan-invalid', 'plan-pending']) {
+      for (const value of ['plan-plus', 'plan-unauthorized', 'plan-invalid']) {
         mode = 'normal'; sent.length = 0;
         const events: string[] = [];
         await assert.rejects(runChat(page, [prompt], {
@@ -323,6 +323,25 @@ test('chat flow uses only a disposable profile and a local HTTP fixture', async 
         assert.equal(sent.length, 0, value);
         assert.deepEqual(events, [], value);
       }
+    });
+    await t.test('an in-flight free-plan refresh settles before clicking Send', async () => {
+      mode = 'normal'; sent.length = 0; planRequests = 0;
+      let refreshed: Promise<Buffer> | undefined;
+      const events: string[] = [];
+      await runChat(page, [prompt], {
+        ...options,
+        beforeSend: async () => {
+          mode = 'plan-pending';
+          const response = page.waitForResponse(response => new URL(response.url()).pathname === accountCheck);
+          await page.evaluate(async path => { await fetch(path); }, accountCheck);
+          refreshed = (await response).body();
+        },
+        onEvent: event => events.push(event),
+      });
+      await refreshed;
+      assert.deepEqual(sent, [prompt.text]);
+      assert.deepEqual(events, ['sending', 'sent', 'completed']);
+      assert.equal(planRequests, 2);
     });
     await t.test('a late free-plan body cannot overwrite a newer paid or unauthorized response', async () => {
       for (const value of ['plan-plus', 'plan-unauthorized']) {
