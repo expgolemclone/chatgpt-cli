@@ -148,7 +148,7 @@ test('send closes only the named Edge profile, retaining its data and leaving ot
       encoding: 'utf8', timeout: 90_000, env: { ...process.env, LOCALAPPDATA: localAppData },
     });
     assert.match(sent.stdout, /Send complete\. Log:/);
-    assert.match(sent.stderr, /Warning: send closes open Edge windows in the selected dedicated profiles/);
+    assert.match(sent.stderr, /Warning: send closes open Edge windows in the selected eligible dedicated profiles/);
     const records = sent.stdout.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
     assert.ok(records.some(record => record.event === 'profile-terminated' && record.pid === ordinaryPid));
     assert.equal(records.filter(record => record.event === 'fixture-endpoint-busy').length, 2);

@@ -85,7 +85,7 @@ const commands: Record<string, Command> = {
         description: 'Check one profile for sign-in and its personal plan.',
         options: { profile: flags.profile },
         requireProfile: true,
-        notes: 'Use a non-elevated terminal and close the profile in Edge first.',
+        notes: 'Use a non-elevated terminal and close the profile in Edge first. A confirmed plan refreshes the send skip history. The displayed plan is personal; send checks all workspaces.',
         async run(root, { profile: name }) {
           await assertStandardUser();
           const profile = listProfiles(root, name)[0]!;
@@ -128,9 +128,11 @@ const commands: Record<string, Command> = {
     description: 'Send scheduled prompt batches to signed-in Free profiles.',
     options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed },
     notes: [
-      'Start with --dry-run. A live send closes any open Edge windows in the selected dedicated profiles.',
+      'Start with --dry-run. A live send closes any open Edge windows in the selected eligible dedicated profiles.',
       'It visits Free profiles in 5 loops, with 5 rounds per visit and at least 30 seconds (plus jitter) between profile visits and submissions.',
       'In collection runs, non-free and initially signed-out profiles are skipped.',
+      'Previously confirmed non-free profiles are not opened. Any paid workspace makes a profile non-free for send.',
+      'Refresh a changed plan with profiles check --profile NAME.',
       'Uses a non-elevated terminal. Checks challenges without interacting with verification controls.',
       'Stops on five consecutive Cloudflare challenge responses or other unresolved access or session failures.',
     ].join('\n'),

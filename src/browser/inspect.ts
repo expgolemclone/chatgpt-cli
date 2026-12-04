@@ -4,6 +4,7 @@ import { AccessBlockedError, assertAccess, isAllowedOrigin, isLoginSurface, obse
 import { launchProfile } from './edge.ts';
 import { assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
+import { recordProfilePlan } from '../storage/history.ts';
 
 export interface Inspection {
   status: 'logged_in' | 'logged_out' | 'unknown';
@@ -107,6 +108,9 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
       // A signed-out surface can appear briefly while authentication is still loading.
       if (now >= deadline || (account.identity?.status === 200 && account.identity.settled && account.plan?.settled)) {
         const inspection = classifyProfile(account, visible);
+        if (inspection.status === 'logged_in' && account.plan?.settled && account.plan.sending !== 'unknown') {
+          recordProfilePlan(profile, account.plan.sending);
+        }
         return inspection.status === 'logged_out' && (loginSince === undefined || now - loginSince < 1500)
           ? result('unknown', 'login_surface_not_stable') : inspection;
       }

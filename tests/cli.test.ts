@@ -32,9 +32,10 @@ test('the standalone CLI discovers the default collection and validates each com
       const send = run('send', '--help');
       assert.equal(send.status, 0, send.stderr);
       assert.match(send.stdout, /--dry-run/);
-      assert.match(send.stdout, /closes any open Edge windows in the selected dedicated profiles/);
+      assert.match(send.stdout, /closes any open Edge windows in the selected eligible dedicated profiles/);
       assert.match(send.stdout, /5 loops, with 5 rounds per visit and at least 30 seconds/);
       assert.match(send.stdout, /non-free and initially signed-out profiles are skipped/);
+      assert.match(send.stdout, /Previously confirmed non-free profiles are not opened/);
       assert.match(send.stdout, /without interacting with verification controls/);
       assert.match(send.stdout, /five consecutive Cloudflare challenge responses/);
       assert.doesNotMatch(send.stdout, /cool.?down/i);
@@ -101,6 +102,7 @@ test('the standalone CLI discovers the default collection and validates each com
           name,
           sessions: Array.from({ length: 5 }, (_, session) => prompts[index]!.slice(session * 5, (session + 1) * 5)),
         })),
+        skipped: [],
       });
       const single = run('send', '--dry-run', '--profile', 'FREE ONE');
       assert.equal(single.status, 0, single.stderr);

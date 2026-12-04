@@ -7,7 +7,7 @@ import { AccessBlockedError } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/edge.ts';
 import { listProfiles } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
-import { readPromptHistory } from './prompts/history.ts';
+import { isKnownNonFree, readSendHistory } from './storage/history.ts';
 
 const sessionCount = 5;
 const roundsPerSession = 5;
@@ -16,25 +16,35 @@ const minSendGapMs = 30_000;
 const pacingJitterMs = 15_000;
 
 export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {
-  const profiles = listProfiles(root, profileName);
-  if (!profiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
+  const selectedProfiles = listProfiles(root, profileName);
+  if (!selectedProfiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
   const logs = join(dirname(root), 'logs');
   if (!dryRun) await assertStandardUser();
   const release = dryRun ? undefined : (await import('./send-lock.ts')).acquireSendLock();
   try {
-    const history = readPromptHistory(logs);
+    const history = readSendHistory(logs);
+    const skipped = selectedProfiles.filter(profile => isKnownNonFree(history, profile));
+    const profiles = selectedProfiles.filter(profile => !isKnownNonFree(history, profile));
     const promptBatches = generateBatches(profiles.map(profile => profile.path.toLowerCase()), seed,
-      sessionCount * roundsPerSession, history);
+      sessionCount * roundsPerSession, history.prompts);
     const batches = profiles.map((profile, index) => ({
       profile,
       sessions: Array.from({ length: sessionCount }, (_, session) =>
         promptBatches[index]!.slice(session * roundsPerSession, (session + 1) * roundsPerSession)),
     }));
     if (dryRun) {
-      console.log(JSON.stringify({ seed, profiles: batches.map(({ profile, sessions }) => ({ name: profile.name, sessions })) }, null, 2));
+      console.log(JSON.stringify({ seed, profiles: batches.map(({ profile, sessions }) => ({ name: profile.name, sessions })),
+        skipped: skipped.map(profile => profile.name) }, null, 2));
       return;
     }
-    console.error('Warning: send closes open Edge windows in the selected dedicated profiles. Unsaved drafts may be lost.');
+    for (const profile of skipped) {
+      console.error(`${profile.name}: skipped because a previous check found a non-Free account. Refresh with chatgpt-cli profiles check --profile "${profile.name}".`);
+    }
+    if (!profiles.length) {
+      console.log('No eligible profiles to send to.');
+      return;
+    }
+    console.error('Warning: send closes open Edge windows in the selected eligible dedicated profiles. Unsaved drafts may be lost.');
     const { terminateProfiles } = await import('./browser/processes.ts');
     const terminated = await terminateProfiles(profiles);
     mkdirSync(logs, { recursive: true });
@@ -43,6 +53,9 @@ export async function send(root: string, profileName?: string, seed: string = ra
       appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...details }) + '\n', 'utf8');
     };
     log('started', { command: 'send', seed, profiles: batches.length, logFile });
+    for (const profile of skipped) {
+      log('profile-skipped', { profile: profile.name, profileId: profile.id, reason: 'known-non-free-account' });
+    }
     for (const { profile, pid } of terminated) {
       log('profile-terminated', { profile: profile.name, pid });
     }
@@ -59,7 +72,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
       for (const batch of [...batches]) {
         const { profile, sessions } = batch;
         const prompts = sessions[session]!;
-        const details = { profile: profile.name, session: session + 1 };
+        const details = { profile: profile.name, profileId: profile.id, session: session + 1 };
         await pace(lastVisitEnd, minVisitGapMs);
         log('session-started', details);
         console.error(`${profile.name}: session ${session + 1}/${sessionCount}.`);
