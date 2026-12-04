@@ -37,7 +37,7 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.match(send.stdout, /non-free and initially signed-out profiles are skipped/);
       assert.match(send.stdout, /without interacting with verification controls/);
       assert.match(send.stdout, /five consecutive Cloudflare challenge responses/);
-      assert.match(send.stdout, /cool down for 30 minutes/);
+      assert.doesNotMatch(send.stdout, /cool.?down/i);
       assert.doesNotMatch(send.stdout, /--apply|--reference/);
       assert.match(run('open', '--help').stdout, /Commands:[\s\S]*plus/);
       assert.match(run('open', 'plus', '-h').stdout, /ACCOUNTS\.csv[\s\S]*CSV order/);
@@ -112,7 +112,7 @@ test('the standalone CLI discovers the default collection and validates each com
       for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
     });
 
-    await t.test('preview uses attempted history and live unattended replay cools down without opening Edge', () => {
+    await t.test('preview uses attempted history and unattended sends can restart without opening Edge', () => {
       const attempted = generateBatches(ids, 'history', 25)[0]![0]!.id;
       const time = new Date().toISOString();
       const contents = [
@@ -128,14 +128,42 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.deepEqual(batches.map(sessions => sessions.flat()),
         generateBatches(ids, 'history', 25, new Map([[attempted, Date.parse(time)]])));
       assert.equal(new Set(batches.flat(2).map(prompt => prompt.id)).size, 50);
-      for (const args of [[], ['--profile', names[0]!]]) {
-        const retry = run('send', ...args);
-        assert.equal(retry.status, 1);
-        assert.match(retry.stderr, /cooling down until/);
-        assert.equal(retry.stdout, '');
+      const preload = join(temporary, 'stop-before-edge.mjs');
+      writeFileSync(preload, `
+        import { registerHooks } from 'node:module';
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (specifier === './browser/edge.ts') return { url: 'fixture:edge', shortCircuit: true };
+            if (specifier === './browser/processes.ts' && context.parentURL === ${JSON.stringify(new URL('../src/send.ts', import.meta.url).href)}) {
+              return { url: 'fixture:processes', shortCircuit: true };
+            }
+            return nextResolve(specifier, context);
+          },
+          load(url, context, nextLoad) {
+            if (url === 'fixture:edge') return { format: 'module', shortCircuit: true, source:
+              'export async function assertStandardUser() {} export async function openProfile() { throw new Error("unexpected Edge open"); } export async function launchProfile() { throw new Error("unexpected Edge launch"); }' };
+            if (url === 'fixture:processes') return { format: 'module', shortCircuit: true, source:
+              'export async function terminateProfiles() { throw new Error("fixture reached profile termination"); }' };
+            return nextLoad(url, context);
+          },
+        });
+      `);
+      const failedBeforeSending = [
+        JSON.stringify({ event: 'started', command: 'send', time }),
+        JSON.stringify({ event: 'finished', success: false, time }),
+      ].join('\n') + '\n';
+      for (const previous of [contents, failedBeforeSending]) {
+        writeFileSync(log, previous);
+        for (const args of [[], ['--profile', names[0]!]]) {
+          const retry = spawnSync(process.execPath, ['--import', lock, '--import', pathToFileURL(preload).href,
+            cli, 'send', ...args], { encoding: 'utf8', timeout: 10_000, env });
+          assert.equal(retry.status, 1);
+          assert.match(retry.stderr, /fixture reached profile termination/);
+          assert.equal(retry.stdout, '');
+        }
+        assert.deepEqual(readdirSync(logs), ['old.jsonl']);
+        assert.equal(readFileSync(log, 'utf8'), previous);
       }
-      assert.deepEqual(readdirSync(logs), ['old.jsonl']);
-      assert.equal(readFileSync(log, 'utf8'), contents);
       for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
       rmSync(logs, { recursive: true });
     });

@@ -133,7 +133,6 @@ const commands: Record<string, Command> = {
       'In collection runs, non-free and initially signed-out profiles are skipped.',
       'Uses a non-elevated terminal. Checks challenges without interacting with verification controls.',
       'Stops on five consecutive Cloudflare challenge responses or other unresolved access or session failures.',
-      'After an incomplete send, collection-wide and unattended runs cool down for 30 minutes.',
     ].join('\n'),
     async run(root, { profile: name, seed, 'dry-run': dryRun }) {
       const { send } = await import('./send.ts');

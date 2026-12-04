@@ -7,7 +7,7 @@ import { AccessBlockedError } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/edge.ts';
 import { listProfiles } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
-import { failureCooldownMs, readPromptHistory } from './prompts/history.ts';
+import { readPromptHistory } from './prompts/history.ts';
 
 const sessionCount = 5;
 const roundsPerSession = 5;
@@ -22,8 +22,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
   if (!dryRun) await assertStandardUser();
   const release = dryRun ? undefined : (await import('./send-lock.ts')).acquireSendLock();
   try {
-    const cooldownMs = !dryRun && (!process.stdin.isTTY || profileName === undefined) ? failureCooldownMs : 0;
-    const history = readPromptHistory(logs, cooldownMs);
+    const history = readPromptHistory(logs);
     const promptBatches = generateBatches(profiles.map(profile => profile.path.toLowerCase()), seed,
       sessionCount * roundsPerSession, history);
     const batches = profiles.map((profile, index) => ({
