@@ -83,8 +83,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
           }
           const edge = await launchProfile(profile);
           try {
-            const page = edge.context.pages()[0];
-            if (!page) throw new Error('Edge did not create its initial tab.');
+            const page = await edge.context.newPage();
             const windowSession = await edge.context.newCDPSession(page);
             try {
               const { windowId } = await windowSession.send('Browser.getWindowForTarget');

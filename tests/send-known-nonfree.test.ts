@@ -64,9 +64,14 @@ function fixture() {
           return navigation;
         },
       });
-      const context = { pages: () => [page], newCDPSession: async () => ({
-        send: async () => ({ windowId: 1 }), detach: async () => {},
-      }) };
+      const context = {
+        pages: () => [{ closedStartupTab: true }],
+        newPage: async () => page,
+        newCDPSession: async target => {
+          if (target !== page) throw new Error('The startup tab is already closed.');
+          return { send: async () => ({ windowId: 1 }), detach: async () => {} };
+        },
+      };
       return { context, close: async () => trace('close', { profile: profile.name }) };
     }
   `;

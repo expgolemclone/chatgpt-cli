@@ -13,7 +13,10 @@ const prompt = { id: 'fixture', text: 'fixture message' };
 function fixture() {
   const emitter = new EventEmitter();
   const frame = {};
-  const state = { text: '', sent: 0, planRequests: 0 };
+  const state: { text: string; sent: number; planRequests: number; composerReads: number; turns: number;
+    snapshots: number; disposed: number; onComposerRead?: () => void; onTurnsCount?: () => void } = {
+      text: '', sent: 0, planRequests: 0, composerReads: 0, turns: 0, snapshots: 0, disposed: 0,
+    };
   const neutral = {
     or() { return this; }, filter() { return this; }, first() { return this; },
     async isVisible() { return false; }, async evaluateAll() { return []; },
@@ -21,7 +24,8 @@ function fixture() {
   const composer = {
     filter() { return this; }, first() { return this; },
     async isVisible() { return true; }, async isEditable() { return true; },
-    async fill(value: string) { state.text = value; }, async evaluate() { return state.text; },
+    async fill(value: string) { state.text = value; },
+    async evaluate() { state.composerReads++; state.onComposerRead?.(); return state.text; },
   };
   const send = {
     filter() { return this; }, first() { return this; },
@@ -29,7 +33,7 @@ function fixture() {
     async click() { state.sent++; },
   };
   const form = { filter() { return this; }, getByRole() { return neutral; } };
-  const turns = { async count() { return 0; } };
+  const turns = { async count() { state.onTurnsCount?.(); return state.turns; } };
   function start(path: string): Request {
     if (path.startsWith('/backend-api/accounts/check/')) state.planRequests++;
     const request = {
@@ -38,10 +42,10 @@ function fixture() {
     emitter.emit('request', request);
     return request;
   }
-  function respond(request: Request, status: number, data: unknown): void {
+  function respond(request: Request, status: number, data: unknown, headers: Record<string, string> = {}): void {
     const response = {
       url: () => request.url(), request: () => request, status: () => status,
-      headers: () => ({}), ok: () => status >= 200 && status < 300, json: async () => data,
+      headers: () => headers, ok: () => status >= 200 && status < 300, json: async () => data,
     } as unknown as Response;
     emitter.emit('response', response);
   }
@@ -64,6 +68,7 @@ function fixture() {
     },
     waitForResponse: async () => ({ ok: () => true, status: () => 200 }),
     evaluate: async () => true,
+    evaluateHandle: async () => { state.snapshots++; return { dispose: async () => { state.disposed++; } }; },
   }) as unknown as Page;
   return { page, state, start, respond };
 }
@@ -117,6 +122,125 @@ test('an older free response cannot authorize submission while the latest plan i
   }), NonFreeAccountError);
   assert.equal(f.state.sent, 0);
   assert.equal(f.state.planRequests, 3);
+});
+
+test('a refresh started during the final composer read must settle before submission', async () => {
+  const f = fixture();
+  let refreshed = false;
+  f.state.onComposerRead = () => {
+    if (f.state.composerReads !== 2) return;
+    const pending = f.start(accountPath);
+    setTimeout(() => { refreshed = true; f.respond(pending, 200, body('free')); }, 20);
+  };
+  await runChat(f.page, [prompt], { ...options, onEvent: event => {
+    if (event === 'sending') assert.equal(refreshed, true);
+  } });
+  assert.equal(f.state.sent, 1);
+  assert.equal(f.state.planRequests, 2);
+});
+
+test('a late paid, invalid, or absent refresh never authorizes submission', async () => {
+  for (const value of ['paid', 'invalid', 'absent'] as const) {
+    const f = fixture();
+    f.state.onComposerRead = () => {
+      if (f.state.composerReads !== 2) return;
+      const pending = f.start(accountPath);
+      if (value !== 'absent') setTimeout(() => f.respond(pending, 200, value === 'paid' ? body('plus') : {}), 20);
+    };
+    await assert.rejects(runChat(f.page, [prompt], options),
+      value === 'paid' ? NonFreeAccountError : ProfileNotReadyError, value);
+    assert.equal(f.state.sent, 0, value);
+  }
+});
+
+test('a refresh started while collecting prior turns must settle before submission', async () => {
+  const f = fixture();
+  let refreshed = false;
+  f.state.onTurnsCount = () => {
+    if (f.state.planRequests !== 1) return;
+    const pending = f.start(accountPath);
+    setTimeout(() => { refreshed = true; f.respond(pending, 200, body('free')); }, 20);
+  };
+  await runChat(f.page, [prompt], { ...options, onEvent: event => {
+    if (event === 'sending') assert.equal(refreshed, true);
+  } });
+  assert.equal(f.state.sent, 1);
+  assert.equal(f.state.planRequests, 2);
+});
+
+test('a turn snapshot taken during a plan refresh is replaced before submission', async () => {
+  const f = fixture();
+  f.state.turns = 1;
+  let refreshed = false;
+  f.state.onTurnsCount = () => {
+    if (f.state.planRequests !== 1) return;
+    const pending = f.start(accountPath);
+    setTimeout(() => { refreshed = true; f.respond(pending, 200, body('free')); }, 20);
+  };
+  await runChat(f.page, [prompt], { ...options, onEvent: event => {
+    if (event === 'sending') {
+      assert.equal(refreshed, true);
+      assert.equal(f.state.snapshots, 2);
+      assert.equal(f.state.disposed, 1);
+    }
+  } });
+  assert.equal(f.state.sent, 1);
+  assert.equal(f.state.disposed, 2);
+});
+
+test('a late access block while collecting prior turns prevents submission', async () => {
+  for (const status of [403, 429]) {
+    const f = fixture();
+    f.state.onTurnsCount = () => {
+      delete f.state.onTurnsCount;
+      f.respond(f.start('/backend-api/sentinel/test'), status, {});
+    };
+    await assert.rejects(runChat(f.page, [prompt], options), AccessBlockedError);
+    assert.equal(f.state.sent, 0, String(status));
+  }
+});
+
+test('a late challenge blocks submission until a native response clears it', async () => {
+  const f = fixture();
+  let cleared = false;
+  f.state.onTurnsCount = () => {
+    delete f.state.onTurnsCount;
+    const request = f.start('/backend-api/sentinel/test');
+    f.respond(request, 403, {}, { 'cf-mitigated': 'challenge' });
+    setTimeout(() => { cleared = true; f.respond(f.start('/backend-api/sentinel/test'), 200, {}); }, 20);
+  };
+  await runChat(f.page, [prompt], { ...options, onEvent: event => {
+    if (event === 'sending') assert.equal(cleared, true);
+  } });
+  assert.equal(f.state.sent, 1);
+});
+
+test('an identity refresh during the final composer read must settle before submission', async () => {
+  const f = fixture();
+  let refreshed = false;
+  f.state.onComposerRead = () => {
+    if (f.state.composerReads !== 2) return;
+    const pending = f.start('/backend-api/me');
+    f.respond(pending, 200, new Promise(resolve => setTimeout(() => {
+      refreshed = true;
+      resolve({ email: 'fixture@example.test' });
+    }, 20)));
+  };
+  await runChat(f.page, [prompt], { ...options, onEvent: event => {
+    if (event === 'sending') assert.equal(refreshed, true);
+  } });
+  assert.equal(f.state.sent, 1);
+});
+
+test('an account switch during the final composer read never sends to the new account', async () => {
+  const f = fixture();
+  f.state.onComposerRead = () => {
+    if (f.state.composerReads === 2) {
+      f.respond(f.start('/backend-api/me'), 200, { email: 'other@example.test' });
+    }
+  };
+  await assert.rejects(runChat(f.page, [prompt], options), ProfileNotReadyError);
+  assert.equal(f.state.sent, 0);
 });
 
 test('access blocks, identity loss, and composer changes during a pending refresh prevent submission', async () => {

@@ -243,6 +243,22 @@ test('chat flow uses only a disposable profile and a local HTTP fixture', async 
       assert.equal(sent[0]!.replace(/\s+/g, ' '), prompt.text.replace(/\s+/g, ' '));
       assert.equal(sent[1], 'Next modern question');
     });
+    await t.test('composer timeouts distinguish a changed label from a modal without exposing content', async () => {
+      for (const [value, expected] of [
+        ['unnamed-composer', { visibleTextboxes: 1, accessibleTextboxes: 1, visibleDialogs: 0 }],
+        ['unroled-composer', { visibleTextboxes: 1, accessibleTextboxes: 0, visibleDialogs: 0 }],
+        ['modal-composer', { visibleTextboxes: 1, accessibleTextboxes: 0, visibleDialogs: 1 }],
+      ] as const) {
+        mode = value; sent.length = 0;
+        await assert.rejects(runChat(page, [prompt], { ...options, readyTimeoutMs: 350 }), (error: unknown) => {
+          assert.ok(error instanceof ProfileNotReadyError);
+          for (const [key, count] of Object.entries(expected)) assert.match(error.message, new RegExp(`"${key}":${count}`));
+          assert.doesNotMatch(error.message, /fixture@example|Fixture dialog|Review this/);
+          return true;
+        });
+        assert.equal(sent.length, 0);
+      }
+    });
     await t.test('complete code review, image, and Codex prompts reach both composer variants', async () => {
       const generated = generateBatches(['a'], 'mixed-chat', maxPrompts)[0]!;
       const prompts = [generated.find(item => item.id.startsWith('code-review-'))!,

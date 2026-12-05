@@ -15,8 +15,9 @@ export function fixture(mode: string): string {
     ? '<button aria-label="プロフィールメニューを開く">プロフィールを読み込み中</button><button aria-label="プロフィールメニューを開く"></button>'
     : `<button data-testid="accounts-profile-button">${mode === 'plan-plus-ui-free' ? 'Free' : mode === 'plan-free-ui-plus' ? 'Plus' : 'Account'}</button>`}
   ${mode === 'modern' ? '<div id="prompt-textarea" contenteditable="true" style="display:none"></div>' : ''}
-  <form>
-  <div ${mode === 'modern' ? '' : 'id="prompt-textarea"'} contenteditable="true" role="textbox" aria-label="ChatGPT に聞く">${mode === 'draft' ? 'Existing draft' : ''}</div>
+  ${mode === 'modal-composer' ? '<div role="dialog" aria-modal="true">Fixture dialog</div>' : ''}
+  <form ${mode === 'modal-composer' ? 'aria-hidden="true"' : ''}>
+  <div ${mode === 'modern' ? '' : 'id="prompt-textarea"'} contenteditable="true" ${mode === 'unroled-composer' ? '' : 'role="textbox"'} aria-label="${mode === 'unnamed-composer' ? 'New label' : 'ChatGPT に聞く'}">${mode === 'draft' ? 'Existing draft' : ''}</div>
   <button type="button" aria-label="送信" disabled>Send</button>
   ${mode.startsWith('image-refs') ? '<input type="file" aria-label="ファイルを添付" multiple hidden><div id="references"></div>' : ''}
   </form>
@@ -30,7 +31,7 @@ export function fixture(mode: string): string {
       setTimeout(() => fetch('${accountCheck}'), mode === 'multiple-challenges' ? 150 : 600);
     }
     if (mode === 'feature-failure') fetch('${featurePath}');
-    const composer = document.querySelector('[role="textbox"]');
+    const composer = document.querySelector('form [contenteditable="true"]');
     if (mode === 'modern') composer.addEventListener('input', () => {
       const paragraphs = composer.innerText.split('\\n').map(line => {
         const paragraph = document.createElement('p'); paragraph.textContent = line; return paragraph;

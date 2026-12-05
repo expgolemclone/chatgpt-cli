@@ -76,7 +76,18 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
   const { account, dispose } = observeAccount(page, origin, onChallenge);
   let expectedEmail = image?.expectedEmail?.toLowerCase();
   const hasRequiredPlan = () => {
-    if (!image) return account.plan?.sending === 'free';
+    if (!image) {
+      if (account.plan?.settled && account.plan.sending === 'non-free') {
+        throw new NonFreeAccountError('Non-free account detected; this profile will be skipped.');
+      }
+      if (!account.identity?.settled) return false;
+      const email = account.identity.email?.toLowerCase();
+      if (!email) return false;
+      if (expectedEmail && email !== expectedEmail) throw new ProfileNotReadyError('Account changed; check the selected profile.');
+      if (!account.plan?.settled || account.plan.sending !== 'free') return false;
+      expectedEmail = email;
+      return true;
+    }
     const inspection = classifyProfile(account, false); // guard separately rejects a visible login control.
     if (inspection.status !== 'logged_in' || !account.plan?.settled) return false;
     const email = inspection.email_address!.toLowerCase();
@@ -101,7 +112,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
     let deadline = Date.now() + timeout;
     do {
       deadline += await guard();
-      if (await condition()) return;
+      if (await condition()) return deadline;
       await setTimeout(pollMs, undefined, cancellation);
     } while (Date.now() < deadline);
     throw new Error(`${label} timed out. No automatic resend will be attempted.`);
@@ -127,8 +138,17 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
         }, readyTimeoutMs, 'Signed-in composer');
       } catch (error) {
         if (error instanceof Error && error.message.startsWith('Signed-in composer timed out')) {
-          throw new ProfileNotReadyError(image ? 'Cannot confirm the signed-in Plus composer; check the selected profile.'
-            : `${error.message} Readiness: ${JSON.stringify(readiness)}`);
+          if (image) throw new ProfileNotReadyError('Cannot confirm the signed-in Plus composer; check the selected profile.');
+          let composerDetails = {};
+          if (!readiness.composerVisible) {
+            const [visibleTextboxes, accessibleTextboxes, visibleDialogs] = await Promise.all([
+              page.locator('textarea, [role="textbox"], [contenteditable="true"]').filter({ visible: true }).count(),
+              page.getByRole('textbox').filter({ visible: true }).count(),
+              page.getByRole('dialog').filter({ visible: true }).count(),
+            ]);
+            composerDetails = { visibleTextboxes, accessibleTextboxes, visibleDialogs };
+          }
+          throw new ProfileNotReadyError(`${error.message} Readiness: ${JSON.stringify({ ...readiness, ...composerDetails })}`);
         }
         throw error;
       }
@@ -172,30 +192,43 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
         .filter({ visible: true }).first();
       await waitUntil(async () => await send.isVisible() && await send.isEnabled(), readyTimeoutMs, 'Send control');
       await options.beforeSend?.();
+      let priorTurns: JSHandle<Set<Element>> | null = null;
       try {
-        // A native account check may start after readiness. Wait for its existing response,
-        // never issue another request or submit while its plan is unconfirmed.
-        await waitUntil(async () => hasRequiredPlan() || account.plan?.settled === true,
-          readyTimeoutMs, 'Required account plan');
-      } catch (error) {
-        if (error instanceof Error && error.message.startsWith('Required account plan timed out')) {
-          throw new ProfileNotReadyError('Required account plan is no longer confirmed; no message will be sent.', { cause: error });
+        try {
+          let deadline = Date.now() + readyTimeoutMs;
+          for (;;) {
+            deadline = await waitUntil(async () => {
+              if (account.identity && !account.identity.settled) return false;
+              if (!account.identity?.email) {
+                throw new ProfileNotReadyError('Native login identity is no longer confirmed; no message will be sent.');
+              }
+              if (!hasRequiredPlan()) {
+                if (account.plan?.settled) throw new ProfileNotReadyError('Required account plan is no longer confirmed; no message will be sent.');
+                return false;
+              }
+              if ((await composerText(composer)).replaceAll('\r\n', '\n') !== filledText.replaceAll('\r\n', '\n')) {
+                throw new ProfileNotReadyError('Composer changed before sending; no message will be sent.');
+              }
+              if (image && (new URL(page.url()).pathname !== '/' || await turns.count() !== 0 ||
+                  !await readyAttachments() || !await send.isEnabled())) {
+                throw new ProfileNotReadyError('Chat or attachments changed before submission.');
+              }
+              // The native identity or plan can refresh during any of the reads above.
+              return Boolean(account.identity?.email) && hasRequiredPlan();
+            }, Math.max(0, deadline - Date.now()), 'Required account plan');
+            await priorTurns?.dispose();
+            priorTurns = await turns.count() > 0
+              ? await page.evaluateHandle(() => new Set(Array.from(document.querySelectorAll('[data-talvt-turn-state]'))))
+              : null;
+            if (!account.block && !account.challengeLimit && !account.challenges?.size &&
+                account.identity?.email && hasRequiredPlan()) break;
+          }
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith('Required account plan timed out')) {
+            throw new ProfileNotReadyError('Required account plan is no longer confirmed; no message will be sent.', { cause: error });
+          }
+          throw error;
         }
-        throw error;
-      }
-      if ((await composerText(composer)).replaceAll('\r\n', '\n') !== filledText.replaceAll('\r\n', '\n')) {
-        throw new ProfileNotReadyError('Composer changed before sending; no message will be sent.');
-      }
-      if (!account.identity?.email) throw new ProfileNotReadyError('Native login identity is no longer confirmed; no message will be sent.');
-      if (image && (new URL(page.url()).pathname !== '/' || await turns.count() !== 0 ||
-          !await readyAttachments() || !await send.isEnabled())) {
-        throw new ProfileNotReadyError('Chat or attachments changed before submission.');
-      }
-      if (!hasRequiredPlan()) throw new ProfileNotReadyError('Required account plan is no longer confirmed; no message will be sent.');
-      const priorTurns = await turns.count() > 0
-        ? await page.evaluateHandle(() => new Set(Array.from(document.querySelectorAll('[data-talvt-turn-state]'))))
-        : null;
-      try {
         options.onEvent?.('sending', prompt);
         let acknowledgement: Response;
         try {

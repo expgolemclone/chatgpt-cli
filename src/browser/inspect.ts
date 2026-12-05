@@ -70,8 +70,7 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
     assertIdentity(profile);
     claimAccess(profile.path);
     edge = await launchProfile(profile);
-    const page = edge.context.pages()[0];
-    if (!page) throw new InspectionError('initial_tab_missing');
+    const page = await edge.context.newPage();
     page.setDefaultTimeout(5000);
     const url = options.url ?? 'https://chatgpt.com/#settings/Account';
     const origin = new URL(url).origin;
