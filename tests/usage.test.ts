@@ -176,12 +176,14 @@ test('profile and ledger locks exclude other CLI processes and release after ins
     await started;
     const otherLocal = join(f.temporary, 'other-pc');
     createProfile(join(otherLocal, 'chatgpt-cli', 'profiles'));
+    const tty = join(f.temporary, 'tty.mjs');
+    writeFileSync(tty, "Object.defineProperty(process.stdin, 'isTTY', {value:true}); Object.defineProperty(process.stdout, 'isTTY', {value:true});");
     for (const [local, ...args] of [
       [f.localAppData, 'profiles', 'sync', f.ledger],
       [otherLocal, 'profiles', 'sync', f.ledger],
       [f.localAppData, 'profiles', 'prune'],
     ]) {
-      const child = run(local!, args);
+      const child = run(local!, args, args[1] === 'prune' ? tty : undefined);
       assert.equal(child.error, undefined);
       assert.equal(child.status, 1, child.stdout + child.stderr);
       assert.match(child.stderr, /already being held/);

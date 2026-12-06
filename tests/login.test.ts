@@ -83,9 +83,12 @@ test('prune, inspection, and send dry-run leave a busy browser in place', async 
   try {
     const page = edge.context.pages()[0]!;
     await page.goto('data:text/html,' + encodeURIComponent('<title>Keep existing browser</title>'));
-    const run = (command: string, ...args: string[]) => spawnSync(process.execPath, [cli, command, ...args], {
-      encoding: 'utf8', timeout: 25_000, env: { ...process.env, LOCALAPPDATA: localAppData },
-    });
+    const tty = join(temporary, 'tty.mjs');
+    writeFileSync(tty, "Object.defineProperty(process.stdin, 'isTTY', {value:true}); Object.defineProperty(process.stdout, 'isTTY', {value:true});");
+    const run = (command: string, ...args: string[]) => spawnSync(process.execPath,
+      ['--import', pathToFileURL(tty).href, cli, command, ...args], {
+        encoding: 'utf8', timeout: 25_000, env: { ...process.env, LOCALAPPDATA: localAppData },
+      });
     const sent = run('send', '--profile', profile.name, '--dry-run');
     assert.equal(sent.status, 0, sent.stdout + sent.stderr);
     assert.deepEqual(JSON.parse(sent.stdout).profiles[0].sessions.map((session: unknown[]) => session.length), [5, 5, 5, 5, 5]);

@@ -8,7 +8,7 @@ import { assertDedicatedDirectory, assertIdentity, listProfiles, type Profile } 
 const inUse: Inspection = { status: 'unknown', email_address: null, state: '不明', reason: 'profile_in_use' };
 type ConfirmDeletion = (profile: Profile) => Promise<boolean>;
 
-export async function* pruneProfiles(root: string, confirm?: ConfirmDeletion, inspect = inspectProfile) {
+export async function* pruneProfiles(root: string, confirm: ConfirmDeletion, inspect = inspectProfile) {
   assertDedicatedDirectory(root, false);
   if (root.toLowerCase().split(sep).includes('archive')) throw new Error('Archived profiles cannot be pruned.');
   if (!lstatSync(root, { throwIfNoEntry: false })) return;
@@ -18,11 +18,9 @@ export async function* pruneProfiles(root: string, confirm?: ConfirmDeletion, in
     for await (const { profile, inspection } of inspectProfiles(profiles,
       async profile => isProfileRunning(profile) ? inUse : inspect(profile))) {
       let { status, reason } = inspection;
-      let action: 'keep' | 'would-delete' | 'deleted' = 'keep';
+      let action: 'keep' | 'deleted' = 'keep';
       if (status === 'logged_out') {
-        if (!confirm) {
-          action = 'would-delete';
-        } else if (isProfileRunning(profile)) {
+        if (isProfileRunning(profile)) {
           ({ status, reason } = inUse);
         } else if (!await confirm(profile)) {
           reason = 'not_confirmed';

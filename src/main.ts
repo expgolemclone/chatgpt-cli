@@ -9,7 +9,6 @@ const flags = {
   profile: { type: 'string', metavar: 'NAME', description: 'Use one name from chatgpt-cli profiles.' },
   'dry-run': { type: 'boolean', description: 'Print the planned prompts and seed without opening Edge or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview while profiles and send history are unchanged.' },
-  apply: { type: 'boolean', description: 'Ask before permanently deleting each signed-out profile.' },
   reference: { type: 'string', multiple: true, metavar: 'IMAGE', description: 'Attach a local PNG, JPEG, or WebP. Repeat for more images.' },
   help: { type: 'boolean', short: 'h', description: 'Show this help.' },
 } as const;
@@ -132,17 +131,16 @@ const commands: Record<string, Command> = {
         },
       },
       prune: {
-        description: 'Preview removal of confirmed signed-out profiles.',
-        options: { apply: flags.apply },
-        notes: 'Use a non-elevated terminal and close dedicated Edge windows. The preview contacts ChatGPT and starts the five-minute inspection cooldown. Apply requires an interactive terminal and rechecks each profile.',
-        async run(root, { apply }) {
+        description: 'Check profiles and ask before deleting each signed-out profile.',
+        notes: 'Use a non-elevated interactive terminal and close dedicated Edge windows. Each profile is checked once; confirming deletion does not contact ChatGPT again.',
+        async run(root) {
           await assertStandardUser();
-          if (apply && (!process.stdin.isTTY || !process.stdout.isTTY)) {
-            throw new Error('Prune --apply requires an interactive terminal for per-profile confirmation.');
+          if (!process.stdin.isTTY || !process.stdout.isTTY) {
+            throw new Error('Prune requires an interactive terminal for per-profile confirmation.');
           }
           const { pruneProfiles } = await import('./browser/prune.ts');
-          for await (const { profile, status, action, reason } of pruneProfiles(root, apply ? confirmDeletion : undefined)) {
-            const label = action === 'would-delete' ? 'Would delete' : action === 'deleted' ? 'Deleted' : 'Kept';
+          for await (const { profile, status, action, reason } of pruneProfiles(root, confirmDeletion)) {
+            const label = action === 'deleted' ? 'Deleted' : 'Kept';
             const state = status === 'logged_in' ? 'signed in' : status === 'logged_out' ? 'signed out' : 'unknown';
             console.log(`${label} ${profile.name} (${state}: ${reason}).`);
           }

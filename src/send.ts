@@ -116,7 +116,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
           if (error instanceof LoginRequiredError && profileName === undefined && session === 0 && !sentInSession) {
             batches.splice(batches.indexOf(batch), 1);
             log('profile-skipped', { ...details, reason: 'login-required' });
-            console.error(`${profile.name}: skipped because login is required. Sign in with chatgpt-cli login --profile "${profile.name}" or remove with chatgpt-cli profiles prune --apply.`);
+            console.error(`${profile.name}: skipped because login is required. Sign in with chatgpt-cli login --profile "${profile.name}" or remove with chatgpt-cli profiles prune.`);
             continue;
           }
           failed = true;

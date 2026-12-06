@@ -43,7 +43,9 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.match(run('open', '--help').stdout, /Commands:[\s\S]*plus/);
       assert.match(run('open', 'plus', '-h').stdout, /ACCOUNTS\.csv[\s\S]*CSV order/);
       assert.match(run('profiles', '--help').stdout, /Commands:[\s\S]*check[\s\S]*sync[\s\S]*prune/);
-      assert.match(run('profiles', 'prune', '-h').stdout, /--apply[\s\S]*five-minute inspection cooldown/);
+      const pruneHelp = run('profiles', 'prune', '-h').stdout;
+      assert.match(pruneHelp, /checked once[\s\S]*does not contact ChatGPT again/);
+      assert.doesNotMatch(pruneHelp, /--apply/);
       assert.equal(existsSync(localAppData), false);
     });
 
@@ -51,7 +53,7 @@ test('the standalone CLI discovers the default collection and validates each com
       const ledger = join(temporary, 'empty-ledger.csv');
       writeFileSync(ledger, 'kind,value,state\nemail,plus@example.test,plus\n');
       assert.match(run('profiles').stdout, /No dedicated profiles/);
-      const unattendedPrune = run('profiles', 'prune', '--apply');
+      const unattendedPrune = run('profiles', 'prune');
       assert.equal(unattendedPrune.status, 1, unattendedPrune.stderr);
       assert.match(unattendedPrune.stderr, /requires an interactive terminal/);
       assert.equal(existsSync(localAppData), false);
@@ -78,6 +80,7 @@ test('the standalone CLI discovers the default collection and validates each com
         ['open', 'plus', 'a.csv', 'extra'], ['open', 'plus', 'a.csv', '--profile', 'one'],
         ['profiles', 'toString'], ['profiles', 'check'], ['profiles', 'check', '--profile', ' '],
         ['profiles', 'sync'], ['profiles', 'prune', '--profile', 'one'], ['profiles', 'prune', '--dry-run'],
+        ['profiles', 'prune', '--apply'],
         ['login', '--profile', 'one', '--profile', 'two'], ['login', '--profile', 'missing'],
         ['login', '--profile', join(temporary, 'absolute')], ['send', '--profile', 'missing', '--dry-run'],
       ]) {
@@ -189,7 +192,7 @@ test('the standalone CLI discovers the default collection and validates each com
       writeFileSync(ledger, csv);
       for (const args of [
         ['profiles', 'check', '--profile', names[0]!], ['profiles', 'sync', ledger],
-        ['profiles', 'prune', '--apply'], ['send'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
+        ['profiles', 'prune'], ['send'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
       ]) {
         const result = spawnSync(process.execPath, ['--import', lock, '--import', pathToFileURL(elevated).href, cli, ...args],
           { encoding: 'utf8', timeout: 10_000, env });
