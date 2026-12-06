@@ -179,7 +179,7 @@ test('profile and ledger locks exclude other CLI processes and release after ins
     for (const [local, ...args] of [
       [f.localAppData, 'profiles', 'sync', f.ledger],
       [otherLocal, 'profiles', 'sync', f.ledger],
-      [f.localAppData, 'profiles', 'prune', '--apply'],
+      [f.localAppData, 'profiles', 'prune'],
     ]) {
       const child = run(local!, args);
       assert.equal(child.error, undefined);

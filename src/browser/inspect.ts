@@ -70,7 +70,8 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
     assertIdentity(profile);
     claimAccess(profile.path);
     edge = await launchProfile(profile);
-    const page = await edge.context.newPage();
+    const page = edge.context.pages().find(page => page.url() === 'about:blank');
+    if (!page) throw new InspectionError('blank_page_missing');
     page.setDefaultTimeout(5000);
     const url = options.url ?? 'https://chatgpt.com/#settings/Account';
     const origin = new URL(url).origin;

@@ -1,14 +1,15 @@
 #!/usr/bin/env node
+import { createInterface } from 'node:readline/promises';
 import { parseArgs, type ParseArgsOptionDescriptor } from 'node:util';
 import { assertStandardUser, openProfile } from './browser/edge.ts';
 import type { Inspection } from './browser/inspect.ts';
-import { createProfile, listProfiles, profileRoot } from './browser/profiles.ts';
+import { createProfile, listProfiles, profileRoot, type Profile } from './browser/profiles.ts';
 
 const flags = {
   profile: { type: 'string', metavar: 'NAME', description: 'Use one name from chatgpt-cli profiles.' },
   'dry-run': { type: 'boolean', description: 'Print the planned prompts and seed without opening Edge or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview while profiles and send history are unchanged.' },
-  apply: { type: 'boolean', description: 'Permanently delete confirmed signed-out profiles.' },
+  apply: { type: 'boolean', description: 'Ask before permanently deleting each signed-out profile.' },
   reference: { type: 'string', multiple: true, metavar: 'IMAGE', description: 'Attach a local PNG, JPEG, or WebP. Repeat for more images.' },
   help: { type: 'boolean', short: 'h', description: 'Show this help.' },
 } as const;
@@ -35,6 +36,27 @@ function describeInspection(inspection: Inspection): string {
   if (inspection.status === 'unknown') return `Could not confirm sign-in (${inspection.reason}).`;
   const plan = inspection.state === 'plus' ? 'Plus' : inspection.state === '無料' ? 'Free' : 'unknown plan';
   return `Signed in as ${inspection.email_address} (${plan}).`;
+}
+
+async function confirmDeletion(profile: Profile): Promise<boolean> {
+  const terminal = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
+  const cancel = new AbortController();
+  const onClose = () => cancel.abort();
+  terminal.once('close', onClose);
+  const timeout = setTimeout(() => cancel.abort(), 60_000);
+  try {
+    const answer = await terminal.question(
+      `Signed out ${profile.name}. Delete the entire Edge profile? Type delete within 60 seconds to confirm: `,
+      { signal: cancel.signal });
+    return answer.trim() === 'delete';
+  } catch (error) {
+    if (cancel.signal.aborted) throw new Error('Confirmation timed out or input closed. Remaining profiles were not contacted.');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    terminal.off('close', onClose);
+    terminal.close();
+  }
 }
 
 const commands: Record<string, Command> = {
@@ -112,13 +134,17 @@ const commands: Record<string, Command> = {
       prune: {
         description: 'Preview removal of confirmed signed-out profiles.',
         options: { apply: flags.apply },
-        notes: 'Use a non-elevated terminal and close dedicated Edge windows. The preview contacts ChatGPT and starts the five-minute inspection cooldown.',
+        notes: 'Use a non-elevated terminal and close dedicated Edge windows. The preview contacts ChatGPT and starts the five-minute inspection cooldown. Apply requires an interactive terminal and rechecks each profile.',
         async run(root, { apply }) {
           await assertStandardUser();
+          if (apply && (!process.stdin.isTTY || !process.stdout.isTTY)) {
+            throw new Error('Prune --apply requires an interactive terminal for per-profile confirmation.');
+          }
           const { pruneProfiles } = await import('./browser/prune.ts');
-          for await (const { profile, action, reason } of pruneProfiles(root, apply)) {
+          for await (const { profile, status, action, reason } of pruneProfiles(root, apply ? confirmDeletion : undefined)) {
             const label = action === 'would-delete' ? 'Would delete' : action === 'deleted' ? 'Deleted' : 'Kept';
-            console.log(`${label} ${profile.name} (${reason}).`);
+            const state = status === 'logged_in' ? 'signed in' : status === 'logged_out' ? 'signed out' : 'unknown';
+            console.log(`${label} ${profile.name} (${state}: ${reason}).`);
           }
         },
       },

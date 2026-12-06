@@ -51,6 +51,10 @@ test('the standalone CLI discovers the default collection and validates each com
       const ledger = join(temporary, 'empty-ledger.csv');
       writeFileSync(ledger, 'kind,value,state\nemail,plus@example.test,plus\n');
       assert.match(run('profiles').stdout, /No dedicated profiles/);
+      const unattendedPrune = run('profiles', 'prune', '--apply');
+      assert.equal(unattendedPrune.status, 1, unattendedPrune.stderr);
+      assert.match(unattendedPrune.stderr, /requires an interactive terminal/);
+      assert.equal(existsSync(localAppData), false);
       for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus', ledger]]) {
         const result = run(...args);
         assert.equal(result.status, 1, result.stdout + result.stderr);

@@ -49,9 +49,20 @@ for (const exits of [true, false]) {
     let killed = false;
     let disconnected = false;
     let clock = 0;
+    const commands: string[] = [];
+    const context = {
+      pages: () => [{ url: () => 'about:blank' }],
+      newCDPSession: async () => ({
+        send: async (method: string) => {
+          commands.push(method);
+          return method === 'Browser.getWindowForTarget' ? { windowId: 1 } : { bounds: { windowState: 'minimized' } };
+        },
+        detach: async () => {},
+      }),
+    };
     const browser = {
       isConnected: () => true,
-      contexts: () => [{}],
+      contexts: () => [context],
       newBrowserCDPSession: async () => ({ send: async () => {} }),
       close: async () => { disconnected = true; },
     } as unknown as Browser;
@@ -65,7 +76,9 @@ for (const exits of [true, false]) {
       if (exits) Object.defineProperty(child, 'exitCode', { value: 0 });
       throw terminationError;
     }) as typeof childProcess.execFileSync);
-    t.mock.method(childProcess, 'spawn', (() => {
+    t.mock.method(childProcess, 'spawn', ((_file: string, args: string[], options: { windowsHide: boolean }) => {
+      assert.ok(args.includes('--start-minimized'));
+      assert.equal(options.windowsHide, true);
       writeFileSync(join(profile.path, 'DevToolsActivePort'), '12345\n/devtools/browser/fixture\n');
       queueMicrotask(() => child.emit('spawn'));
       return child;
@@ -74,6 +87,7 @@ for (const exits of [true, false]) {
     syncBuiltinESMExports();
     try {
       const edge = await launchProfile(profile);
+      assert.deepEqual(commands, ['Browser.getWindowForTarget', 'Browser.setWindowBounds', 'Browser.getWindowBounds']);
       if (exits) await edge.close();
       else await assert.rejects(edge.close(), error => error instanceof Error &&
         error.message === 'Owned Edge process did not exit.' && error.cause === terminationError);

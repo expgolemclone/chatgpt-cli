@@ -29,7 +29,7 @@ export async function assertStandardUser(): Promise<void> {
 async function startEdge(profile: Profile, arguments_: string[], detached: boolean): Promise<ChildProcess> {
   assertIdentity(profile);
   const process = spawn(edgeExecutable(), [...edgeArguments, `--user-data-dir=${profile.path}`, ...arguments_],
-    { stdio: 'ignore', detached, windowsHide: false });
+    { stdio: 'ignore', detached, windowsHide: !detached });
   await once(process, 'spawn');
   return process;
 }
@@ -73,7 +73,7 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
     unlinkSync(marker);
   }
   const process = await startEdge(profile,
-    ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'], false);
+    ['--start-minimized', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'], false);
   let browser: Browser | undefined;
   const close = async () => {
     try {
@@ -121,7 +121,17 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
         const { chromium } = await import('playwright');
         browser = await chromium.connectOverCDP(endpoint, { timeout: 15_000, ...(artifactsDir && { artifactsDir }) });
         if (browser.contexts().length !== 1) throw new Error('Unexpected Edge browser context count.');
-        return { context: browser.contexts()[0]!, close };
+        const context = browser.contexts()[0]!;
+        const page = context.pages().find(page => page.url() === 'about:blank');
+        if (!page) throw new Error('Edge did not open its initial blank page.');
+        const session = await context.newCDPSession(page);
+        try {
+          const { windowId } = await session.send('Browser.getWindowForTarget');
+          await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+          const { bounds } = await session.send('Browser.getWindowBounds', { windowId });
+          if (bounds.windowState !== 'minimized') throw new Error('Edge window could not be minimized.');
+        } finally { await session.detach(); }
+        return { context, close };
       }
       await setTimeout(100);
     }

@@ -89,9 +89,9 @@ test('prune, inspection, and send dry-run leave a busy browser in place', async 
     const sent = run('send', '--profile', profile.name, '--dry-run');
     assert.equal(sent.status, 0, sent.stdout + sent.stderr);
     assert.deepEqual(JSON.parse(sent.stdout).profiles[0].sessions.map((session: unknown[]) => session.length), [5, 5, 5, 5, 5]);
-    const pruned = run('profiles', 'prune', '--apply');
+    const pruned = run('profiles', 'prune');
     assert.equal(pruned.status, 0, pruned.stdout + pruned.stderr);
-    assert.equal(pruned.stdout.trim(), 'Kept ' + profile.name + ' (profile_in_use).');
+    assert.equal(pruned.stdout.trim(), 'Kept ' + profile.name + ' (unknown: profile_in_use).');
     assert.equal(existsSync(join(profile.path, '.gpt-usage-access.json')), false);
     const inspected = run('profiles', 'check', '--profile', profile.name);
     assert.equal(inspected.status, 0, inspected.stdout + inspected.stderr);

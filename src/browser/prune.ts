@@ -3,11 +3,12 @@ import { sep } from 'node:path';
 import { acquirePathLock } from '../storage/lock.ts';
 import { inspectProfile, inspectProfiles, type Inspection } from './inspect.ts';
 import { isProfileRunning } from './processes.ts';
-import { assertDedicatedDirectory, assertIdentity, listProfiles } from './profiles.ts';
+import { assertDedicatedDirectory, assertIdentity, listProfiles, type Profile } from './profiles.ts';
 
 const inUse: Inspection = { status: 'unknown', email_address: null, state: '不明', reason: 'profile_in_use' };
+type ConfirmDeletion = (profile: Profile) => Promise<boolean>;
 
-export async function* pruneProfiles(root: string, apply = false, inspect = inspectProfile) {
+export async function* pruneProfiles(root: string, confirm?: ConfirmDeletion, inspect = inspectProfile) {
   assertDedicatedDirectory(root, false);
   if (root.toLowerCase().split(sep).includes('archive')) throw new Error('Archived profiles cannot be pruned.');
   if (!lstatSync(root, { throwIfNoEntry: false })) return;
@@ -19,8 +20,12 @@ export async function* pruneProfiles(root: string, apply = false, inspect = insp
       let { status, reason } = inspection;
       let action: 'keep' | 'would-delete' | 'deleted' = 'keep';
       if (status === 'logged_out') {
-        if (!apply) {
+        if (!confirm) {
           action = 'would-delete';
+        } else if (isProfileRunning(profile)) {
+          ({ status, reason } = inUse);
+        } else if (!await confirm(profile)) {
+          reason = 'not_confirmed';
         } else if (isProfileRunning(profile)) {
           ({ status, reason } = inUse);
         } else {
