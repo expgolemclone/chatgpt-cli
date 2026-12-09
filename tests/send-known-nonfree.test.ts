@@ -26,49 +26,54 @@ function fixture() {
     export async function openProfile() { throw new Error('Unexpected manual Edge open'); }
     export async function launchProfile(profile) {
       trace('launch', { profile: profile.name });
-      const emitter = new EventEmitter();
-      const frame = {};
-      const neutral = {
-        or() { return this; }, filter() { return this; }, first() { return this; },
-        async isVisible() { return false; }, async evaluateAll() { return []; },
-      };
       const origin = 'https://chatgpt.com';
-      const page = Object.assign(emitter, {
-        name: profile.name,
-        url: () => origin + '/', isClosed: () => false, mainFrame: () => frame, frames: () => [],
-        title: async () => 'ChatGPT', setDefaultTimeout() {},
-        getByText: () => neutral, getByRole: () => neutral, locator: () => neutral,
-        goto: async () => {
-          const request = (path, navigation = false) => ({
-            url: () => origin + path, isNavigationRequest: () => navigation, method: () => 'GET',
-          });
-          const respond = (request, data) => {
-            const response = { url: () => request.url(), request: () => request, status: () => 200,
-              frame: () => frame, headers: () => ({}), ok: () => true, json: async () => data };
-            emitter.emit('response', response);
-            return response;
-          };
-          const navigation = respond(request('/', true), {});
-          const identity = request('/backend-api/me');
-          emitter.emit('request', identity);
-          respond(identity, { email: 'account@example.test' });
-          const plan = request('/backend-api/accounts/check/test');
-          emitter.emit('request', plan);
-          const type = process.env.FIXTURE_PLAN || 'free';
-          const personal = { account: { structure: 'personal', is_deactivated: false,
-            plan_type: type === 'mixed' ? 'free' : type } };
-          respond(plan, type === 'unknown' ? {} : { accounts: type === 'mixed'
-            ? { default: personal, work: { account: { plan_type: 'plus' } } }
-            : { default: personal } });
-          await Promise.resolve();
-          return navigation;
-        },
-      });
+      const makePage = () => {
+        const emitter = new EventEmitter();
+        const frame = {};
+        let url = 'about:blank';
+        const neutral = {
+          or() { return this; }, filter() { return this; }, first() { return this; },
+          async isVisible() { return false; }, async evaluateAll() { return []; },
+        };
+        return Object.assign(emitter, {
+          name: profile.name,
+          url: () => url, isClosed: () => false, mainFrame: () => frame, frames: () => [],
+          title: async () => 'ChatGPT', setDefaultTimeout() {},
+          getByText: () => neutral, getByRole: () => neutral, locator: () => neutral,
+          goto: async target => {
+            url = target;
+            const request = (path, navigation = false) => ({
+              url: () => origin + path, isNavigationRequest: () => navigation, method: () => 'GET',
+            });
+            const respond = (request, data) => {
+              const response = { url: () => request.url(), request: () => request, status: () => 200,
+                frame: () => frame, headers: () => ({}), ok: () => true, json: async () => data };
+              emitter.emit('response', response);
+              return response;
+            };
+            const navigation = respond(request('/', true), {});
+            const identity = request('/backend-api/me');
+            emitter.emit('request', identity);
+            respond(identity, { email: 'account@example.test' });
+            const plan = request('/backend-api/accounts/check/test');
+            emitter.emit('request', plan);
+            const type = process.env.FIXTURE_PLAN || 'free';
+            const personal = { account: { structure: 'personal', is_deactivated: false,
+              plan_type: type === 'mixed' ? 'free' : type } };
+            respond(plan, type === 'unknown' ? {} : { accounts: type === 'mixed'
+              ? { default: personal, work: { account: { plan_type: 'plus' } } }
+              : { default: personal } });
+            await Promise.resolve();
+            return navigation;
+          },
+        });
+      };
+      const pages = [makePage()];
       const context = {
-        pages: () => [{ closedStartupTab: true }],
-        newPage: async () => page,
+        pages: () => pages,
+        newPage: async () => { const page = makePage(); pages.push(page); return page; },
         newCDPSession: async target => {
-          if (target !== page) throw new Error('The startup tab is already closed.');
+          if (target !== pages.at(-1) || target === pages[0]) throw new Error('Expected a new page.');
           return { send: async () => ({ windowId: 1 }), detach: async () => {} };
         },
       };

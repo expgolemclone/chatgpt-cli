@@ -55,15 +55,17 @@ test('five round-robin loops finish five rounds per session, skip non-free and i
         const session = await context.newCDPSession(context.pages()[0]);
         await assert.rejects(session.send('Browser.getBrowserCommandLine'), /--enable-automation.*not set/);
         await session.detach();
+        const startupPage = context.pages()[0];
         const newPageSession = context.newCDPSession.bind(context);
         context.newCDPSession = async (...args) => {
+          const stage = args[0] === startupPage ? 'startup' : 'chat';
           const pageSession = await newPageSession(...args);
           const send = pageSession.send.bind(pageSession);
           pageSession.send = async (...command) => {
             const result = await send(...command);
             if (command[0] === 'Browser.setWindowBounds') {
               assert.equal(command[1].bounds.windowState, 'minimized');
-              console.log(JSON.stringify({ event: 'fixture-window-minimized', ...details }));
+              console.log(JSON.stringify({ event: 'fixture-window-minimized', ...details, stage }));
             }
             return result;
           };
@@ -204,10 +206,13 @@ test('five round-robin loops finish five rounds per session, skip non-free and i
         assert.deepEqual(records.filter(record => ['fixture-profile-opened', 'fixture-profile-closed'].includes(record.event))
           .map(record => `${record.event}:${visitOf(record)}`),
         scenario.visits.flatMap(visit => [`fixture-profile-opened:${visit}`, `fixture-profile-closed:${visit}`]));
-        assert.deepEqual(visitsFor('fixture-window-minimized'), scenario.visits);
+        assert.deepEqual(records.filter(record => record.event === 'fixture-window-minimized')
+          .map(record => `${visitOf(record)}:${record.stage}`),
+        scenario.visits.flatMap(visit => [`${visit}:startup`, `${visit}:chat`]));
         assert.deepEqual(visitsFor('fixture-navigated'), scenario.visits);
         for (const visit of scenario.visits) {
-          const minimized = records.findIndex(record => record.event === 'fixture-window-minimized' && visitOf(record) === visit);
+          const minimized = records.findIndex(record => record.event === 'fixture-window-minimized' &&
+            visitOf(record) === visit && record.stage === 'chat');
           const navigated = records.findIndex(record => record.event === 'fixture-navigated' && visitOf(record) === visit);
           assert.ok(minimized >= 0 && minimized < navigated);
         }

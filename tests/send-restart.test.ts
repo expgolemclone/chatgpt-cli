@@ -121,9 +121,10 @@ test('send closes only the named Edge profile, retaining its data and leaving ot
         const context = browser.contexts()[0];
         assert.ok((await context.cookies(${JSON.stringify(origin)})).some(cookie =>
           cookie.name === 'identity' && cookie.value === 'retained-cookie'), 'Saved authentication survives termination.');
-        const page = context.pages()[0];
+        const page = await context.newPage();
         await page.goto(${JSON.stringify(origin)});
         assert.equal(await page.evaluate(() => localStorage.getItem('identity')), 'retained-storage');
+        await page.close();
         await context.route('**/*', route => {
           const url = new URL(route.request().url());
           if (url.origin !== 'https://chatgpt.com') return route.abort();
