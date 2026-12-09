@@ -17,7 +17,8 @@ test('catalog contains complete independent prompts across varied subjects and m
     for (const prompt of kind.prompts) {
       assert.match(prompt.id, /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
       assert.equal(prompt.text, prompt.text.trim());
-      assert.ok(prompt.text.length > 80, prompt.id);
+      const prose = (kind.prefix + prompt.text).replace(/```[\s\S]*?```/g, '').trim();
+      assert.ok(prose.length > 0 && prose.length <= 120, prompt.id);
       assert.doesNotMatch(prompt.text.replace(/\P{Punctuation}/gu, ''), /[\u3000-\u303f\uff00-\uffef]/);
       assert.doesNotMatch(prompt.text, /コードレビューについて|開発するチーム向けに/);
     }
@@ -39,9 +40,10 @@ test('selection preserves complete prompt bodies, code blocks, image commands, a
       assert.match(prompt.text, /```\w+\n/);
       assert.doesNotMatch(prompt.text, /@create image/);
     } else if (prompt.id.startsWith('image-')) {
-      assert.match(prompt.text, /^@create image\n文字や企業ロゴは入れないでください\.\n/);
+      assert.match(prompt.text, /^@create image\n文字や企業ロゴなし\.\n/);
       assert.doesNotMatch(prompt.text, /```/);
     } else {
+      assert.match(prompt.text, /^従業員約3000人の東証プライム上場企業に勤務しています\.\n/);
       assert.match(prompt.text, /Codex/);
       assert.doesNotMatch(prompt.text, /@create image|```/);
     }
