@@ -75,6 +75,12 @@ function fixture() {
 
 const options = { url: origin + '/', pollMs: 1, readyTimeoutMs: 100, answerTimeoutMs: 100 };
 
+test('a different account cannot receive a profile batch', async () => {
+  const f = fixture();
+  await assert.rejects(runChat(f.page, [prompt], { ...options, expectedEmail: 'other@example.test' }), /Account changed/);
+  assert.equal(f.state.sent, 0);
+});
+
 test('an in-flight native plan refresh resolves before a single submission', async () => {
   const f = fixture();
   const events: string[] = [];

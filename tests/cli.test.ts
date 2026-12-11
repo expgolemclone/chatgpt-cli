@@ -13,7 +13,7 @@ const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 test('the standalone CLI discovers the default collection and validates each command before side effects', async t => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-cli-test-');
   const localAppData = join(temporary, 'localappdata');
-  const root = join(localAppData, 'chatgpt-cli', 'profiles');
+  const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
   const env = { ...process.env, LOCALAPPDATA: localAppData, PATH: dirname(process.execPath) };
   const lock = new URL('./fixtures/send-lock.mjs', import.meta.url).href;
@@ -87,7 +87,7 @@ test('the standalone CLI discovers the default collection and validates each com
       rmSync(logs, { recursive: true });
     });
 
-    await t.test('elevated live commands stop before touching Edge, profiles, logs, or the ledger', () => {
+    await t.test('elevated live commands stop before touching Brave, profiles, logs, or the ledger', () => {
       const elevated = join(temporary, 'elevated.mjs');
       writeFileSync(elevated, [
         'import koffi from ' + JSON.stringify(import.meta.resolve('koffi')) + ';',
@@ -119,12 +119,13 @@ test('the standalone CLI discovers the default collection and validates each com
   }
 });
 
-test('dedicated directories reject normal Edge data, files, and links', () => {
+test('dedicated directories reject normal browser data, files, and links', () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-dedicated-dir-');
   try {
     const local = process.env.LOCALAPPDATA!;
-    const normal = join(local, 'Microsoft', 'Edge', 'User Data');
-    for (const path of [local, normal, join(normal, 'Default'), 'relative']) {
+    const normalEdge = join(local, 'Microsoft', 'Edge', 'User Data');
+    const normalBrave = join(local, 'BraveSoftware', 'Brave-Browser', 'User Data');
+    for (const path of [local, normalEdge, join(normalEdge, 'Default'), normalBrave, join(normalBrave, 'Default'), 'relative']) {
       assert.throws(() => assertDedicatedDirectory(path, false));
     }
     const file = join(temporary, 'file');

@@ -14,7 +14,7 @@ const preload = new URL('./fixtures/send-lock.mjs', import.meta.url).href;
 test('send is exclusive across processes and recovers when its owner is killed', async () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-send-lock-');
   const localAppData = join(temporary, 'localappdata');
-  const profile = createProfile(join(localAppData, 'chatgpt-cli', 'profiles'));
+  const profile = createProfile(join(localAppData, 'chatgpt-cli', 'brave-profiles'));
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
   const env = { ...process.env, LOCALAPPDATA: localAppData };
   const holder = spawn(process.execPath, ['--import', preload, '--input-type=module', '-e', `

@@ -3,8 +3,8 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { LoginRequiredError, NonFreeAccountError, runChat } from './chat.ts';
-import { AccessBlockedError } from './browser/account.ts';
-import { assertStandardUser, launchProfile } from './browser/edge.ts';
+import { AccessBlockedError, emailPattern } from './browser/account.ts';
+import { assertStandardUser, launchProfile } from './browser/brave.ts';
 import { listProfiles } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
 import { isKnownNonFree, promptHistoryFor, readSendHistory } from './storage/history.ts';
@@ -44,7 +44,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
       console.log('No eligible profiles to send to.');
       return;
     }
-    console.error('Warning: send closes open Edge windows in the selected eligible dedicated profiles. Unsaved drafts may be lost.');
+    console.error('Warning: send closes open Brave windows in the selected eligible dedicated profiles. Unsaved drafts may be lost.');
     const { terminateProfiles } = await import('./browser/processes.ts');
     const terminated = await terminateProfiles(profiles);
     mkdirSync(logs, { recursive: true });
@@ -81,15 +81,16 @@ export async function send(root: string, profileName?: string, seed: string = ra
           for (const { pid } of await terminateProfiles([profile])) {
             log('profile-terminated', { profile: profile.name, pid });
           }
-          const edge = await launchProfile(profile);
+          const browser = await launchProfile(profile);
           try {
-            const page = await edge.context.newPage();
-            const windowSession = await edge.context.newCDPSession(page);
+            const page = await browser.context.newPage();
+            const windowSession = await browser.context.newCDPSession(page);
             try {
               const { windowId } = await windowSession.send('Browser.getWindowForTarget');
               await windowSession.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
             } finally { await windowSession.detach(); }
             await runChat(page, prompts, {
+              ...(emailPattern.test(profile.name) && { expectedEmail: profile.name }),
               beforeSend: () => pace(lastSend, minSendGapMs),
               onEvent: (event, prompt) => {
                 if (event === 'sending') {
@@ -101,7 +102,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
               onChallenge: event => log('challenge', { ...details, ...event }),
             });
           } finally {
-            await edge.close();
+            await browser.close();
             lastVisitEnd = Date.now();
           }
           log('session-completed', details);

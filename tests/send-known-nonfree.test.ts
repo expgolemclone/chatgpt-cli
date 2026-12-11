@@ -14,7 +14,7 @@ const lock = new URL('./fixtures/send-lock.mjs', import.meta.url).href;
 function fixture() {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-known-nonfree-');
   const localAppData = join(directory, 'localappdata');
-  const root = join(localAppData, 'chatgpt-cli', 'profiles');
+  const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
   const trace = join(directory, 'trace.jsonl');
   const preload = join(directory, 'fixture.mjs');
@@ -23,7 +23,7 @@ function fixture() {
     import { appendFileSync } from 'node:fs';
     const trace = (event, data = {}) => appendFileSync(process.env.TRACE, JSON.stringify({ event, ...data }) + '\\n');
     export async function assertStandardUser() {}
-    export async function openProfile() { throw new Error('Unexpected manual Edge open'); }
+    export async function openProfile() { throw new Error('Unexpected manual Brave open'); }
     export async function launchProfile(profile) {
       trace('launch', { profile: profile.name });
       const origin = 'https://chatgpt.com';
@@ -104,7 +104,7 @@ function fixture() {
     import { registerHooks } from 'node:module';
     registerHooks({
       resolve(specifier, context, next) {
-        if (specifier === './browser/edge.ts' || specifier === './edge.ts') return { url: 'fixture:edge', shortCircuit: true };
+        if (specifier === './browser/brave.ts' || specifier === './brave.ts') return { url: 'fixture:edge', shortCircuit: true };
         if (specifier === './browser/processes.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:chat', shortCircuit: true };
         if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:pacing', shortCircuit: true };
@@ -125,7 +125,7 @@ function fixture() {
   return { directory, root, logs, trace, run, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
-test('legacy non-free history prevents process termination and Edge launches, including explicit profiles', () => {
+test('legacy non-free history prevents process termination and Brave launches, including explicit profiles', () => {
   const f = fixture();
   try {
     const paid = createNamedProfile(f.root, 'Paid@example.test');

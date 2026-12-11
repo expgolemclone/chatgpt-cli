@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { isAllowedOrigin, isLoginUrl, parseIdentity, parsePlan, type Account } from '../src/browser/account.ts';
-import { claimAccess, classifyProfile, inspectProfile } from '../src/browser/inspect.ts';
+import { claimAccess, classifyProfile } from '../src/browser/inspect.ts';
 import { createProfile, listProfiles } from '../src/browser/profiles.ts';
 
 const identity = { status: 200, settled: true, validJson: true, email: 'a@example.test' } as const;
@@ -30,6 +29,8 @@ test('native metadata keeps personal ledger plans separate from all-workspace se
 
 test('inspection requires current native identity and never infers login or plan from directory names', () => {
   assert.equal(classifyProfile({ identity, plan }, false).state, 'plus');
+  assert.equal(classifyProfile({ identity, plan }, false, 'A@EXAMPLE.TEST').status, 'logged_in');
+  assert.equal(classifyProfile({ identity, plan }, false, 'other@example.test').reason, 'account_mismatch');
   assert.equal(classifyProfile({ identity }, false).state, '不明');
   assert.equal(classifyProfile({ identity }, true).status, 'unknown');
   assert.equal(classifyProfile({}, true).status, 'logged_out');
@@ -127,62 +128,3 @@ test('inspection cooldown persists across processes and cannot be bypassed by in
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-test('real Edge inspection observes native responses, redacts credentials, persists blocks, and never sends', async () => {
-  const temporary = mkdtempSync('C:/dev/tmp/gpt-inspection-');
-  let mode = 'plus';
-  let requests = 0;
-  const server = createServer((request, response) => {
-    requests++;
-    assert.equal(request.method, 'GET');
-    response.setHeader('content-type', 'application/json');
-    if (request.url === '/backend-api/me') {
-      response.statusCode = mode === 'blocked' ? 403 : 200;
-      response.end(JSON.stringify({ email: 'a@example.test', accessToken: 'SECRET' }));
-    } else if (request.url?.startsWith('/backend-api/accounts/check/')) {
-      response.end(JSON.stringify({ accounts: { default: { account: {
-        structure: 'personal', is_deactivated: false, plan_type: 'plus',
-      } } } }));
-    } else if (mode === 'redirect-auth-login' && request.url === '/') {
-      response.writeHead(302, { location: '/auth/login?next=%2Fsettings%2Faccount' });
-      response.end();
-    } else if (request.url?.startsWith('/auth/login')) {
-      response.setHeader('content-type', 'text/html; charset=utf-8');
-      response.end('<title>ChatGPT</title><h1>ログインまたは新規登録</h1><input type="email" name="username"><button>続ける</button>');
-    } else {
-      response.setHeader('content-type', 'text/html');
-      response.end(`<title>Local inspection fixture</title><script>
-        fetch('/backend-api/me'); fetch('/backend-api/accounts/check/test');
-      </script>`);
-    }
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  try {
-    const address = server.address();
-    assert.ok(address && typeof address !== 'string');
-    const url = `http://127.0.0.1:${address.port}/`;
-    const profile = createProfile(join(temporary, 'profiles'));
-    const value = await inspectProfile(profile, { url, readyTimeoutMs: 3000 });
-    assert.equal(value.status, 'logged_in');
-    assert.equal(value.email_address, 'a@example.test');
-    assert.equal(value.state, 'plus');
-    assert.equal(JSON.stringify(value).includes('SECRET'), false);
-    const before = requests;
-    assert.match((await inspectProfile(profile, { url })).reason, /access_cooldown/);
-    assert.equal(requests, before);
-    mode = 'redirect-auth-login';
-    const redirected = createProfile(join(temporary, 'profiles'));
-    const signedOut = await inspectProfile(redirected, { url, readyTimeoutMs: 2000 });
-    assert.equal(signedOut.status, 'logged_out');
-    assert.equal(signedOut.reason, 'login_surface_without_authenticated_identity');
-    mode = 'blocked';
-    const blocked = createProfile(join(temporary, 'profiles'));
-    const blockedAt = Date.now();
-    assert.match((await inspectProfile(blocked, { url })).reason, /http_403/);
-    const cooldown = JSON.parse(readFileSync(join(blocked.path, '.gpt-usage-access.json'), 'utf8'));
-    assert.ok(Date.parse(cooldown.next_allowed_at) >= blockedAt + 30 * 60_000);
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    rmSync(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  }
-});

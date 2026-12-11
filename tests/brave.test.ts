@@ -5,7 +5,7 @@ import { chromium, type Browser } from 'playwright';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { launchProfile, parseEndpoint } from '../src/browser/edge.ts';
+import { launchProfile, parseEndpoint } from '../src/browser/brave.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 
 test('CDP endpoint metadata accepts only a loopback browser path and valid port', () => {
@@ -19,7 +19,7 @@ test('CDP endpoint metadata accepts only a loopback browser path and valid port'
 });
 
 test('changed identities and linked CDP metadata cannot launch or redirect inspection', async () => {
-  const temporary = mkdtempSync('C:/dev/tmp/gpt-edge-boundary-');
+  const temporary = mkdtempSync('C:/dev/tmp/gpt-brave-boundary-');
   try {
     const profile = createProfile(join(temporary, 'profiles'));
     const identity = join(profile.path, '.gpt-usage-id');
@@ -35,13 +35,13 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
     assert.equal(readFileSync(outside, 'utf8'), 'untouched');
     rmSync(marker);
     writeFileSync(marker, '12345\nhttps://outside.invalid/');
-    await assert.rejects(launchProfile(profile), /Invalid Edge CDP endpoint/);
+    await assert.rejects(launchProfile(profile), /Invalid Brave CDP endpoint/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
 for (const exits of [true, false]) {
   test(`cleanup verifies the owned parent after taskkill reports a child failure: exits=${exits}`, async t => {
-    const temporary = mkdtempSync('C:/dev/tmp/gpt-edge-cleanup-');
+    const temporary = mkdtempSync('C:/dev/tmp/gpt-brave-cleanup-');
     const profile = createProfile(join(temporary, 'profiles'));
     const child = new ChildProcess();
     Object.defineProperty(child, 'pid', { value: 32123 });
@@ -50,8 +50,20 @@ for (const exits of [true, false]) {
     let disconnected = false;
     let clock = 0;
     const commands: string[] = [];
+    const select = () => {
+      let value = '';
+      return { selectOption: async (next: string) => { value = next; }, inputValue: async () => value };
+    };
+    const controls: Record<string, unknown> = {
+      '#adControlType': select(), '#cookieControlType': select(),
+      '#fingerprintingToggleControlType': { evaluate: async () => true },
+    };
+    const page = {
+      url: () => 'about:blank', setDefaultTimeout() {}, goto: async () => {},
+      locator: () => ({ locator: (selector: string) => controls[selector] }),
+    };
     const context = {
-      pages: () => [{ url: () => 'about:blank' }],
+      pages: () => [page],
       newCDPSession: async () => ({
         send: async (method: string) => {
           commands.push(method);
@@ -68,7 +80,7 @@ for (const exits of [true, false]) {
     } as unknown as Browser;
     t.mock.method(Date, 'now', () => clock += 11_000);
     t.mock.method(childProcess, 'execFileSync', ((file: string, args: string[]) => {
-      if (file === 'reg.exe') return 'REG_SZ C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe';
+      if (file === 'reg.exe') return 'REG_SZ C:\\Program Files\\Microsoft\\Brave\\Application\\brave.exe';
       if (file === 'netstat.exe') return child.exitCode === null ? 'TCP 127.0.0.1:12345 0.0.0.0:0 LISTENING 32123' : '';
       assert.equal(file, 'taskkill.exe');
       assert.deepEqual(args, ['/PID', '32123', '/T', '/F']);
@@ -90,7 +102,7 @@ for (const exits of [true, false]) {
       assert.deepEqual(commands, ['Browser.getWindowForTarget', 'Browser.setWindowBounds', 'Browser.getWindowBounds']);
       if (exits) await edge.close();
       else await assert.rejects(edge.close(), error => error instanceof Error &&
-        error.message === 'Owned Edge process did not exit.' && error.cause === terminationError);
+        error.message === 'Owned Brave process did not exit.' && error.cause === terminationError);
       assert.equal(killed, true);
       assert.equal(disconnected, exits);
     } finally {

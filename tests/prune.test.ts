@@ -99,7 +99,7 @@ test('CLI inspects once and applies the current confirmation without opening a b
       ['confirmed', 'delete\n', 'deleted'], ['declined', 'no\n', 'kept'], ['closed', '', 'closed'],
     ] as const) {
       const localAppData = join(temporary, name, 'localappdata');
-      const root = join(localAppData, 'chatgpt-cli', 'profiles');
+      const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
       const profile = createProfile(root);
       const target = join(root, 'user@example.test');
       renameSync(profile.path, target);

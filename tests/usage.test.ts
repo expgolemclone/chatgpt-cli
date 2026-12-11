@@ -20,7 +20,7 @@ const unknown = () => inspection(null, '不明', 'unknown', 'fixture');
 function fixture() {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-usage-test-');
   const localAppData = join(temporary, 'localappdata');
-  const root = join(localAppData, 'chatgpt-cli', 'profiles');
+  const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
   const ledger = join(temporary, 'private-data', 'ledger.csv');
   mkdirSync(join(temporary, 'private-data'));
   writeFileSync(ledger, fixtureCsv);
@@ -175,7 +175,7 @@ test('profile and ledger locks exclude other CLI processes and release after ins
   try {
     await started;
     const otherLocal = join(f.temporary, 'other-pc');
-    createProfile(join(otherLocal, 'chatgpt-cli', 'profiles'));
+    createProfile(join(otherLocal, 'chatgpt-cli', 'brave-profiles'));
     const tty = join(f.temporary, 'tty.mjs');
     writeFileSync(tty, "Object.defineProperty(process.stdin, 'isTTY', {value:true}); Object.defineProperty(process.stdout, 'isTTY', {value:true});");
     for (const [local, ...args] of [

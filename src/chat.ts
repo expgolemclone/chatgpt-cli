@@ -14,6 +14,7 @@ export interface ChatOptions extends AccessOptions {
   url?: string;
   readyTimeoutMs?: number;
   answerTimeoutMs?: number;
+  expectedEmail?: string;
   beforeSend?: () => Promise<void>;
   onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt) => void;
 }
@@ -74,7 +75,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
   const onChallenge = (event: ChallengeEvent) => options.onChallenge?.({ ...event, stage });
   const accessOptions = { ...options, onChallenge };
   const { account, dispose } = observeAccount(page, origin, onChallenge);
-  let expectedEmail = image?.expectedEmail?.toLowerCase();
+  let expectedEmail = (image?.expectedEmail ?? options.expectedEmail)?.toLowerCase();
   const hasRequiredPlan = () => {
     if (!image) {
       if (account.plan?.settled && account.plan.sending === 'non-free') {

@@ -20,14 +20,18 @@ function localAppData(): string {
 }
 
 export function profileRoot(): string {
-  return join(localAppData(), 'chatgpt-cli', 'profiles');
+  return join(localAppData(), 'chatgpt-cli', 'brave-profiles');
 }
 
 export function assertDedicatedDirectory(path: string, required: boolean): void {
   if (!absolute(path)) throw new Error('Dedicated profile directories must be absolute.');
-  const normalEdge = join(localAppData(), 'Microsoft', 'Edge', 'User Data');
-  if (containsPath(normalEdge, path) || containsPath(path, normalEdge)) {
-    throw new Error('Normal Edge user data and its parent directories cannot be used for automation.');
+  for (const [browser, directory] of [
+    ['Edge', join(localAppData(), 'Microsoft', 'Edge', 'User Data')],
+    ['Brave', join(localAppData(), 'BraveSoftware', 'Brave-Browser', 'User Data')],
+  ]) {
+    if (containsPath(directory!, path) || containsPath(path, directory!)) {
+      throw new Error(`Normal ${browser} user data and its parent directories cannot be used for automation.`);
+    }
   }
   assertProfileDirectory(path, required);
 }

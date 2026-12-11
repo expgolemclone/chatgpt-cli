@@ -5,9 +5,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { profileDirectory, terminateProfiles } from '../src/browser/processes.ts';
+import { braveExecutable } from '../src/browser/brave.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 
-const executable = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+const executable = braveExecutable();
 const profilePath = "C:\\dedicated profiles\\日本語's account@example.test";
 const command = (arguments_: string) => '"' + executable + '" ' + arguments_;
 const matches = (commandLine: string) => profileDirectory(commandLine) === resolve(profilePath).toLowerCase();
@@ -56,7 +57,7 @@ test('Windows parsing rejects ordinary profiles, ambiguous switches, URL lookali
     'Drive-relative roots cannot be resolved using a different process working directory.');
 });
 
-test('termination validates identities and excludes normal Edge before touching browsers', async () => {
+test('termination validates identities and excludes normal browser data before touching browsers', async () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-termination-boundary-');
   try {
     const profile = createProfile(join(temporary, 'profiles'));
@@ -64,11 +65,13 @@ test('termination validates identities and excludes normal Edge before touching 
     await assert.rejects(terminateProfiles([profile]), /identity changed/);
     await assert.rejects(terminateProfiles([{ ...profile, name: 'normal',
       path: join(process.env.LOCALAPPDATA!, 'Microsoft', 'Edge', 'User Data') }]), /Normal Edge/);
+    await assert.rejects(terminateProfiles([{ ...profile, name: 'normal',
+      path: join(process.env.LOCALAPPDATA!, 'BraveSoftware', 'Brave-Browser', 'User Data') }]), /Normal Brave/);
     assert.deepEqual(await terminateProfiles([]), []);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-test('a non-Edge executable with the selected directory in its command line is never terminated', async () => {
+test('a non-Brave executable with the selected directory in its command line is never terminated', async () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-termination-executable-');
   const profile = createProfile(join(temporary, 'profiles'));
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)',

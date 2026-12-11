@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { AccessBlockedError, assertAccess, isAllowedOrigin, isLoginSurface, observeAccount, type AccessOptions, type Account } from './account.ts';
-import { launchProfile } from './edge.ts';
+import { AccessBlockedError, assertAccess, emailPattern, isAllowedOrigin, isLoginSurface, observeAccount, type AccessOptions, type Account } from './account.ts';
+import { launchProfile } from './brave.ts';
 import { assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
 import { recordProfilePlan } from '../storage/history.ts';
@@ -17,7 +17,7 @@ class InspectionError extends Error {}
 const result = (status: Inspection['status'], reason: string, email_address: string | null = null,
   state: Inspection['state'] = '不明'): Inspection => ({ status, email_address, state, reason });
 
-export function classifyProfile(account: Account, loginVisible: boolean): Inspection {
+export function classifyProfile(account: Account, loginVisible: boolean, expectedEmail?: string): Inspection {
   if (account.block) return result('unknown', `http_${account.block.status}`);
   const identity = account.identity;
   if (identity) {
@@ -25,6 +25,9 @@ export function classifyProfile(account: Account, loginVisible: boolean): Inspec
     if (identity.status === 200 && identity.validJson) {
       if (!identity.email) return result('unknown', 'identity_email_missing');
       if (loginVisible) return result('unknown', 'conflicting_login_signals');
+      if (expectedEmail && identity.email.toLowerCase() !== expectedEmail.toLowerCase()) {
+        return result('unknown', 'account_mismatch');
+      }
       if (!account.plan) return result('logged_in', 'plan_response_missing', identity.email);
       if (account.plan.status !== 200) return result('logged_in', `plan_http_${account.plan.status}`, identity.email);
       return result('logged_in', account.plan.personal === '不明' ? 'plan_unrecognized' : 'native_profile_confirmed',
@@ -64,13 +67,13 @@ export function claimAccess(path: string, now = Date.now()): void {
 /** Inspect one profile without submitting messages or issuing private API requests. */
 export async function inspectProfile(profile: Profile, options: AccessOptions & { url?: string; readyTimeoutMs?: number } = {}): Promise<Inspection> {
   let stage = 'browser_launch';
-  let edge: Awaited<ReturnType<typeof launchProfile>> | undefined;
+  let browser: Awaited<ReturnType<typeof launchProfile>> | undefined;
   let observation: ReturnType<typeof observeAccount> | undefined;
   try {
     assertIdentity(profile);
     claimAccess(profile.path);
-    edge = await launchProfile(profile);
-    const page = edge.context.pages().find(page => page.url() === 'about:blank');
+    browser = await launchProfile(profile);
+    const page = browser.context.pages().find(page => page.url() === 'about:blank');
     if (!page) throw new InspectionError('blank_page_missing');
     page.setDefaultTimeout(5000);
     const url = options.url ?? 'https://chatgpt.com/#settings/Account';
@@ -107,7 +110,7 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
       if (!isAllowedOrigin(page.url(), origin)) throw new InspectionError('navigation_origin_changed');
       // A signed-out surface can appear briefly while authentication is still loading.
       if (now >= deadline || (account.identity?.status === 200 && account.identity.settled && account.plan?.settled)) {
-        const inspection = classifyProfile(account, visible);
+        const inspection = classifyProfile(account, visible, emailPattern.test(profile.name) ? profile.name : undefined);
         if (inspection.status === 'logged_in' && account.plan?.settled && account.plan.sending !== 'unknown') {
           recordProfilePlan(profile, account.plan.sending);
         }
@@ -124,7 +127,7 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
     return result('unknown', `${stage}:${reason}`);
   } finally {
     observation?.dispose();
-    await edge?.close();
+    await browser?.close();
   }
 }
 

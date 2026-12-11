@@ -1,7 +1,7 @@
 import koffi from 'koffi';
 import { isAbsolute, parse, resolve } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { edgeExecutable } from './edge.ts';
+import { braveExecutable } from './brave.ts';
 import { assertIdentity, type Profile } from './profiles.ts';
 
 const kernel = koffi.load('kernel32.dll');
@@ -22,7 +22,7 @@ const unicode = koffi.struct({ length: 'uint16_t', maximum: 'uint16_t', buffer: 
 export function profileDirectory(command: string): string | undefined {
   const count = [0];
   const pointer = argv(command, count);
-  if (!pointer) throw new Error('Cannot parse the Edge command line; no prompts will be sent.');
+  if (!pointer) throw new Error('Cannot parse the Brave command line; no prompts will be sent.');
   let arguments_: string[];
   try {
     arguments_ = koffi.decode(pointer, 'str16', count[0]!) as string[];
@@ -46,19 +46,19 @@ function commandLine(handle: number | bigint): string | undefined {
   const status = query(handle, 60 /* ProcessCommandLineInformation */, buffer, buffer.length, null);
   if (status !== 0) {
     if (wait(handle, 0) === 0) return undefined; // The process exited during enumeration.
-    throw new Error('Cannot read a running Edge command line.');
+    throw new Error('Cannot read a running Brave command line.');
   }
   const value = koffi.decode(buffer, unicode) as { length: number; buffer: bigint };
   const offset = Number(value.buffer - koffi.address(buffer));
   if (value.length % 2 || offset < koffi.sizeof(unicode) || offset + value.length > buffer.length) {
-    throw new Error('Incomplete Edge command line.');
+    throw new Error('Incomplete Brave command line.');
   }
   return buffer.toString('utf16le', offset, offset + value.length);
 }
 
 // Keep each query handle open while yielding so its PID cannot be recycled by the caller.
 function* runningProfileProcesses(profiles: Profile[]) {
-  const executable = resolve(edgeExecutable()).toLowerCase();
+  const executable = resolve(braveExecutable()).toLowerCase();
   let pids = new Uint32Array(256);
   const used = [0];
   for (;;) {
@@ -100,11 +100,11 @@ export async function terminateProfiles(profiles: Profile[]): Promise<{ profile:
     try {
       for (const { profile, pid } of runningProfileProcesses(profiles)) {
         const owned: number | bigint = open(0x1 | 0x100000 /* TERMINATE | SYNCHRONIZE */, 0, pid);
-        if (!owned) throw new Error('Cannot terminate the selected Edge profile; no prompts will be sent.');
+        if (!owned) throw new Error('Cannot terminate the selected Brave profile; no prompts will be sent.');
         targets.push({ profile, pid, handle: owned });
       }
       if (!targets.length) return terminated;
-      if (Date.now() >= deadline) throw new Error('Selected Edge profiles did not exit; no prompts will be sent.');
+      if (Date.now() >= deadline) throw new Error('Selected Brave profiles did not exit; no prompts will be sent.');
       // Finish selection before terminating anything, so discovery/permission errors cannot partially kill the batch.
       // A child process already tearing down via its parent browser job can return ERROR_ACCESS_DENIED before its handle signals.
       const failed: typeof targets = [];
@@ -116,8 +116,8 @@ export async function terminateProfiles(profiles: Profile[]): Promise<{ profile:
       while (targets.some(target => wait(target.handle, 0) !== 0)) {
         if (Date.now() >= deadline) {
           throw new Error(failed.some(target => wait(target.handle, 0) !== 0)
-            ? 'Selected Edge profile could not be terminated; no prompts will be sent.'
-            : 'Selected Edge profiles did not exit; no prompts will be sent.');
+            ? 'Selected Brave profile could not be terminated; no prompts will be sent.'
+            : 'Selected Brave profiles did not exit; no prompts will be sent.');
         }
         await setTimeout(100);
       }
