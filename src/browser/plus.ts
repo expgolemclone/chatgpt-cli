@@ -1,5 +1,6 @@
-import { dirname } from 'node:path';
-import { acquirePathLock } from '../storage/lock.ts';
+import { join } from 'node:path';
+import { profilePlanHint, readSendHistory } from '../storage/history.ts';
+import { acquirePathLock, isLockedError } from '../storage/lock.ts';
 import { openProfile } from './chromium.ts';
 import { inspectProfiles, observeProfile, type Inspection } from './inspect.ts';
 import { isProfileRunning } from './processes.ts';
@@ -11,11 +12,26 @@ const confirmedPlus = (inspection: Inspection) => inspection.status === 'logged_
 
 /** Open only a profile whose current personal account is confirmed Plus. */
 export async function openPlusProfile(base: string): Promise<Profile> {
-  const profiles = listAllProfiles(base);
-  if (!profiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
+  const listed = listAllProfiles(base);
+  if (!listed.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
+  const history = readSendHistory(join(base, 'logs'));
+  const rank = (profile: Profile) => {
+    const hint = profilePlanHint(history, profile);
+    return hint === 'non-free' ? 0 : hint === 'unknown' ? 1 : 2;
+  };
+  const profiles = [...listed].sort((a, b) => rank(a) - rank(b));
   let inUseCount = 0;
   for await (const { profile, inspection } of inspectProfiles(profiles, async profile => {
-    const release = await acquirePathLock(dirname(profile.path));
+    let release: (() => Promise<void>) | undefined;
+    try {
+      release = await acquirePathLock(profile.path);
+    } catch (error) {
+      if (isLockedError(error)) {
+        inUseCount++;
+        return inUse;
+      }
+      throw error;
+    }
     try {
       if (isProfileRunning(profile)) {
         inUseCount++;

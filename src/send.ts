@@ -8,7 +8,7 @@ import { assertStandardUser, launchProfile } from './browser/chromium.ts';
 import { listAllProfiles, removeProfile } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
 import { accountKey, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
-import { acquirePathLock } from './storage/lock.ts';
+import { acquirePathLock, isLockedError } from './storage/lock.ts';
 
 const sessionCount = 5;
 const roundsPerSession = 5;
@@ -68,10 +68,14 @@ export async function send(root: string, profileName?: string, seed: string = ra
         log('session-started', details);
         console.error(`${profile.browser}/${profile.name}: session ${session + 1}/${sessionCount}.`);
         let sentInSession = false;
-        let releaseRoot: (() => Promise<void>) | undefined;
+        let releaseProfile: (() => Promise<void>) | undefined;
         try {
-          releaseRoot = await acquirePathLock(dirname(profile.path));
-          if (isProfileRunning(profile)) {
+          try {
+            releaseProfile = await acquirePathLock(profile.path);
+          } catch (error) {
+            if (!isLockedError(error)) throw error;
+          }
+          if (!releaseProfile || isProfileRunning(profile)) {
             batches.splice(batches.indexOf(batch), 1);
             failed = true;
             log('profile-skipped', { ...details, reason: 'in-use' });
@@ -165,7 +169,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
           console.error(`${profile.browser}/${profile.name}: ${reason} ${next}(${error instanceof Error ? error.message : String(error)}) Log: ${logFile}`);
           break sending;
         } finally {
-          await releaseRoot?.();
+          await releaseProfile?.();
         }
       }
     }

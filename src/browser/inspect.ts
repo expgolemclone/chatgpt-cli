@@ -151,7 +151,7 @@ export async function* inspectProfiles(profiles: Profile[], inspect: (profile: P
     if (finished !== undefined) await setTimeout(Math.max(0, 30_000 - (Date.now() - finished)));
     assertIdentity(profile);
     const inspection = await inspect(profile);
-    finished = Date.now();
+    if (inspection.reason !== 'profile_in_use') finished = Date.now();
     if (!['logged_in', 'logged_out', 'unknown'].includes(inspection.status) ||
         !['無料', 'plus', '不明'].includes(inspection.state)) throw new Error('Invalid profile inspection.');
     if (/http_(403|429)|access_cooldown|access_blocked/.test(inspection.reason)) {

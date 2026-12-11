@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { acquirePathLock } from '../src/storage/lock.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
@@ -64,7 +65,11 @@ function fixture() {
       },
       load(url, context, next) {
         const sources = ${JSON.stringify({ 'fixture:browser': browser, 'fixture:inspect': inspect,
-          'fixture:processes': processes, 'fixture:notify': notify, 'fixture:timers': 'export async function setTimeout() {}' })};
+          'fixture:processes': processes, 'fixture:notify': notify,
+          'fixture:timers': `import { appendFileSync } from 'node:fs';
+export async function setTimeout(ms) {
+  appendFileSync(process.env.TRACE, JSON.stringify({ event: 'sleep', ms }) + '\\n');
+}` })};
         return Object.hasOwn(sources, url) ? { format: 'module', source: sources[url], shortCircuit: true } : next(url, context);
       },
     });
@@ -91,13 +96,60 @@ test('Plus opening checks actual plans across browsers and leaves in-use profile
       [`brave/${free.name}`]: inspection('無料'), [`edge/${plus.name}`]: inspection('plus'),
     }) });
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.deepEqual(f.traces(), [
+    assert.deepEqual(f.traces().filter(trace => trace.event !== 'sleep'), [
       { event: 'inspect', browser: 'brave', name: free.name },
       { event: 'inspect', browser: 'edge', name: plus.name },
       { event: 'open', browser: 'edge', name: plus.name, url: 'https://chatgpt.com/' },
     ]);
     assert.ok(existsSync(inUse.path));
   } finally { f.dispose(); }
+});
+
+test('Plus opening skips locked profiles without pacing and prioritizes previously non-free profiles while verifying live', async () => {
+  const f = fixture();
+  let releaseBusy: (() => Promise<void>) | undefined;
+  try {
+    const free = createNamedProfile(join(f.base, 'brave-profiles'), 'a-free');
+    const recycled = createNamedProfile(join(f.base, 'brave-profiles'), '未ログイン-002');
+    const locked = createNamedProfile(join(f.base, 'edge-profiles'), 'b-locked', 'edge');
+    const downgraded = createNamedProfile(join(f.base, 'edge-profiles'), 'c-downgraded', 'edge');
+    const plus = createNamedProfile(join(f.base, 'edge-profiles'), 'd-plus', 'edge');
+    mkdirSync(join(f.base, 'logs'), { recursive: true });
+    writeFileSync(join(f.base, 'logs', 'history.jsonl'), [
+      JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped', profile: recycled.name, reason: 'non-free-account' }),
+      JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'sending', profile: free.name, profileId: free.id, promptId: 'p1' }),
+      JSON.stringify({ time: '2026-01-01T00:00:01Z', event: 'profile-skipped', profile: locked.name, profileId: locked.id, reason: 'non-free-account' }),
+      JSON.stringify({ time: '2026-01-01T00:00:02Z', event: 'profile-skipped', profile: plus.name, profileId: plus.id, reason: 'non-free-account' }),
+      JSON.stringify({ time: '2026-01-01T00:00:03Z', event: 'profile-skipped', profile: downgraded.name, profileId: downgraded.id, reason: 'non-free-account' }),
+    ].join('\n') + '\n');
+    releaseBusy = await acquirePathLock(locked.path);
+    const result = f.run({ INSPECTIONS: JSON.stringify({
+      [`brave/${free.name}`]: inspection('無料'),
+      [`edge/${downgraded.name}`]: inspection('無料'),
+      [`edge/${plus.name}`]: inspection('plus'),
+    }) });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(f.traces().filter(trace => trace.event !== 'sleep'), [
+      { event: 'inspect', browser: 'edge', name: downgraded.name },
+      { event: 'inspect', browser: 'edge', name: plus.name },
+      { event: 'open', browser: 'edge', name: plus.name, url: 'https://chatgpt.com/' },
+    ]);
+    assert.equal(f.traces().filter(trace => trace.event === 'sleep').length, 1);
+
+    rmSync(join(f.directory, 'trace.jsonl'));
+    const immediate = f.run({ IN_USE: JSON.stringify([`edge/${downgraded.name}`]), INSPECTIONS: JSON.stringify({
+      [`edge/${plus.name}`]: inspection('plus'),
+    }) });
+    assert.equal(immediate.status, 0, immediate.stdout + immediate.stderr);
+    assert.equal(f.traces().some(trace => trace.event === 'sleep'), false);
+    assert.deepEqual(f.traces(), [
+      { event: 'inspect', browser: 'edge', name: plus.name },
+      { event: 'open', browser: 'edge', name: plus.name, url: 'https://chatgpt.com/' },
+    ]);
+  } finally {
+    await releaseBusy?.();
+    f.dispose();
+  }
 });
 
 test('a hidden shortcut receives a visible error when no Plus profile can be opened', () => {

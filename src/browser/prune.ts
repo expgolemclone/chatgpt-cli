@@ -1,6 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { sep } from 'node:path';
-import { acquirePathLock } from '../storage/lock.ts';
+import { acquirePathLock, isLockedError } from '../storage/lock.ts';
 import { inspectProfile, inspectProfiles, type Inspection } from './inspect.ts';
 import { isProfileRunning } from './processes.ts';
 import { assertDedicatedDirectory, listProfiles, removeProfile, type Profile } from './profiles.ts';
@@ -16,8 +16,20 @@ export async function* pruneProfiles(root: string, confirm: ConfirmDeletion, ins
   const release = await acquirePathLock(root);
   try {
     const profiles = listProfiles(root, undefined, browser);
-    for await (const { profile, inspection } of inspectProfiles(profiles,
-      async profile => isProfileRunning(profile) ? inUse : inspect(profile))) {
+    for await (const { profile, inspection } of inspectProfiles(profiles, async profile => {
+      let releaseProfile: (() => Promise<void>) | undefined;
+      try {
+        releaseProfile = await acquirePathLock(profile.path);
+      } catch (error) {
+        if (isLockedError(error)) return inUse;
+        throw error;
+      }
+      try {
+        return isProfileRunning(profile) ? inUse : await inspect(profile);
+      } finally {
+        await releaseProfile();
+      }
+    })) {
       let { status, reason } = inspection;
       let action: 'keep' | 'deleted' = 'keep';
       if (status === 'logged_out') {
@@ -25,11 +37,27 @@ export async function* pruneProfiles(root: string, confirm: ConfirmDeletion, ins
           ({ status, reason } = inUse);
         } else if (!await confirm(profile)) {
           reason = 'not_confirmed';
-        } else if (isProfileRunning(profile)) {
-          ({ status, reason } = inUse);
         } else {
-          removeProfile(profile);
-          action = 'deleted';
+          let releaseProfile: (() => Promise<void>) | undefined;
+          try {
+            releaseProfile = await acquirePathLock(profile.path);
+          } catch (error) {
+            if (!isLockedError(error)) throw error;
+          }
+          if (!releaseProfile) {
+            ({ status, reason } = inUse);
+          } else {
+            try {
+              if (isProfileRunning(profile)) {
+                ({ status, reason } = inUse);
+              } else {
+                removeProfile(profile);
+                action = 'deleted';
+              }
+            } finally {
+              await releaseProfile();
+            }
+          }
         }
       }
       yield { profile, status, reason, action };

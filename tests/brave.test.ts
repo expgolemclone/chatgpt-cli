@@ -96,8 +96,10 @@ for (const state of ['Normal', 'Crashed']) {
     try {
       await openProfile(profile, 'https://example.test/');
       assert.equal(arguments_.length, 2);
+      assert.ok(arguments_[0]!.includes('--start-minimized'));
       assert.ok(arguments_[0]!.includes('--hide-crash-restore-bubble'));
       assert.ok(arguments_[0]!.includes('--restore-last-session'));
+      assert.equal(arguments_[1]!.includes('--start-minimized'), false);
       assert.ok(arguments_[1]!.includes('--restore-last-session'));
       assert.ok(arguments_[1]!.includes('https://example.test/'));
     } finally {

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createNamedProfile } from './fixtures/profiles.ts';
+import { acquirePathLock } from '../src/storage/lock.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 const sendUrl = new URL('../src/send.ts', import.meta.url).href;
@@ -229,12 +230,15 @@ test('a confirmed logout after a submission deletes the profile and stops furthe
   } finally { f.dispose(); }
 });
 
-test('a mixed collection skips non-free and in-use profiles while sending to eligible profiles', () => {
+test('a mixed collection skips non-free and in-use profiles while sending to eligible profiles', async () => {
   const f = fixture();
+  let releaseLocked: (() => Promise<void>) | undefined;
   try {
     const paid = createNamedProfile(f.root, 'paid');
     const free = createNamedProfile(f.root, 'free');
     const inUse = createNamedProfile(f.root, 'open');
+    const locked = createNamedProfile(f.root, 'locked');
+    releaseLocked = await acquirePathLock(locked.path);
     mkdirSync(f.logs, { recursive: true });
     writeFileSync(join(f.logs, 'old.jsonl'), JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped',
       profile: paid.name, reason: 'non-free-account' }));
@@ -244,14 +248,20 @@ test('a mixed collection skips non-free and in-use profiles while sending to eli
     const traces = f.traces();
     assert.equal(traces.filter(event => event.event === 'launch' && event.profile === free.name).length, 5);
     assert.equal(traces.filter(event => event.event === 'launch' && event.profile === paid.name).length, 1);
+    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === locked.name).length, 0);
     const records = readdirSync(f.logs).filter(name => name !== 'old.jsonl').flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'non-free-account' &&
       record.profileId === paid.id));
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'in-use' &&
       record.profileId === inUse.id));
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'in-use' &&
+      record.profileId === locked.id));
     assert.equal(records.filter(record => record.event === 'sending').length, 25);
-  } finally { f.dispose(); }
+  } finally {
+    await releaseLocked?.();
+    f.dispose();
+  }
 });
 
 test('verified accounts are deduplicated across browsers, including cloned profile identities', () => {

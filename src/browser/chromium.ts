@@ -35,7 +35,7 @@ export async function openProfile(profile: Profile, url: string): Promise<void> 
     restore = true;
   }
   const process = await startBrowser(profile,
-    ['--start-minimized', ...(restore ? ['--restore-last-session'] : []), '--new-window', url], true);
+    [...(restore ? ['--restore-last-session'] : []), '--new-window', url], true);
   process.unref();
 }
 
