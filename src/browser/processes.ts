@@ -1,8 +1,7 @@
 import koffi from 'koffi';
 import { isAbsolute, parse, resolve } from 'node:path';
-import { setTimeout } from 'node:timers/promises';
 import { browserExecutable, type BrowserName } from './browsers.ts';
-import { assertIdentity, type Profile } from './profiles.ts';
+import type { Profile } from './profiles.ts';
 
 const kernel = koffi.load('kernel32.dll');
 const shell = koffi.load('shell32.dll');
@@ -14,7 +13,6 @@ const image = kernel.func('int __stdcall QueryFullProcessImageNameW(intptr_t han
 const query = ntdll.func('uint32_t __stdcall NtQueryInformationProcess(intptr_t handle, uint32_t kind, void *buffer, uint32_t size, _Out_ uint32_t *used)');
 const argv = shell.func('void * __stdcall CommandLineToArgvW(str16 command, _Out_ int *count)');
 const free = kernel.func('void * __stdcall LocalFree(void *memory)');
-const terminate = kernel.func('int __stdcall TerminateProcess(intptr_t handle, uint32_t code)');
 const wait = kernel.func('uint32_t __stdcall WaitForSingleObject(intptr_t handle, uint32_t milliseconds)');
 const unicode = koffi.struct({ length: 'uint16_t', maximum: 'uint16_t', buffer: 'void *' });
 
@@ -94,41 +92,3 @@ export function isProfileRunning(profile: Profile): boolean {
   return false;
 }
 
-/** Terminate only validated selected profiles, holding process handles so PID reuse cannot target another process. */
-export async function terminateProfiles(profiles: Profile[]): Promise<{ profile: Profile; pid: number }[]> {
-  if (!profiles.length) return [];
-  for (const profile of profiles) assertIdentity(profile);
-  const terminated: { profile: Profile; pid: number }[] = [];
-  const deadline = Date.now() + 30_000;
-  for (;;) {
-    const targets: { profile: Profile; pid: number; handle: number | bigint }[] = [];
-    try {
-      for (const { profile, pid } of runningProfileProcesses(profiles)) {
-        const owned: number | bigint = open(0x1 | 0x100000 /* TERMINATE | SYNCHRONIZE */, 0, pid);
-        if (!owned) throw new Error('Cannot terminate the selected browser profile; no prompts will be sent.');
-        targets.push({ profile, pid, handle: owned });
-      }
-      if (!targets.length) return terminated;
-      if (Date.now() >= deadline) throw new Error('Selected browser profiles did not exit; no prompts will be sent.');
-      // Finish selection before terminating anything, so discovery/permission errors cannot partially kill the batch.
-      // A child process already tearing down via its parent browser job can return ERROR_ACCESS_DENIED before its handle signals.
-      const failed: typeof targets = [];
-      for (const target of targets) {
-        if (wait(target.handle, 0) !== 0 && !terminate(target.handle, 1) && wait(target.handle, 0) !== 0) {
-          failed.push(target);
-        }
-      }
-      while (targets.some(target => wait(target.handle, 0) !== 0)) {
-        if (Date.now() >= deadline) {
-          throw new Error(failed.some(target => wait(target.handle, 0) !== 0)
-            ? 'Selected browser profile could not be terminated; no prompts will be sent.'
-            : 'Selected browser profiles did not exit; no prompts will be sent.');
-        }
-        await setTimeout(100);
-      }
-      terminated.push(...targets.map(({ profile, pid }) => ({ profile, pid })));
-    } finally {
-      for (const target of targets) close(target.handle);
-    }
-  }
-}

@@ -81,10 +81,8 @@ function fixture() {
     }
   `;
   const processes = `
-    import { appendFileSync } from 'node:fs';
-    export async function terminateProfiles(profiles) {
-      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'terminate', profiles: profiles.map(p => p.name) }) + '\\n');
-      return [];
+    export function isProfileRunning(profile) {
+      return JSON.parse(process.env.FIXTURE_IN_USE || '[]').includes(profile.browser + '/' + profile.name);
     }
   `;
   const chat = `
@@ -129,7 +127,7 @@ function fixture() {
   return { directory, root, logs, trace, run, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
-test('legacy non-free history prevents process termination and Brave launches, including explicit profiles', () => {
+test('legacy non-free history prevents Brave launches, including explicit profiles', () => {
   const f = fixture();
   try {
     const paid = createNamedProfile(f.root, 'Paid@example.test');
@@ -183,25 +181,27 @@ test('a newly detected non-free profile stays skipped across restart and rename 
   } finally { f.dispose(); }
 });
 
-test('a mixed collection never closes or launches known non-free profiles and logs the skip', () => {
+test('a mixed collection skips non-free and in-use profiles while sending to eligible profiles', () => {
   const f = fixture();
   try {
     const paid = createNamedProfile(f.root, 'paid');
     const free = createNamedProfile(f.root, 'free');
+    const inUse = createNamedProfile(f.root, 'open');
     mkdirSync(f.logs, { recursive: true });
     writeFileSync(join(f.logs, 'old.jsonl'), JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped',
       profile: paid.name, reason: 'non-free-account' }));
-    const result = f.run(['send', '--seed', 'fixture']);
-    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const result = f.run(['send', '--seed', 'fixture'], { FIXTURE_IN_USE: JSON.stringify([`brave/${inUse.name}`]) });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /close the dedicated browser/);
     const traces = f.traces();
     assert.equal(traces.filter(event => event.event === 'launch').length, 5);
     assert.ok(traces.filter(event => event.event === 'launch').every(event => event.profile === free.name));
-    assert.ok(traces.filter(event => event.event === 'terminate').every(event =>
-      event.profiles?.length === 1 && event.profiles[0] === free.name));
     const records = readdirSync(f.logs).filter(name => name !== 'old.jsonl').flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'known-non-free-account' &&
       record.profileId === paid.id));
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'in-use' &&
+      record.profileId === inUse.id));
     assert.equal(records.filter(record => record.event === 'sending').length, 25);
   } finally { f.dispose(); }
 });

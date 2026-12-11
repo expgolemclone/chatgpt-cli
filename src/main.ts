@@ -156,7 +156,7 @@ const commands: Record<string, Command> = {
     description: 'Send scheduled prompt batches to signed-in Free profiles.',
     options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed },
     notes: [
-      'Start with --dry-run. A live send visits all browsers and closes selected dedicated profile windows.',
+      'Start with --dry-run. A live send visits all browsers; close dedicated profile windows before sending.',
       'It visits Free profiles in 5 loops, with 5 rounds per visit and at least 30 seconds (plus jitter) between profile visits and submissions.',
       'In collection runs, non-free and initially signed-out profiles are skipped.',
       'Previously confirmed non-free profiles are not opened. Any paid workspace makes a profile non-free for send.',

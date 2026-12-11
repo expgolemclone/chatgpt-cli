@@ -52,8 +52,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
       console.log('No eligible profiles to send to.');
       return;
     }
-    console.error('Warning: send closes selected dedicated browser windows as they are visited. Unsaved drafts may be lost.');
-    const { terminateProfiles } = await import('./browser/processes.ts');
+    const { isProfileRunning } = await import('./browser/processes.ts');
     mkdirSync(logs, { recursive: true });
     const logFile = join(logs, `${new Date().toISOString().replaceAll(':', '-')}-${randomUUID()}.jsonl`);
     const log = (event: string, details: Record<string, unknown> = {}) => {
@@ -84,8 +83,12 @@ export async function send(root: string, profileName?: string, seed: string = ra
         console.error(`${profile.browser}/${profile.name}: session ${session + 1}/${sessionCount}.`);
         let sentInSession = false;
         try {
-          for (const { pid } of await terminateProfiles([profile])) {
-            log('profile-terminated', { browser: profile.browser, profile: profile.name, pid });
+          if (isProfileRunning(profile)) {
+            batches.splice(batches.indexOf(batch), 1);
+            failed = true;
+            log('profile-skipped', { ...details, reason: 'in-use' });
+            console.error(`${profile.browser}/${profile.name}: close the dedicated browser before sending.`);
+            continue;
           }
           const browser = await launchProfile(profile);
           try {
