@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Inspection } from '../src/browser/inspect.ts';
 import { createProfile, listProfiles } from '../src/browser/profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../src/storage/files.ts';
-import { findPlusProfile, readLedger } from '../src/usage/ledger.ts';
+import { readLedger } from '../src/usage/ledger.ts';
 import { syncUsage } from '../src/usage/sync.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 
@@ -213,42 +213,3 @@ test('sync validates empty collections, unmarked profiles, and ledger location',
   } finally { f.dispose(); }
 });
 
-test('findPlusProfile selects the first matching local Plus profile in CSV order without fallback', () => {
-  const f = fixture();
-  try {
-    const plusAlpha = createNamedProfile(f.root, 'plus-alpha@example.test');
-    const edgeRoot = join(f.localAppData, 'chatgpt-cli', 'edge-profiles');
-    const chromeRoot = join(f.localAppData, 'chatgpt-cli', 'chrome-profiles');
-    const plusBeta = createNamedProfile(edgeRoot, 'Plus-Beta@example.test', 'edge');
-    createNamedProfile(chromeRoot, 'plus-beta@example.test', 'chrome');
-    createNamedProfile(edgeRoot, 'plus-alpha@example.test', 'edge');
-    createNamedProfile(f.root, 'free@example.test');
-    mkdirSync(join(f.root, 'unmarked-plus@example.test'));
-    writeFileSync(f.ledger, [
-      'kind,value,state',
-      'card,1234,plus',
-      'email,remote-plus@example.test,plus',
-      'email,unmarked-plus@example.test,plus',
-      'email,free@example.test,無料',
-      'email,plus-beta@example.test,plus',
-      'email,plus-alpha@example.test,plus',
-    ].join('\n') + '\n');
-    assert.deepEqual(findPlusProfile(f.root, f.ledger), plusBeta);
-
-    writeFileSync(f.ledger, [
-      'kind,value,state',
-      'email,plus-alpha@example.test,plus',
-      'email,plus-beta@example.test,plus',
-    ].join('\n') + '\n');
-    assert.deepEqual(findPlusProfile(f.root, f.ledger), plusAlpha);
-
-    writeFileSync(f.ledger, 'kind,value,state\nemail,free@example.test,無料\nemail,remote@example.test,plus\n');
-    assert.throws(() => findPlusProfile(f.root, f.ledger), /No local Plus profile/);
-
-    const unsafeLedger = join(f.root, 'ledger.csv');
-    writeFileSync(unsafeLedger, 'kind,value,state\nemail,plus-alpha@example.test,plus\n');
-    assert.throws(() => findPlusProfile(f.root, unsafeLedger), /outside/);
-    assert.throws(() => findPlusProfile(f.root, join(f.temporary, 'missing.csv')), /existing ledger/);
-    assert.throws(() => findPlusProfile(join(f.temporary, 'empty-root', 'brave-profiles'), f.ledger), /No dedicated profiles/);
-  } finally { f.dispose(); }
-});

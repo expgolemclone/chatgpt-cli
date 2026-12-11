@@ -22,20 +22,17 @@ test('the standalone CLI discovers the default collection and validates each com
   });
   try {
     await t.test('an empty collection is read-only', () => {
-      const ledger = join(temporary, 'empty-ledger.csv');
-      writeFileSync(ledger, 'kind,value,state\nemail,plus@example.test,plus\n');
       assert.match(run('profiles').stdout, /No dedicated profiles/);
       const unattendedPrune = run('profiles', 'prune');
       assert.equal(unattendedPrune.status, 1, unattendedPrune.stderr);
       assert.match(unattendedPrune.stderr, /requires an interactive terminal/);
       assert.equal(existsSync(localAppData), false);
-      for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus', ledger]]) {
+      for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus']]) {
         const result = run(...args);
         assert.equal(result.status, 1, result.stdout + result.stderr);
         assert.match(result.stderr, /Run chatgpt-cli login/);
         assert.equal(existsSync(localAppData), false);
       }
-      rmSync(ledger);
     });
 
     const profiles = [createNamedProfile(root, 'free one'), createNamedProfile(root, 'free-two')];
@@ -54,7 +51,7 @@ test('the standalone CLI discovers the default collection and validates each com
           browser: 'brave', name,
           sessions: Array.from({ length: 5 }, (_, session) => prompts[index]!.slice(session * 5, (session + 1) * 5)),
         })),
-        skipped: [], accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts',
+        accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts',
       });
       const single = run('send', '--dry-run', '--profile', 'FREE ONE');
       assert.equal(single.status, 0, single.stderr);
@@ -135,17 +132,6 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.equal(preview.status, 0, preview.stderr);
       assert.deepEqual(JSON.parse(preview.stdout).profiles.map((profile: { browser: string }) => profile.browser),
         ['brave', 'brave', 'edge', 'chrome']);
-      const plusEdge = createNamedProfile(join(localAppData, 'chatgpt-cli', 'edge-profiles'), 'plus@example.test', 'edge');
-      const plusChrome = createNamedProfile(join(localAppData, 'chatgpt-cli', 'chrome-profiles'), 'plus@example.test', 'chrome');
-      const ledger = join(temporary, 'plus.csv');
-      writeFileSync(ledger, 'kind,value,state\nemail,plus@example.test,plus\n');
-      rmSync(trace);
-      const plus = runOpen('open', 'plus', ledger);
-      assert.equal(plus.status, 0, plus.stderr);
-      assert.deepEqual(JSON.parse(readFileSync(trace, 'utf8').trim()),
-        { browser: 'edge', name: 'plus@example.test', url: 'https://chatgpt.com/' });
-      rmSync(plusEdge.path, { recursive: true });
-      rmSync(plusChrome.path, { recursive: true });
       rmSync(edge.path, { recursive: true });
       rmSync(chrome.path, { recursive: true });
     });

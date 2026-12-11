@@ -1,9 +1,9 @@
-import { lstatSync, rmSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { sep } from 'node:path';
 import { acquirePathLock } from '../storage/lock.ts';
 import { inspectProfile, inspectProfiles, type Inspection } from './inspect.ts';
 import { isProfileRunning } from './processes.ts';
-import { assertDedicatedDirectory, assertIdentity, listProfiles, type Profile } from './profiles.ts';
+import { assertDedicatedDirectory, listProfiles, removeProfile, type Profile } from './profiles.ts';
 import { defaultBrowser, type BrowserName } from './browsers.ts';
 
 const inUse: Inspection = { status: 'unknown', email_address: null, state: '不明', reason: 'profile_in_use' };
@@ -28,8 +28,7 @@ export async function* pruneProfiles(root: string, confirm: ConfirmDeletion, ins
         } else if (isProfileRunning(profile)) {
           ({ status, reason } = inUse);
         } else {
-          assertIdentity(profile);
-          rmSync(profile.path, { recursive: true, maxRetries: 10, retryDelay: 200 });
+          removeProfile(profile);
           action = 'deleted';
         }
       }

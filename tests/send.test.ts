@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isKnownNonFree, readSendHistory } from '../src/storage/history.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
@@ -12,7 +11,7 @@ const sendUrl = new URL('../src/send.ts', import.meta.url).href;
 const lock = new URL('./fixtures/send-lock.mjs', import.meta.url).href;
 
 function fixture() {
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-known-nonfree-');
+  const directory = mkdtempSync('C:/dev/tmp/chatgpt-send-');
   const localAppData = join(directory, 'localappdata');
   const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
@@ -20,7 +19,9 @@ function fixture() {
   const preload = join(directory, 'fixture.mjs');
   const edge = `
     import { EventEmitter } from 'node:events';
-    import { appendFileSync } from 'node:fs';
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    globalThis.fixtureClosedProfiles = new Set();
     const trace = (event, data = {}) => appendFileSync(process.env.TRACE, JSON.stringify({ event, ...data }) + '\\n');
     export async function assertStandardUser() {}
     export async function openProfile() { throw new Error('Unexpected manual Brave open'); }
@@ -77,12 +78,18 @@ function fixture() {
           return { send: async () => ({ windowId: 1 }), detach: async () => {} };
         },
       };
-      return { context, close: async () => trace('close', { profile: profile.name }) };
+      return { context, close: async () => {
+        trace('close', { profile: profile.name });
+        if (process.env.FIXTURE_CLOSE_FAIL === profile.name) throw new Error('browser did not close');
+        globalThis.fixtureClosedProfiles.add(profile.name);
+        if (process.env.FIXTURE_CHANGE_ID === profile.name) writeFileSync(join(profile.path, '.gpt-usage-id'), '0'.repeat(32));
+      } };
     }
   `;
   const processes = `
     export function isProfileRunning(profile) {
-      return JSON.parse(process.env.FIXTURE_IN_USE || '[]').includes(profile.browser + '/' + profile.name);
+      return JSON.parse(process.env.FIXTURE_IN_USE || '[]').includes(profile.browser + '/' + profile.name) ||
+        (process.env.FIXTURE_IN_USE_AFTER_CLOSE === profile.name && globalThis.fixtureClosedProfiles?.has(profile.name));
     }
   `;
   const chat = `
@@ -91,9 +98,15 @@ function fixture() {
     export class NonFreeAccountError extends Error {}
     export async function runChat(page, prompts, options) {
       if (process.env.FIXTURE_PAID === page.name) throw new NonFreeAccountError('paid');
+      if (process.env.FIXTURE_LOGOUT === page.name) throw new LoginRequiredError('signed out');
+      if (process.env.FIXTURE_UNCERTAIN === page.name) throw new Error('sign-in uncertain');
       const accounts = JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}');
       const email = accounts[page.browser + '/' + page.name] || page.name + '@example.test';
       options.onAccount?.(email, prompts);
+      if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) {
+        options.onEvent?.('sending', prompts[0]);
+        throw new LoginRequiredError('signed out');
+      }
       for (const prompt of prompts) {
         options.onEvent?.('sending', prompt);
         options.onEvent?.('sent', prompt);
@@ -127,57 +140,92 @@ function fixture() {
   return { directory, root, logs, trace, run, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
-test('legacy non-free history prevents Brave launches, including explicit profiles', () => {
+test('cached paid profiles are checked, and confirmed signed-out profiles are deleted', () => {
   const f = fixture();
   try {
-    const paid = createNamedProfile(f.root, 'Paid@example.test');
+    const paid = createNamedProfile(f.root, 'paid');
     mkdirSync(f.logs, { recursive: true });
     const oldLog = JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped',
-      profile: paid.name.toLowerCase(), reason: 'non-free-account' }) + '\n';
+      profile: paid.name, profileId: paid.id, reason: 'non-free-account' }) + '\n';
     writeFileSync(join(f.logs, 'old.jsonl'), oldLog);
     const preview = f.run(['send', '--dry-run', '--seed', 'fixture']);
     assert.equal(preview.status, 0, preview.stderr);
-    assert.deepEqual(JSON.parse(preview.stdout), { seed: 'fixture', profiles: [], skipped: [`brave/${paid.name}`],
-      accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts' });
-    for (const args of [['send'], ['send', '--profile', paid.name]]) {
-      const result = f.run(args);
-      assert.equal(result.status, 0, result.stderr);
-      assert.match(result.stdout, /No eligible profiles/);
-      assert.match(result.stderr, /profiles check --browser brave --profile/);
-    }
+    assert.deepEqual(JSON.parse(preview.stdout).profiles.map((profile: { name: string }) => profile.name), [paid.name]);
+    assert.equal(existsSync(paid.path), true);
     assert.deepEqual(f.traces(), []);
-    assert.deepEqual(readdirSync(f.logs), ['old.jsonl']);
+
+    const result = f.run(['send'], { FIXTURE_LOGOUT: paid.name });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stderr, /deleted the signed-out browser profile/);
+    assert.equal(existsSync(paid.path), false);
+    assert.deepEqual(f.traces().map(event => event.event), ['launch', 'close']);
+    const records = readdirSync(f.logs).filter(name => name !== 'old.jsonl').flatMap(name =>
+      readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
+    assert.ok(records.some(record => record.event === 'profile-deleted' && record.reason === 'logged-out'));
+    assert.equal(records.some(record => record.event === 'sending'), false);
     assert.equal(readFileSync(join(f.logs, 'old.jsonl'), 'utf8'), oldLog);
   } finally { f.dispose(); }
 });
 
-test('a newly detected non-free profile stays skipped across restart and rename until a confirmed free inspection', () => {
+test('paid profiles are visited once per run and never receive messages', () => {
   const f = fixture();
   try {
     const paid = createNamedProfile(f.root, 'paid');
-    const first = f.run(['send'], { FIXTURE_PAID: paid.name });
-    assert.equal(first.status, 0, first.stdout + first.stderr);
-    assert.match(first.stderr, /skipped because the account is not Free/);
-    assert.equal(isKnownNonFree(readSendHistory(f.logs), paid), true);
-    assert.deepEqual(f.traces().filter(event => event.event === 'launch').map(event => event.profile), [paid.name]);
-    const renamed = { ...paid, name: 'renamed', path: join(f.root, 'renamed') };
-    renameSync(paid.path, renamed.path);
-    const again = f.run(['send', '--profile', renamed.name]);
-    assert.equal(again.status, 0, again.stderr);
-    assert.match(again.stdout, /No eligible profiles/);
-    assert.equal(f.traces().filter(event => event.event === 'launch').length, 1);
-    const checked = f.run(['profiles', 'check', '--profile', renamed.name], { FIXTURE_PLAN: 'free' });
-    assert.equal(checked.status, 0, checked.stdout + checked.stderr);
-    assert.match(checked.stdout, /\(Free\)/);
-    assert.equal(isKnownNonFree(readSendHistory(f.logs), renamed), false);
-    const preview = f.run(['send', '--dry-run', '--profile', renamed.name, '--seed', 'fixture']);
-    assert.equal(preview.status, 0, preview.stderr);
-    assert.deepEqual(JSON.parse(preview.stdout).profiles.map((profile: { name: string }) => profile.name), [renamed.name]);
-    assert.deepEqual(JSON.parse(preview.stdout).skipped, []);
-    const sent = f.run(['send', '--profile', renamed.name]);
-    assert.equal(sent.status, 0, sent.stdout + sent.stderr);
-    assert.match(sent.stdout, /Send complete/);
-    assert.equal(f.traces().filter(event => event.event === 'launch').length, 7);
+    for (let run = 0; run < 2; run++) {
+      const result = f.run(['send'], { FIXTURE_PAID: paid.name });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stderr, /skipped because the account is not Free/);
+      assert.equal(existsSync(paid.path), true);
+    }
+    assert.equal(f.traces().filter(event => event.event === 'launch').length, 2);
+    const records = readdirSync(f.logs).flatMap(name =>
+      readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
+    assert.equal(records.some(record => record.event === 'sending'), false);
+  } finally { f.dispose(); }
+});
+
+test('explicit signed-out profiles are deleted, while uncertain profiles are kept and stop the batch', () => {
+  const f = fixture();
+  try {
+    const signedOut = createNamedProfile(f.root, 'signed-out');
+    const explicit = f.run(['send', '--profile', signedOut.name], { FIXTURE_LOGOUT: signedOut.name });
+    assert.equal(explicit.status, 1);
+    assert.equal(existsSync(signedOut.path), false);
+
+    const uncertain = createNamedProfile(f.root, 'a-uncertain');
+    const next = createNamedProfile(f.root, 'b-next');
+    const result = f.run(['send'], { FIXTURE_UNCERTAIN: uncertain.name });
+    assert.equal(result.status, 1);
+    assert.equal(existsSync(uncertain.path), true);
+    assert.equal(existsSync(next.path), true);
+    assert.equal(f.traces().some(event => event.event === 'launch' && event.profile === next.name), false);
+  } finally { f.dispose(); }
+});
+
+test('deletion fails closed when a browser remains open or the profile identity changes', () => {
+  for (const mode of ['FIXTURE_CLOSE_FAIL', 'FIXTURE_IN_USE_AFTER_CLOSE', 'FIXTURE_CHANGE_ID']) {
+    const f = fixture();
+    try {
+      const profile = createNamedProfile(f.root, 'signed-out');
+      const result = f.run(['send'], { FIXTURE_LOGOUT: profile.name, [mode]: profile.name });
+      assert.equal(result.status, 1, mode);
+      assert.equal(existsSync(profile.path), true, mode);
+      assert.doesNotMatch(result.stderr, /deleted the signed-out browser profile/, mode);
+    } finally { f.dispose(); }
+  }
+});
+
+test('a confirmed logout after a submission deletes the profile and stops further sending', () => {
+  const f = fixture();
+  try {
+    const signedOut = createNamedProfile(f.root, 'a-signed-out');
+    const next = createNamedProfile(f.root, 'b-next');
+    const result = f.run(['send'], { FIXTURE_LOGOUT_AFTER_SEND: signedOut.name });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /review the result before sending again/i);
+    assert.equal(existsSync(signedOut.path), false);
+    assert.equal(existsSync(next.path), true);
+    assert.equal(f.traces().some(event => event.event === 'launch' && event.profile === next.name), false);
   } finally { f.dispose(); }
 });
 
@@ -190,15 +238,15 @@ test('a mixed collection skips non-free and in-use profiles while sending to eli
     mkdirSync(f.logs, { recursive: true });
     writeFileSync(join(f.logs, 'old.jsonl'), JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped',
       profile: paid.name, reason: 'non-free-account' }));
-    const result = f.run(['send', '--seed', 'fixture'], { FIXTURE_IN_USE: JSON.stringify([`brave/${inUse.name}`]) });
+    const result = f.run(['send', '--seed', 'fixture'], { FIXTURE_PAID: paid.name, FIXTURE_IN_USE: JSON.stringify([`brave/${inUse.name}`]) });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stderr, /close the dedicated browser/);
     const traces = f.traces();
-    assert.equal(traces.filter(event => event.event === 'launch').length, 5);
-    assert.ok(traces.filter(event => event.event === 'launch').every(event => event.profile === free.name));
+    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === free.name).length, 5);
+    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === paid.name).length, 1);
     const records = readdirSync(f.logs).filter(name => name !== 'old.jsonl').flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
-    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'known-non-free-account' &&
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'non-free-account' &&
       record.profileId === paid.id));
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'in-use' &&
       record.profileId === inUse.id));
@@ -239,24 +287,3 @@ test('verified accounts are deduplicated across browsers, including cloned profi
   } finally { f.dispose(); }
 });
 
-test('inspection persists all-workspace eligibility and sync renames retain the skip by identity', () => {
-  const f = fixture();
-  try {
-    const profile = createNamedProfile(f.root, 'temporary');
-    const ledger = join(f.directory, 'ledger.csv');
-    writeFileSync(ledger, 'kind,value,state\n');
-    const sync = f.run(['profiles', 'sync', ledger], { FIXTURE_PLAN: 'mixed' });
-    assert.equal(sync.status, 0, sync.stdout + sync.stderr);
-    assert.match(sync.stdout, /\(Free\)/, 'personal Free does not imply all workspaces are Free');
-    const renamed = { ...profile, name: 'account@example.test', path: join(f.root, 'account@example.test') };
-    assert.equal(isKnownNonFree(readSendHistory(f.logs), renamed), true);
-    const before = f.traces().length;
-    const skipped = f.run(['send', '--profile', renamed.name]);
-    assert.equal(skipped.status, 0, skipped.stderr);
-    assert.match(skipped.stdout, /No eligible profiles/);
-    assert.equal(f.traces().length, before);
-    const unknown = f.run(['profiles', 'check', '--profile', renamed.name], { FIXTURE_PLAN: 'unknown' });
-    assert.equal(unknown.status, 0, unknown.stderr);
-    assert.equal(isKnownNonFree(readSendHistory(f.logs), renamed), true, 'unknown evidence cannot clear a known paid plan');
-  } finally { f.dispose(); }
-});

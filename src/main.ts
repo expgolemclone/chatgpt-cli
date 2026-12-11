@@ -13,6 +13,7 @@ const flags = {
   'dry-run': { type: 'boolean', description: 'Preview profiles and prompts without opening browsers or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview while profiles and send history are unchanged.' },
   reference: { type: 'string', multiple: true, metavar: 'IMAGE', description: 'Attach a local PNG, JPEG, or WebP. Repeat for more images.' },
+  notify: { type: 'boolean', description: 'Show an error dialog when opening fails.' },
   help: { type: 'boolean', short: 'h', description: 'Show this help.' },
 } as const;
 
@@ -86,13 +87,13 @@ const commands: Record<string, Command> = {
     },
     subcommands: {
       plus: {
-        description: 'Open one local Plus profile listed in a private CSV at ChatGPT.',
-        args: ['ACCOUNTS.csv'],
-        notes: 'Use an existing CSV with kind,value,state columns. Opens the first matching local Plus profile in CSV order across all browsers.',
-        async run(root, _values, [ledger]) {
-          const { findPlusProfile } = await import('./usage/ledger.ts');
-          const profile = findPlusProfile(root, ledger!);
-          await openProfile(profile, 'https://chatgpt.com/');
+        description: 'Open one profile after confirming its current personal Plus plan.',
+        options: { notify: flags.notify },
+        notes: 'Checks closed profiles across all browsers. Existing browser windows are not closed.',
+        async run(root) {
+          await assertStandardUser();
+          const { openPlusProfile } = await import('./browser/plus.ts');
+          const profile = await openPlusProfile(dirname(root));
           console.log(`Opened ${profile.browser}/${profile.name}.`);
         },
       },
@@ -110,7 +111,7 @@ const commands: Record<string, Command> = {
         description: 'Check one profile for sign-in and its personal plan.',
         options: { profile: flags.profile },
         requireProfile: true,
-        notes: 'Use a non-elevated terminal and close the dedicated browser profile first. A confirmed plan refreshes the send skip history. The displayed plan is personal; send checks all workspaces.',
+        notes: 'Use a non-elevated terminal and close the dedicated browser profile first. The displayed plan is personal; send checks all workspaces.',
         async run(root, { profile: name }, _args, browser) {
           await assertStandardUser();
           const profile = listProfiles(root, name, browser)[0]!;
@@ -158,9 +159,8 @@ const commands: Record<string, Command> = {
     notes: [
       'Start with --dry-run. A live send visits all browsers; close dedicated profile windows before sending.',
       'It visits Free profiles in 5 loops, with 5 rounds per visit and at least 30 seconds (plus jitter) between profile visits and submissions.',
-      'In collection runs, non-free and initially signed-out profiles are skipped.',
-      'Previously confirmed non-free profiles are not opened. Any paid workspace makes a profile non-free for send.',
-      'Refresh a changed plan with profiles check --profile NAME.',
+      'Confirmed signed-out profiles are deleted, including their browser data. In-use and uncertain profiles are kept.',
+      'Non-free profiles are checked for sign-in but never sent messages. Any paid workspace makes a profile non-free for send.',
       'Uses a non-elevated terminal. Checks challenges without interacting with verification controls.',
       'Stops on five consecutive Cloudflare challenge responses or other unresolved access or session failures.',
     ].join('\n'),
@@ -266,7 +266,14 @@ async function main([first, ...args]: string[]): Promise<void> {
   await command.run(profileRoot(browser as BrowserName), values, positionals, browser as BrowserName);
 }
 
-main(process.argv.slice(2)).catch(error => {
-  console.error(error instanceof Error ? error.message : String(error));
+const arguments_ = process.argv.slice(2);
+main(arguments_).catch(async error => {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(message);
   process.exitCode = 1;
+  if (process.platform === 'win32' && arguments_[0] === 'open' && arguments_[1] === 'plus' && arguments_.includes('--notify')) {
+    const { default: koffi } = await import('koffi');
+    const messageBox = koffi.load('user32.dll').func('int __stdcall MessageBoxW(void *owner, str16 text, str16 caption, uint32 type)');
+    messageBox(null, message, 'ChatGPT Plus', 0x10 | 0x10000);
+  }
 });

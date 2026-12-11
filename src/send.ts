@@ -5,9 +5,10 @@ import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, LoginRequiredError, NonFreeAccountError, runChat } from './chat.ts';
 import { AccessBlockedError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
-import { listAllProfiles } from './browser/profiles.ts';
+import { listAllProfiles, removeProfile } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
-import { accountKey, isKnownNonFree, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
+import { accountKey, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
+import { acquirePathLock } from './storage/lock.ts';
 
 const sessionCount = 5;
 const roundsPerSession = 5;
@@ -26,13 +27,9 @@ export async function send(root: string, profileName?: string, seed: string = ra
   const release = dryRun ? undefined : (await import('./send-lock.ts')).acquireSendLock();
   try {
     const history = readSendHistory(logs);
-    const knownNonFree = (profile: typeof selectedProfiles[number]) => isKnownNonFree(history, profile,
-      emailPattern.test(profile.name) ? accountKey(profile.name) : undefined);
-    const skipped = selectedProfiles.filter(knownNonFree);
-    const profiles = selectedProfiles.filter(profile => !knownNonFree(profile));
-    const promptBatches = generateBatches(profiles.map(profile => profile.id), seed,
-      sessionCount * roundsPerSession, new Map(profiles.map(profile => [profile.id, promptHistoryFor(history, profile)])));
-    const batches = profiles.map((profile, index) => ({
+    const promptBatches = generateBatches(selectedProfiles.map(profile => profile.id), seed,
+      sessionCount * roundsPerSession, new Map(selectedProfiles.map(profile => [profile.id, promptHistoryFor(history, profile)])));
+    const batches = selectedProfiles.map((profile, index) => ({
       profile,
       accountId: undefined as string | undefined,
       email: undefined as string | undefined,
@@ -41,15 +38,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
     }));
     if (dryRun) {
       console.log(JSON.stringify({ seed, profiles: batches.map(({ profile, sessions }) => ({ browser: profile.browser, name: profile.name, sessions })),
-        skipped: skipped.map(profile => `${profile.browser}/${profile.name}`), accounts: 'unverified',
-        prompts: 'examples; actual prompts depend on verified accounts' }, null, 2));
-      return;
-    }
-    for (const profile of skipped) {
-      console.error(`${profile.browser}/${profile.name}: skipped because a previous check found a non-Free account. Refresh with chatgpt-cli profiles check --browser ${profile.browser} --profile "${profile.name}".`);
-    }
-    if (!profiles.length) {
-      console.log('No eligible profiles to send to.');
+        accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts' }, null, 2));
       return;
     }
     const { isProfileRunning } = await import('./browser/processes.ts');
@@ -59,9 +48,6 @@ export async function send(root: string, profileName?: string, seed: string = ra
       appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...details }) + '\n', 'utf8');
     };
     log('started', { command: 'send', seed, profiles: batches.length, logFile });
-    for (const profile of skipped) {
-      log('profile-skipped', { browser: profile.browser, profile: profile.name, profileId: profile.id, reason: 'known-non-free-account' });
-    }
     const owners = new Map<string, string>();
     const batchUsed = new Set<string>();
     let failed = false;
@@ -82,7 +68,9 @@ export async function send(root: string, profileName?: string, seed: string = ra
         log('session-started', details);
         console.error(`${profile.browser}/${profile.name}: session ${session + 1}/${sessionCount}.`);
         let sentInSession = false;
+        let releaseRoot: (() => Promise<void>) | undefined;
         try {
+          releaseRoot = await acquirePathLock(dirname(profile.path));
           if (isProfileRunning(profile)) {
             batches.splice(batches.indexOf(batch), 1);
             failed = true;
@@ -90,7 +78,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
             console.error(`${profile.browser}/${profile.name}: close the dedicated browser before sending.`);
             continue;
           }
-          const browser = await launchProfile(profile);
+          const browser = await launchProfile(profile, undefined, true);
           try {
             const page = await browser.context.newPage();
             const windowSession = await browser.context.newCDPSession(page);
@@ -133,7 +121,8 @@ export async function send(root: string, profileName?: string, seed: string = ra
           }
           log('session-completed', details);
           if (session === sessionCount - 1) log('profile-completed', details);
-        } catch (error) {
+        } catch (caught) {
+          let error: unknown = caught;
           if (error instanceof DuplicateAccountError || error instanceof AccountMismatchError) {
             batches.splice(batches.indexOf(batch), 1);
             const reason = error instanceof DuplicateAccountError ? 'duplicate-account' : 'account-mismatch';
@@ -147,11 +136,23 @@ export async function send(root: string, profileName?: string, seed: string = ra
             console.error(`${profile.browser}/${profile.name}: skipped because the account is not Free.`);
             continue;
           }
-          if (error instanceof LoginRequiredError && profileName === undefined && session === 0 && !sentInSession) {
-            batches.splice(batches.indexOf(batch), 1);
-            log('profile-skipped', { ...details, reason: 'login-required' });
-            console.error(`${profile.browser}/${profile.name}: skipped because login is required. Sign in with chatgpt-cli login --browser ${profile.browser} --profile "${profile.name}" or remove with chatgpt-cli profiles prune --browser ${profile.browser}.`);
-            continue;
+          if (error instanceof LoginRequiredError) {
+            let deleted = false;
+            try {
+              if (isProfileRunning(profile)) throw new Error('Profile is in use; it was not deleted.');
+              removeProfile(profile);
+              log('profile-deleted', { ...details, reason: 'logged-out' });
+              console.error(`${profile.browser}/${profile.name}: deleted the signed-out browser profile.`);
+              deleted = true;
+            } catch (deletionError) {
+              error = deletionError;
+            }
+            if (deleted && !sentInSession) {
+              batches.splice(batches.indexOf(batch), 1);
+              if (profileName !== undefined) failed = true;
+              continue;
+            }
+            if (deleted) error = new Error('Signed out after submission; review the result before sending again.');
           }
           failed = true;
           log('profile-failed', { ...details, error: String(error) });
@@ -163,6 +164,8 @@ export async function send(root: string, profileName?: string, seed: string = ra
             ? `Sign in with chatgpt-cli login --browser ${profile.browser} --profile "${profile.name}". ` : '';
           console.error(`${profile.browser}/${profile.name}: ${reason} ${next}(${error instanceof Error ? error.message : String(error)}) Log: ${logFile}`);
           break sending;
+        } finally {
+          await releaseRoot?.();
         }
       }
     }

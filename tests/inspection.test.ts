@@ -32,6 +32,7 @@ test('inspection requires current native identity and never infers login or plan
   assert.equal(classifyProfile({ identity, plan }, false, 'A@EXAMPLE.TEST').status, 'logged_in');
   assert.equal(classifyProfile({ identity, plan }, false, 'other@example.test').reason, 'account_mismatch');
   assert.equal(classifyProfile({ identity }, false).state, '不明');
+  assert.equal(classifyProfile({ identity, plan: { ...plan, settled: false } }, false).state, '不明');
   assert.equal(classifyProfile({ identity }, true).status, 'unknown');
   assert.equal(classifyProfile({}, true).status, 'logged_out');
   assert.equal(classifyProfile({ plan }, true).status, 'unknown');

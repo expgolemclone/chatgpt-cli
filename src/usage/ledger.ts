@@ -2,7 +2,7 @@ import { dirname, resolve } from 'node:path';
 import { parse } from 'csv-parse/sync';
 import { stringify } from 'csv-stringify/sync';
 import { emailPattern } from '../browser/account.ts';
-import { assertProfileDirectory, containsPath, listAllProfiles, type Profile } from '../browser/profiles.ts';
+import { assertProfileDirectory, containsPath } from '../browser/profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
 
 export interface LedgerRow { kind: string; value: string; state: string }
@@ -15,19 +15,6 @@ export function resolveLedgerPath(root: string, ledgerPath: string): string {
     throw new Error('The ledger must be outside the browser profile collection.');
   }
   return ledgerFile;
-}
-
-export function findPlusProfile(root: string, ledgerPath: string): Profile {
-  const base = dirname(root);
-  const profiles = listAllProfiles(base);
-  const ledger = readLedger(resolveLedgerPath(base, ledgerPath));
-  if (!profiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
-  for (const row of ledger.rows) {
-    if (row.kind !== 'email' || row.state !== 'plus') continue;
-    const profile = profiles.find(profile => profile.name.toLowerCase() === row.value.toLowerCase());
-    if (profile) return profile;
-  }
-  throw new Error('No local Plus profile found in the ledger. Run chatgpt-cli profiles sync ACCOUNTS.csv to update profiles and plans.');
 }
 
 export function readLedger(path: string): Ledger {

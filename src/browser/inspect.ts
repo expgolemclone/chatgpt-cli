@@ -1,10 +1,10 @@
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
+import type { Page } from 'playwright';
 import { AccessBlockedError, assertAccess, emailPattern, isAllowedOrigin, isLoginSurface, observeAccount, type AccessOptions, type Account } from './account.ts';
 import { launchProfile } from './chromium.ts';
 import { assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
-import { recordProfilePlan } from '../storage/history.ts';
 
 export interface Inspection {
   status: 'logged_in' | 'logged_out' | 'unknown';
@@ -29,6 +29,7 @@ export function classifyProfile(account: Account, loginVisible: boolean, expecte
         return result('unknown', 'account_mismatch');
       }
       if (!account.plan) return result('logged_in', 'plan_response_missing', identity.email);
+      if (!account.plan.settled) return result('logged_in', 'plan_response_unsettled', identity.email);
       if (account.plan.status !== 200) return result('logged_in', `plan_http_${account.plan.status}`, identity.email);
       return result('logged_in', account.plan.personal === '不明' ? 'plan_unrecognized' : 'native_profile_confirmed',
         identity.email, account.plan.personal);
@@ -64,15 +65,51 @@ export function claimAccess(path: string, now = Date.now()): void {
   writeAccessState(path, now + 5 * 60_000);
 }
 
-/** Inspect one profile without submitting messages or issuing private API requests. */
-export async function inspectProfile(profile: Profile, options: AccessOptions & { url?: string; readyTimeoutMs?: number } = {}): Promise<Inspection> {
+/** Classify the current page only after navigation, access, and login signals settle. */
+export async function inspectPage(page: Page, account: Account, origin: string,
+  options: AccessOptions & { readyTimeoutMs?: number } = {}, expectedEmail?: string): Promise<Inspection> {
+  let loginSince: number | undefined;
+  let deadline = Date.now() + (options.readyTimeoutMs ?? 15_000);
+  for (;;) {
+    const waited = await assertAccess(page, account, options);
+    deadline += waited;
+    let visible: boolean;
+    try {
+      visible = await isLoginSurface(page, origin);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('Execution context was destroyed') && Date.now() < deadline) {
+        await setTimeout(250);
+        continue;
+      }
+      throw error;
+    }
+    if (account.block || account.challengeLimit || account.challenges?.size) continue;
+    const now = Date.now();
+    loginSince = visible ? (waited ? now : loginSince ?? now) : undefined;
+    const redirecting = account.navigationStatus !== undefined &&
+      account.navigationStatus >= 300 && account.navigationStatus < 400;
+    if (account.navigationStatus !== 200 && (!redirecting || now >= deadline)) {
+      throw new InspectionError(`navigation_http_${account.navigationStatus}`);
+    }
+    if (!isAllowedOrigin(page.url(), origin)) throw new InspectionError('navigation_origin_changed');
+    if (now >= deadline || (account.identity?.status === 200 && account.identity.settled && account.plan?.settled)) {
+      const inspection = classifyProfile(account, visible, expectedEmail);
+      return inspection.status === 'logged_out' && (loginSince === undefined || now - loginSince < 1500)
+        ? result('unknown', 'login_surface_not_stable') : inspection;
+    }
+    await setTimeout(250);
+  }
+}
+
+/** Observe one profile without submitting messages or issuing private API requests. */
+export async function observeProfile(profile: Profile, options: AccessOptions & { url?: string; readyTimeoutMs?: number } = {},
+  expectedEmail?: string): Promise<Inspection> {
   let stage = 'browser_launch';
   let browser: Awaited<ReturnType<typeof launchProfile>> | undefined;
   let observation: ReturnType<typeof observeAccount> | undefined;
   try {
     assertIdentity(profile);
-    claimAccess(profile.path);
-    browser = await launchProfile(profile);
+    browser = await launchProfile(profile, undefined, true);
     const page = browser.context.pages().find(page => page.url() === 'about:blank');
     if (!page) throw new InspectionError('blank_page_missing');
     page.setDefaultTimeout(5000);
@@ -82,53 +119,29 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
     stage = 'profile';
     const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     if (!response) throw new InspectionError('navigation_http_none');
-    const { account } = observation;
-    let loginSince: number | undefined;
-    let deadline = Date.now() + (options.readyTimeoutMs ?? 15_000);
-    for (;;) {
-      const waited = await assertAccess(page, account, options);
-      deadline += waited;
-      let visible: boolean;
-      try {
-        visible = await isLoginSurface(page, origin);
-      } catch (error) {
-        if (error instanceof Error && error.message.includes('Execution context was destroyed') && Date.now() < deadline) {
-          await setTimeout(250);
-          continue;
-        }
-        throw error;
-      }
-      // A restriction can arrive while reading the login control.
-      if (account.block || account.challengeLimit || account.challenges?.size) continue;
-      const now = Date.now();
-      loginSince = visible ? (waited ? now : loginSince ?? now) : undefined;
-      const redirecting = account.navigationStatus !== undefined &&
-        account.navigationStatus >= 300 && account.navigationStatus < 400;
-      if (account.navigationStatus !== 200 && (!redirecting || now >= deadline)) {
-        throw new InspectionError(`navigation_http_${account.navigationStatus}`);
-      }
-      if (!isAllowedOrigin(page.url(), origin)) throw new InspectionError('navigation_origin_changed');
-      // A signed-out surface can appear briefly while authentication is still loading.
-      if (now >= deadline || (account.identity?.status === 200 && account.identity.settled && account.plan?.settled)) {
-        const inspection = classifyProfile(account, visible, emailPattern.test(profile.name) ? profile.name : undefined);
-        if (inspection.status === 'logged_in' && account.plan?.settled && account.plan.sending !== 'unknown') {
-          recordProfilePlan(profile, account.plan.sending, inspection.email_address!);
-        }
-        return inspection.status === 'logged_out' && (loginSince === undefined || now - loginSince < 1500)
-          ? result('unknown', 'login_surface_not_stable') : inspection;
-      }
-      await setTimeout(250);
-    }
+    return await inspectPage(page, observation.account, origin, options, expectedEmail);
   } catch (error) {
     const reason = observation?.account.block ? `http_${observation.account.block.status}`
       : observation?.account.challenges?.size || error instanceof AccessBlockedError ? 'access_blocked'
       : error instanceof InspectionError ? error.message : error instanceof Error ? error.name : 'Error';
-    if (/http_(403|429)|access_blocked/.test(reason)) writeAccessState(profile.path, Date.now() + 30 * 60_000);
     return result('unknown', `${stage}:${reason}`);
   } finally {
     observation?.dispose();
     await browser?.close();
   }
+}
+
+export async function inspectProfile(profile: Profile, options: AccessOptions & { url?: string; readyTimeoutMs?: number } = {}): Promise<Inspection> {
+  try {
+    assertIdentity(profile);
+    claimAccess(profile.path);
+  } catch (error) {
+    const reason = error instanceof InspectionError ? error.message : error instanceof Error ? error.name : 'Error';
+    return result('unknown', `browser_launch:${reason}`);
+  }
+  const inspection = await observeProfile(profile, options, emailPattern.test(profile.name) ? profile.name : undefined);
+  if (/http_(403|429)|access_blocked/.test(inspection.reason)) writeAccessState(profile.path, Date.now() + 30 * 60_000);
+  return inspection;
 }
 
 /** Visit marked profiles serially and stop the collection on access restrictions. */

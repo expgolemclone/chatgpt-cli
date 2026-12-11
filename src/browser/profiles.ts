@@ -66,6 +66,11 @@ export function assertIdentity(profile: Profile): void {
   }
 }
 
+export function removeProfile(profile: Profile): void {
+  assertIdentity(profile);
+  rmSync(profile.path, { recursive: true, maxRetries: 10, retryDelay: 200 });
+}
+
 /** Only marked direct children are selectable, never arbitrary paths. */
 export function listProfiles(root: string, name?: string, browser: BrowserName = defaultBrowser): Profile[] {
   assertDedicatedDirectory(root, false);

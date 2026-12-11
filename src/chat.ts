@@ -4,7 +4,7 @@ import type { JSHandle, Locator, Page, Response } from 'playwright';
 import type { Prompt } from './prompts/generate.ts';
 import { AccessBlockedError, CloudflareChallengeError, assertAccess, isLoginSurface, observeAccount,
   type AccessOptions, type ChallengeEvent } from './browser/account.ts';
-import { classifyProfile } from './browser/inspect.ts';
+import { classifyProfile, inspectPage } from './browser/inspect.ts';
 
 export class ProfileNotReadyError extends Error {}
 export class LoginRequiredError extends ProfileNotReadyError {}
@@ -85,13 +85,11 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
     account.identity?.settled ? account.identity.email ?? undefined : undefined);
   const hasRequiredPlan = () => {
     if (!image) {
-      if (account.plan?.settled && account.plan.sending === 'non-free') {
-        throw nonFree();
-      }
       if (!account.identity?.settled) return false;
       const email = account.identity.email?.toLowerCase();
       if (!email) return false;
       if (expectedEmail && email !== expectedEmail) throw new AccountMismatchError('Account changed; check the selected profile.');
+      if (account.plan?.settled && account.plan.sending === 'non-free') throw nonFree();
       if (!account.plan?.settled || account.plan.sending !== 'free') return false;
       expectedEmail = email;
       return true;
@@ -109,11 +107,15 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
   const guard = async () => {
     options.signal?.throwIfAborted();
     const pausedMs = await assertAccess(page, account, accessOptions);
-    if (image && new URL(page.url()).origin !== origin) throw new ProfileNotReadyError('Chat origin changed; check the selected profile.');
-    if (!image && account.plan?.sending === 'non-free') throw nonFree();
     if (await isLoginSurface(page, origin)) {
-      throw new LoginRequiredError('Login required; manual login is needed.');
+      const inspection = await inspectPage(page, account, origin,
+        { ...accessOptions, readyTimeoutMs: Math.min(readyTimeoutMs, 15_000) }, expectedEmail);
+      if (inspection.status === 'logged_out') throw new LoginRequiredError('Login required; manual login is needed.');
+      if (inspection.status !== 'logged_in') throw new ProfileNotReadyError(`Cannot confirm sign-in: ${inspection.reason}.`);
     }
+    if (image && new URL(page.url()).origin !== origin) throw new ProfileNotReadyError('Chat origin changed; check the selected profile.');
+    if (!image && account.identity?.settled && account.identity.email && account.plan?.settled &&
+        account.plan.sending === 'non-free') throw nonFree();
     return pausedMs;
   };
   const waitUntil = async (condition: () => Promise<boolean>, timeout: number, label: string) => {
