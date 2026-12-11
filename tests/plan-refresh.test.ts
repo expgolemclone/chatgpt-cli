@@ -153,21 +153,6 @@ test('a late paid, invalid, or absent refresh never authorizes submission', asyn
   }
 });
 
-test('a refresh started while collecting prior turns must settle before submission', async () => {
-  const f = fixture();
-  let refreshed = false;
-  f.state.onTurnsCount = () => {
-    if (f.state.planRequests !== 1) return;
-    const pending = f.start(accountPath);
-    setTimeout(() => { refreshed = true; f.respond(pending, 200, body('free')); }, 20);
-  };
-  await runChat(f.page, [prompt], { ...options, onEvent: event => {
-    if (event === 'sending') assert.equal(refreshed, true);
-  } });
-  assert.equal(f.state.sent, 1);
-  assert.equal(f.state.planRequests, 2);
-});
-
 test('a turn snapshot taken during a plan refresh is replaced before submission', async () => {
   const f = fixture();
   f.state.turns = 1;

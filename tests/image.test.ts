@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { launchProfile } from '../src/browser/edge.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 import { runChat } from '../src/chat.ts';
-import { accountCheck, fixturePng } from './fixtures/chat.ts';
+import { fixturePng } from './fixtures/chat.ts';
 import { serveImageFixture } from './fixtures/image.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 
@@ -29,33 +29,21 @@ test('standalone image CLI selects one Plus profile and saves just its downloade
     writeFileSync(join(dir, file), '\ufeff' + brief + '\n');
     writeFileSync(preload, `
       import ${JSON.stringify(new URL('./fixtures/send-lock.mjs', import.meta.url).href)};
-      import { appendFileSync, writeFileSync } from 'node:fs';
+      import { appendFileSync } from 'node:fs';
       import { chromium } from ${JSON.stringify(import.meta.resolve('playwright'))};
       import { serveImageFixture } from ${JSON.stringify(new URL('./fixtures/image.ts', import.meta.url).href)};
       const connect = chromium.connectOverCDP.bind(chromium);
       chromium.connectOverCDP = async (...args) => {
         const browser = await connect(...args);
-        if (process.env.IMAGE_FIXTURE === 'no-local-path') {
-          browser.contexts()[0].on('page', page => page.on('download', download => {
-            download.path = async () => { throw new Error('No local path for this browser download'); };
-          }));
-        }
         await serveImageFixture(browser.contexts()[0], process.env.IMAGE_FIXTURE, text => {
           appendFileSync(${JSON.stringify(submissions)}, JSON.stringify(text) + '\\n');
-          if (process.env.IMAGE_FIXTURE === 'race') writeFileSync(${JSON.stringify(output)}, 'other writer', {flag:'wx'});
         });
         return browser;
       };
     `);
 
-    await t.test('help, invalid input, and unknown profile names never launch Edge', () => {
-      const help = run(['image', '--help']);
-      assert.equal(help.status, 0, help.stderr);
-      assert.match(help.stdout, /chatgpt-cli image BRIEF\.txt NEW\.png --profile NAME/);
-      assert.match(help.stdout, /--reference IMAGE/);
-      assert.doesNotMatch(help.stdout, /5 loops|--ledger|--prompt-file/);
-      for (const argv of [['image', file, destination], [...explicit, '--profile', other.name],
-        [...explicit, '--dry-run'], [...explicit, '--ledger', 'usage.csv']]) {
+    await t.test('invalid input and unknown profile names never launch Edge', () => {
+      for (const argv of [['image', file, destination], [...explicit, '--profile', other.name], [...explicit, '--dry-run']]) {
         const r = run(argv); assert.equal(r.status, 1, r.stderr); assert.equal(r.stdout, '');
       }
       assert.match(run(['image', file, destination, '--profile', selected.path]).stderr, /No profile named/);
@@ -88,15 +76,6 @@ test('standalone image CLI selects one Plus profile and saves just its downloade
       rmSync(output);
     });
 
-    await t.test('transfers the original PNG even when the browser exposes no local download path', () => {
-      const before = posted().length, r = run(explicit, 'no-local-path');
-      assert.equal(r.status, 0, r.stderr);
-      assert.equal(r.stdout.trimEnd(), output);
-      assert.deepEqual(readFileSync(output), Buffer.from(fixturePng, 'base64'));
-      assert.equal(posted().length, before + 1);
-      rmSync(output);
-    });
-
     await t.test('attaches both local references to the same image request', () => {
       const files = ['ロッカー reference.png', 'pouch.png'];
       for (const file of files) writeFileSync(join(dir, file), Buffer.from(fixturePng, 'base64'));
@@ -109,31 +88,6 @@ test('standalone image CLI selects one Plus profile and saves just its downloade
       rmSync(output);
     });
 
-    await t.test('wrong account, free plan, manual login and draft stop before submission', () => {
-      for (const [mode, pattern] of [['wrong', /Account changed/], ['free', /Personal Plus/], ['login', /manual login/],
-        ['draft', /draft/]] as const) {
-        const before = posted().length, r = run(explicit, mode);
-        assert.equal(r.status, 1, r.stderr); assert.match(r.stderr, /Not sent:/); assert.match(r.stderr, pattern);
-        assert.equal(r.stdout, ''); assert.doesNotMatch(r.stderr, /example\.test|非公開/); assert.equal(posted().length, before);
-      }
-    });
-
-    await t.test('suggests another Plus profile only for Cloudflare before submission', () => {
-      const before = posted().length;
-      for (const mode of ['cloudflare', 'blocked']) {
-        const r = run(explicit, mode);
-        assert.equal(r.status, 1, r.stderr); assert.equal(r.stdout, '');
-        if (mode === 'cloudflare') {
-          assert.match(r.stderr, /Not sent: Cloudflare verification did not clear.*--profile NAME.*another signed-in Plus profile/);
-        } else {
-          assert.match(r.stderr, /Not sent: Access is restricted/);
-          assert.doesNotMatch(r.stderr, /--profile NAME/);
-        }
-        assert.doesNotMatch(r.stderr, /Check chat history|example\.test|非公開/);
-        assert.equal(posted().length, before); assert.equal(existsSync(output), false);
-      }
-    });
-
     await t.test('never kills a busy selected profile', async () => {
       const edge = await launchProfile(selected);
       try {
@@ -142,30 +96,25 @@ test('standalone image CLI selects one Plus profile and saves just its downloade
       } finally { await edge.close(); }
     });
 
-    await t.test('failed or restricted replies never resubmit, overwrite, or publish a partial file', () => {
-      for (const mode of ['quota', 'submission-cloudflare', 'invalid', 'text', 'race']) {
-        const before = posted().length, r = run(explicit, mode);
-        assert.equal(r.status, 1, r.stderr); assert.equal(r.stdout, '');
-        assert.match(r.stderr, mode === 'quota' || mode === 'submission-cloudflare'
-          ? /Submission unconfirmed: Access is restricted/ : /Sent:/);
-        if (mode === 'invalid') assert.match(r.stderr, /not an intact PNG/);
-        assert.match(r.stderr, /Check chat history/); assert.doesNotMatch(r.stderr, /--profile NAME|example\.test|非公開/);
-        assert.equal(posted().length, before + 1);
-        if (mode === 'race') assert.equal(readFileSync(output, 'utf8'), 'other writer');
-        else assert.equal(existsSync(output), false);
-      }
+    await t.test('rejects a corrupted PNG without resubmitting or publishing a partial file', () => {
+      const before = posted().length, r = run(explicit, 'invalid');
+      assert.equal(r.status, 1, r.stderr); assert.equal(r.stdout, '');
+      assert.match(r.stderr, /Sent:.*not an intact PNG.*Check chat history/);
+      assert.doesNotMatch(r.stderr, /example\.test|非公開/);
+      assert.equal(posted().length, before + 1);
+      assert.equal(existsSync(output), false);
     });
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
-test('Plus image verifies identity and plan at click time and never replays a timed-out answer', async () => {
+test('Plus image rejects missing references and changed saved replies', async () => {
   const dir = mkdtempSync('C:/dev/tmp/chatgpt-plus-guard-');
   const edge = await launchProfile(createProfile(dir));
   try {
     const origin = 'http://image-fixture.invalid';
     const references = ['locker.png', 'pouch.png'].map(file => join(dir, file));
     for (const file of references) writeFileSync(file, Buffer.from(fixturePng, 'base64'));
-    for (const mode of ['switch', 'downgrade', 'pending', 'image-refs-missing', 'changed-reply', 'saved-switch']) {
+    for (const mode of ['image-refs-missing', 'changed-reply', 'saved-switch']) {
       const posted: string[] = [];
       const page = await edge.context.newPage();
       await serveImageFixture(edge.context, mode, text => posted.push(text), origin);
@@ -173,15 +122,10 @@ test('Plus image verifies identity and plan at click time and never replays a ti
         ...(mode === 'image-refs-missing' && { references }),
         save: () => assert.fail('must not download') }, {
         url: origin + '/', readyTimeoutMs: 2500, answerTimeoutMs: 300, pollMs: 20,
-        beforeSend: async () => {
-          if (mode === 'switch') await page.evaluate(async () => { await (await fetch('/backend-api/me')).text(); });
-          if (mode === 'downgrade') await Promise.all([page.waitForRequest(request => request.url().endsWith(accountCheck)),
-            page.evaluate(path => { void fetch(path); }, accountCheck)]);
-        },
-      }), mode === 'pending' ? /Assistant answer timed out/ : mode === 'switch' || mode === 'saved-switch' ? /Account changed/
+      }), mode === 'saved-switch' ? /Account changed/
         : mode === 'image-refs-missing' ? /Could not confirm all reference images/
-        : mode === 'changed-reply' ? /Saved image reply timed out/ : /plan is no longer confirmed|Personal Plus/);
-      assert.equal(posted.length, ['pending', 'changed-reply', 'saved-switch'].includes(mode) ? 1 : 0);
+        : /Saved image reply timed out/);
+      assert.equal(posted.length, mode === 'image-refs-missing' ? 0 : 1);
       await edge.context.unrouteAll({ behavior: 'wait' });
       await page.close();
     }

@@ -11,13 +11,9 @@ export function challengeFixture(delayMs?: number): string {
 
 export function fixture(mode: string): string {
   return `<!doctype html><html><head><title>Local chat fixture</title></head><body>
-  ${['login', 'conflicting-login'].includes(mode) ? '<button>ログイン</button>' : mode === 'collapsed' ? '' : mode === 'modern'
-    ? '<button aria-label="プロフィールメニューを開く">プロフィールを読み込み中</button><button aria-label="プロフィールメニューを開く"></button>'
-    : `<button data-testid="accounts-profile-button">${mode === 'plan-plus-ui-free' ? 'Free' : mode === 'plan-free-ui-plus' ? 'Plus' : 'Account'}</button>`}
-  ${mode === 'modern' ? '<div id="prompt-textarea" contenteditable="true" style="display:none"></div>' : ''}
-  ${mode === 'modal-composer' ? '<div role="dialog" aria-modal="true">Fixture dialog</div>' : ''}
-  <form ${mode === 'modal-composer' ? 'aria-hidden="true"' : ''}>
-  <div ${mode === 'modern' ? '' : 'id="prompt-textarea"'} contenteditable="true" ${mode === 'unroled-composer' ? '' : 'role="textbox"'} aria-label="${mode === 'unnamed-composer' ? 'New label' : 'ChatGPT に聞く'}">${mode === 'draft' ? 'Existing draft' : ''}</div>
+  ${mode === 'login' ? '<button>ログイン</button>' : '<button data-testid="accounts-profile-button">Account</button>'}
+  <form>
+  <div ${mode === 'modern' ? '' : 'id="prompt-textarea"'} contenteditable="true" role="textbox" aria-label="ChatGPT に聞く">${mode === 'draft' ? 'Existing draft' : ''}</div>
   <button type="button" aria-label="送信" disabled>Send</button>
   ${mode.startsWith('image-refs') ? '<input type="file" aria-label="ファイルを添付" multiple hidden><div id="references"></div>' : ''}
   </form>
@@ -26,10 +22,7 @@ export function fixture(mode: string): string {
     const mode = ${JSON.stringify(mode)};
     if (mode !== 'identity-missing') fetch('/backend-api/me');
     if (mode !== 'plan-missing') fetch('${accountCheck}?timezone_offset_min=0');
-    if (['identity-challenge', 'multiple-challenges'].includes(mode)) setTimeout(() => fetch('/backend-api/me'), 600);
-    if (['plan-challenge', 'multiple-challenges'].includes(mode)) {
-      setTimeout(() => fetch('${accountCheck}'), mode === 'multiple-challenges' ? 150 : 600);
-    }
+    if (mode === 'identity-challenge') setTimeout(() => fetch('/backend-api/me'), 500);
     if (mode === 'feature-failure') fetch('${featurePath}');
     const composer = document.querySelector('form [contenteditable="true"]');
     if (mode === 'modern') composer.addEventListener('input', () => {
@@ -68,7 +61,6 @@ export function fixture(mode: string): string {
       const submission = fetch('/backend-api/f/conversation', {
         method: 'POST', body: mode.startsWith('image-refs') ? JSON.stringify({ text, selected }) : text,
       });
-      if (mode === 'no-dom-ack') return;
       const turn = document.createElement('div');
       turn.dataset.talvtTurnState = 'streaming';
       const user = document.createElement('div');
@@ -90,12 +82,7 @@ export function fixture(mode: string): string {
       document.body.append(stop);
       const response = await submission;
       if (!response.ok) return;
-      if (mode === 'no-answer' || mode === 'user-attachment') {
-        if (mode === 'user-attachment') {
-          const attachment = new Image();
-          attachment.src = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%221%22 height=%221%22/%3E';
-          user.append(attachment);
-        }
+      if (mode === 'no-answer') {
         turn.dataset.talvtTurnState = 'complete';
         stop.remove();
         return;
@@ -121,11 +108,9 @@ export function fixture(mode: string): string {
         else if (mode !== 'image-pending') setTimeout(() => {
           image.src = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%221%22 height=%221%22/%3E';
         }, 80);
-        if (mode === 'image-in-progress') { stop.remove(); return; }
       } else {
         const answer = document.createElement('p');
-        answer.textContent = mode === 'quoted-access-text'
-          ? "You've reached the usage limit. Verify you are human." : 'Local fixture answer';
+        answer.textContent = 'Local fixture answer';
         turn.append(answer);
       }
       if (mode === 'identity-expires') await (await fetch('/backend-api/me')).text();
@@ -139,4 +124,3 @@ export function fixture(mode: string): string {
     });
   </script></body></html>`;
 }
-

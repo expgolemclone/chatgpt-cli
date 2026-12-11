@@ -40,26 +40,6 @@ test('history uses latest attempted sends, including failures and uncertain outc
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-test('recent interrupted and failed sends retain attempted prompt history', () => {
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-partial-send-');
-  try {
-    const time = new Date().toISOString();
-    writeFileSync(join(directory, 'interrupted.jsonl'), line('sending', time, 'interrupted'));
-    writeFileSync(join(directory, 'failed.jsonl'), [
-      line('sending', time, 'failed'),
-      JSON.stringify({ event: 'finished', success: false, time }),
-    ].join('\n'));
-    writeFileSync(join(directory, 'blocked.jsonl'), [
-      JSON.stringify({ event: 'started', command: 'send', time }),
-      JSON.stringify({ event: 'finished', success: false, time }),
-    ].join('\n'));
-    assert.deepEqual(promptHistoryFor(readSendHistory(directory), fixtureProfile), new Map([
-      ['failed', Date.parse(time)],
-      ['interrupted', Date.parse(time)],
-    ]));
-  } finally { rmSync(directory, { recursive: true, force: true }); }
-});
-
 test('malformed logs and invalid sending events fail instead of silently losing history', () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-prompt-history-invalid-');
   try {

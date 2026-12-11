@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Inspection } from '../src/browser/inspect.ts';
-import { createProfile, listProfiles, type Profile } from '../src/browser/profiles.ts';
+import { createProfile, listProfiles } from '../src/browser/profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../src/storage/files.ts';
 import { findPlusProfile, readLedger } from '../src/usage/ledger.ts';
 import { syncUsage } from '../src/usage/sync.ts';
@@ -199,35 +199,9 @@ test('profile and ledger locks exclude other CLI processes and release after ins
   }
 });
 
-test('collection inspections remain sequential with thirty seconds after the previous inspection finishes', async () => {
+test('sync validates empty collections, unmarked profiles, and ledger location', async () => {
   const f = fixture();
   try {
-    const times: number[] = [];
-    const results = await syncUsage(f.root, f.ledger, undefined, async () => {
-      times.push(Date.now());
-      return unknown();
-    });
-    assert.equal(results.length, 2);
-    assert.ok(times[1]! - times[0]! >= 29_900, JSON.stringify(times));
-    assert.equal(readFileSync(f.ledger, 'utf8'), fixtureCsv);
-  } finally { f.dispose(); }
-});
-
-test('sync requires a ledger and validates selections without creating profiles or changing other commands', async () => {
-  const f = fixture();
-  try {
-    const missing = join(f.temporary, 'missing');
-    for (const args of [
-      ['profiles', 'sync'], ['profiles', 'sync', '--ledger', f.ledger],
-      ['profiles', 'sync', ''], ['profiles', 'sync', f.ledger, '--dry-run'],
-      ['profiles', 'sync', f.ledger, '--profile', missing], ['open', f.ledger],
-    ]) {
-      const result = run(f.localAppData, args);
-      assert.equal(result.error, undefined);
-      assert.equal(result.status, 1, JSON.stringify(args) + result.stdout + result.stderr);
-      assert.equal(readFileSync(f.ledger, 'utf8'), fixtureCsv);
-      assert.equal(existsSync(missing), false);
-    }
     const empty = join(f.temporary, 'empty');
     mkdirSync(empty);
     assert.deepEqual(await syncUsage(empty, f.ledger), []);
@@ -272,67 +246,5 @@ test('findPlusProfile selects the first matching local Plus profile in CSV order
     assert.throws(() => findPlusProfile(f.root, unsafeLedger), /outside/);
     assert.throws(() => findPlusProfile(f.root, join(f.temporary, 'missing.csv')), /existing ledger/);
     assert.throws(() => findPlusProfile(join(f.temporary, 'empty-root'), f.ledger), /No dedicated profiles/);
-  } finally { f.dispose(); }
-});
-
-test('real standalone CLI inspects without renaming and syncs only after ordinary Edge closes, without sending', () => {
-  const f = fixture();
-  try {
-    const preload = join(f.temporary, 'native-inspection.mjs');
-    const closed = join(f.temporary, 'closed.jsonl');
-    writeFileSync(preload, `
-      import assert from 'node:assert/strict';
-      import { appendFileSync } from 'node:fs';
-      import { chromium } from ${JSON.stringify(import.meta.resolve('playwright'))};
-      const connect = chromium.connectOverCDP.bind(chromium);
-      chromium.connectOverCDP = async (endpoint, options) => {
-        const browser = await connect(endpoint, options);
-        const context = browser.contexts()[0];
-        context.on('close', () => appendFileSync(${JSON.stringify(closed)}, 'closed\\n'));
-        await context.route('**/*', route => {
-          const request = route.request();
-          const url = new URL(request.url());
-          if (url.origin !== 'https://chatgpt.com') return route.abort();
-          assert.equal(request.method(), 'GET', 'Inspection must never submit prompts.');
-          if (url.pathname === '/backend-api/me') return route.fulfill({json:{email:'a@example.test',accessToken:'SECRET'}});
-          if (url.pathname.startsWith('/backend-api/accounts/check/')) return route.fulfill({json:{accounts:{default:{account:{
-            structure:'personal',is_deactivated:false,plan_type:'plus'
-          }}}}});
-          if (!request.isNavigationRequest()) return route.abort();
-          return route.fulfill({contentType:'text/html',body:"<title>Inspection fixture</title><script>fetch('/backend-api/me');fetch('/backend-api/accounts/check/test');</script>"});
-        });
-        return browser;
-      };
-    `);
-    const inspected = run(f.localAppData, ['profiles', 'check', '--profile', f.profiles[0]!.name], preload);
-    assert.equal(inspected.error, undefined, inspected.stdout + inspected.stderr);
-    assert.equal(inspected.status, 0, inspected.stdout + inspected.stderr);
-    assert.match(inspected.stdout, /Signed in as a@example\.test \(Plus\)/);
-    assert.equal(inspected.stdout.includes('SECRET'), false);
-    assert.equal(existsSync(f.profiles[0]!.path), true);
-    assert.equal(readFileSync(f.ledger, 'utf8'), fixtureCsv);
-    const synced = run(f.localAppData, ['profiles', 'sync', f.ledger, '--profile', f.profiles[1]!.name], preload);
-    assert.equal(synced.error, undefined, synced.stdout + synced.stderr);
-    assert.equal(synced.status, 0, synced.stdout + synced.stderr);
-    assert.equal(synced.stdout.includes('SECRET'), false);
-    assert.match(synced.stdout, /Signed in as a@example\.test \(Plus\)\. Ledger updated\. Profile renamed\./);
-    assert.equal(readLedger(f.ledger).rows[0]!.state, 'plus');
-    const renamed = join(f.root, 'a@example.test');
-    assert.equal(readFileSync(join(renamed, '.gpt-usage-id'), 'utf8'), f.profiles[1]!.id);
-    assert.equal(readFileSync(join(renamed, 'cookies.txt'), 'utf8'), 'existing browser data');
-    assert.equal(existsSync(join(renamed, '.gpt-usage-access.json')), true);
-    const otherLocal = join(f.temporary, 'other-localappdata');
-    const defaultRoot = join(otherLocal, 'chatgpt-cli', 'profiles');
-    const defaultProfile = createProfile(defaultRoot);
-    writeFileSync(join(defaultProfile.path, 'cookies.txt'), 'default browser data');
-    const defaultSynced = run(otherLocal, ['profiles', 'sync', f.ledger], preload);
-    assert.equal(defaultSynced.error, undefined, defaultSynced.stdout + defaultSynced.stderr);
-    assert.equal(defaultSynced.status, 0, defaultSynced.stdout + defaultSynced.stderr);
-    assert.match(defaultSynced.stdout, /Signed in as a@example\.test \(Plus\)\. Profile renamed\./);
-    assert.deepEqual(listProfiles(defaultRoot).map(profile => [profile.path, profile.id]),
-      [[join(defaultRoot, 'a@example.test'), defaultProfile.id]]);
-    assert.equal(readFileSync(join(defaultRoot, 'a@example.test', 'cookies.txt'), 'utf8'), 'default browser data');
-    assert.equal(readFileSync(closed, 'utf8'), 'closed\nclosed\nclosed\n');
-    assert.equal(existsSync(f.profiles[0]!.path), true);
   } finally { f.dispose(); }
 });

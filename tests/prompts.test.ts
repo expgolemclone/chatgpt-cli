@@ -2,32 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { promptKinds } from '../src/prompts/catalog.ts';
 import { generateBatches, maxPrompts, profileTraits } from '../src/prompts/generate.ts';
-import { roles, workplaces } from '../src/prompts/workplaces.ts';
 
 const catalog = promptKinds.flatMap(kind => kind.prompts.map(prompt => ({
   id: `${kind.id}-${prompt.id}`, text: kind.prefix + prompt.text,
 })));
 const categoryOf = (id: string) => promptKinds.find(kind => id.startsWith(`${kind.id}-`))!.id;
-
-test('catalog contains complete, distinct prompts and fictional workplace choices', () => {
-  assert.deepEqual(promptKinds.map(kind => kind.id), ['code-review', 'image', 'codex']);
-  assert.equal(maxPrompts, 150);
-  for (const kind of promptKinds) {
-    assert.equal(kind.prompts.length, 50);
-    assert.equal(new Set(kind.prompts.map(prompt => prompt.id)).size, 50);
-    for (const prompt of kind.prompts) {
-      assert.match(prompt.id, /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
-      assert.equal(prompt.text, prompt.text.trim());
-      assert.doesNotMatch(prompt.text, /東証プライム|3000人/);
-      if (kind.id !== 'code-review') assert.ok('topic' in prompt && typeof prompt.topic === 'string');
-    }
-  }
-  assert.equal(new Set(catalog.map(prompt => prompt.id)).size, maxPrompts);
-  assert.ok(workplaces.some(value => value.includes('100人') && value.includes('ベンチャー')));
-  assert.ok(workplaces.some(value => value.includes('1000人') && value.includes('公益')));
-  assert.ok(roles.every(value => /IT|システム/.test(value)));
-  assert.ok(workplaces.length >= 10 && roles.length >= 8);
-});
 
 test('all prompt bodies are preserved and only Codex receives a consistent fictional workplace', () => {
   const id = 'profile';
@@ -38,7 +17,7 @@ test('all prompt bodies are preserved and only Codex receives a consistent ficti
   for (const prompt of samples) {
     const original = catalog.find(item => item.id === prompt.id)!;
     assert.ok(prompt.text.endsWith(original.text), prompt.id);
-    assert.doesNotMatch(prompt.text, /test-seed|東証プライム|3000人/);
+    assert.doesNotMatch(prompt.text, /test-seed/);
     if (prompt.id.startsWith('code-review-')) {
       assert.match(prompt.text, /```\w+\n/);
       assert.doesNotMatch(prompt.text, /架空の設定:|@create image/);

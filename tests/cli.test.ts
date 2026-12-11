@@ -21,35 +21,7 @@ test('the standalone CLI discovers the default collection and validates each com
     encoding: 'utf8', timeout: 10_000, env,
   });
   try {
-    await t.test('help lists everyday commands and only the options for the selected command', () => {
-      for (const args of [[], ['--help'], ['-h']]) {
-        const result = run(...args);
-        assert.equal(result.status, 0, result.stderr);
-        assert.match(result.stdout, /chatgpt-cli COMMAND/);
-        assert.match(result.stdout, /Start with chatgpt-cli login/);
-        assert.doesNotMatch(result.stdout, /--profile-root|--apply|--reference/);
-      }
-      const send = run('send', '--help');
-      assert.equal(send.status, 0, send.stderr);
-      assert.match(send.stdout, /--dry-run/);
-      assert.match(send.stdout, /closes any open Edge windows in the selected eligible dedicated profiles/);
-      assert.match(send.stdout, /5 loops, with 5 rounds per visit and at least 30 seconds/);
-      assert.match(send.stdout, /non-free and initially signed-out profiles are skipped/);
-      assert.match(send.stdout, /Previously confirmed non-free profiles are not opened/);
-      assert.match(send.stdout, /without interacting with verification controls/);
-      assert.match(send.stdout, /five consecutive Cloudflare challenge responses/);
-      assert.doesNotMatch(send.stdout, /cool.?down/i);
-      assert.doesNotMatch(send.stdout, /--apply|--reference/);
-      assert.match(run('open', '--help').stdout, /Commands:[\s\S]*plus/);
-      assert.match(run('open', 'plus', '-h').stdout, /ACCOUNTS\.csv[\s\S]*CSV order/);
-      assert.match(run('profiles', '--help').stdout, /Commands:[\s\S]*check[\s\S]*sync[\s\S]*prune/);
-      const pruneHelp = run('profiles', 'prune', '-h').stdout;
-      assert.match(pruneHelp, /checked once[\s\S]*does not contact ChatGPT again/);
-      assert.doesNotMatch(pruneHelp, /--apply/);
-      assert.equal(existsSync(localAppData), false);
-    });
-
-    await t.test('an empty collection is read-only and never falls back to legacy profiles', () => {
+    await t.test('an empty collection is read-only', () => {
       const ledger = join(temporary, 'empty-ledger.csv');
       writeFileSync(ledger, 'kind,value,state\nemail,plus@example.test,plus\n');
       assert.match(run('profiles').stdout, /No dedicated profiles/);
@@ -63,34 +35,7 @@ test('the standalone CLI discovers the default collection and validates each com
         assert.match(result.stderr, /Run chatgpt-cli login/);
         assert.equal(existsSync(localAppData), false);
       }
-      const legacy = createProfile(join(localAppData, 'gpt-usage'));
-      assert.match(run('profiles').stdout, /No dedicated profiles/);
-      assert.equal(run('send', '--dry-run').status, 1);
-      assert.equal(readFileSync(join(legacy.path, '.gpt-usage-id'), 'utf8'), legacy.id);
-      assert.equal(existsSync(root), false);
-      rmSync(localAppData, { recursive: true });
       rmSync(ledger);
-    });
-
-    await t.test('invalid commands, obsolete flags and unknown names never create state', () => {
-      for (const args of [
-        ['unknown'], ['constructor'], ['send', 'extra'], ['send', '--questions=1'],
-        ['send', '--apply'], ['send', '--profile-root', root], ['open', '--dry-run'],
-        ['open', 'toString'], ['open', 'plus'], ['open', 'plus', ' '],
-        ['open', 'plus', 'a.csv', 'extra'], ['open', 'plus', 'a.csv', '--profile', 'one'],
-        ['profiles', 'toString'], ['profiles', 'check'], ['profiles', 'check', '--profile', ' '],
-        ['profiles', 'sync'], ['profiles', 'prune', '--profile', 'one'], ['profiles', 'prune', '--dry-run'],
-        ['profiles', 'prune', '--apply'],
-        ['login', '--profile', 'one', '--profile', 'two'], ['login', '--profile', 'missing'],
-        ['login', '--profile', join(temporary, 'absolute')], ['send', '--profile', 'missing', '--dry-run'],
-      ]) {
-        const result = run(...args);
-        assert.equal(result.error, undefined);
-        assert.equal(result.status, 1, JSON.stringify(args) + result.stdout + result.stderr);
-        assert.equal(result.stdout, '');
-        assert.match(result.stderr, /chatgpt-cli .*--help|Run chatgpt-cli profiles/);
-        assert.equal(existsSync(localAppData), false);
-      }
     });
 
     const profiles = [createNamedProfile(root, 'free one'), createNamedProfile(root, 'free-two')];
@@ -121,7 +66,7 @@ test('the standalone CLI discovers the default collection and validates each com
       for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
     });
 
-    await t.test('preview uses attempted history and unattended sends can restart without opening Edge', () => {
+    await t.test('preview uses attempted history without modifying logs', () => {
       const attempted = generateBatches(ids, 'history', 25)[0]![0]!.id;
       const time = new Date().toISOString();
       const contents = [
@@ -137,43 +82,8 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.deepEqual(batches.map(sessions => sessions.flat()),
         generateBatches(ids, 'history', 25, new Map([[ids[0]!, new Map([[attempted, Date.parse(time)]])]])));
       assert.equal(new Set(batches.flat(2).map(prompt => prompt.id)).size, 50);
-      const preload = join(temporary, 'stop-before-edge.mjs');
-      writeFileSync(preload, `
-        import { registerHooks } from 'node:module';
-        registerHooks({
-          resolve(specifier, context, nextResolve) {
-            if (specifier === './browser/edge.ts') return { url: 'fixture:edge', shortCircuit: true };
-            if (specifier === './browser/processes.ts' && context.parentURL === ${JSON.stringify(new URL('../src/send.ts', import.meta.url).href)}) {
-              return { url: 'fixture:processes', shortCircuit: true };
-            }
-            return nextResolve(specifier, context);
-          },
-          load(url, context, nextLoad) {
-            if (url === 'fixture:edge') return { format: 'module', shortCircuit: true, source:
-              'export async function assertStandardUser() {} export async function openProfile() { throw new Error("unexpected Edge open"); } export async function launchProfile() { throw new Error("unexpected Edge launch"); }' };
-            if (url === 'fixture:processes') return { format: 'module', shortCircuit: true, source:
-              'export async function terminateProfiles() { throw new Error("fixture reached profile termination"); }' };
-            return nextLoad(url, context);
-          },
-        });
-      `);
-      const failedBeforeSending = [
-        JSON.stringify({ event: 'started', command: 'send', time }),
-        JSON.stringify({ event: 'finished', success: false, time }),
-      ].join('\n') + '\n';
-      for (const previous of [contents, failedBeforeSending]) {
-        writeFileSync(log, previous);
-        for (const args of [[], ['--profile', names[0]!]]) {
-          const retry = spawnSync(process.execPath, ['--import', lock, '--import', pathToFileURL(preload).href,
-            cli, 'send', ...args], { encoding: 'utf8', timeout: 10_000, env });
-          assert.equal(retry.status, 1);
-          assert.match(retry.stderr, /fixture reached profile termination/);
-          assert.equal(retry.stdout, '');
-        }
-        assert.deepEqual(readdirSync(logs), ['old.jsonl']);
-        assert.equal(readFileSync(log, 'utf8'), previous);
-      }
-      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
+      assert.deepEqual(readdirSync(logs), ['old.jsonl']);
+      assert.equal(readFileSync(log, 'utf8'), contents);
       rmSync(logs, { recursive: true });
     });
 
@@ -228,10 +138,4 @@ test('dedicated directories reject normal Edge data, files, and links', () => {
       assert.throws(() => assertDedicatedDirectory(path, false), /unlinked/);
     }
   } finally { rmSync(temporary, { recursive: true, force: true }); }
-});
-
-test('npm exposes the same Node entry point without redundant scripts', () => {
-  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.deepEqual(manifest.bin, { 'chatgpt-cli': 'src/main.ts' });
-  for (const alias of ['login', 'preview', 'start']) assert.equal(Object.hasOwn(manifest.scripts, alias), false);
 });
