@@ -152,6 +152,56 @@ test('Plus opening skips locked profiles without pacing and prioritizes previous
   }
 });
 
+test('Plus opening skips a profile concurrently removed before inspection', () => {
+  const f = fixture();
+  try {
+    const first = createNamedProfile(join(f.base, 'brave-profiles'), 'a-first');
+    const vanished = createNamedProfile(join(f.base, 'brave-profiles'), 'b-vanished');
+    const plus = createNamedProfile(join(f.base, 'edge-profiles'), 'c-plus', 'edge');
+    const removePreload = join(f.directory, 'remove-preload.mjs');
+    const removeInspectSource = `
+      import { rmSync } from 'node:fs';
+      export { inspectProfiles } from ${JSON.stringify(inspectUrl)};
+      export async function observeProfile(profile) {
+        if (profile.name === 'a-first') {
+          rmSync(${JSON.stringify(vanished.path)}, { recursive: true, force: true });
+          return { status: 'logged_in', email_address: 'free@example.test', state: '無料', reason: 'native_profile_confirmed' };
+        }
+        return { status: 'logged_in', email_address: 'plus@example.test', state: 'plus', reason: 'native_profile_confirmed' };
+      }
+    `;
+    writeFileSync(removePreload, `
+      import { registerHooks } from 'node:module';
+      registerHooks({
+        resolve(specifier, context, next) {
+          if (specifier === './inspect.ts' && context.parentURL === ${JSON.stringify(plusUrl)}) {
+            return { url: 'fixture:remove-inspect', shortCircuit: true };
+          }
+          return next(specifier, context);
+        },
+        load(url, context, next) {
+          if (url === 'fixture:remove-inspect') {
+            return { format: 'module', shortCircuit: true, source: ${JSON.stringify(removeInspectSource)} };
+          }
+          return next(url, context);
+        },
+      });
+    `);
+    const result = spawnSync(process.execPath, [
+      '--import', pathToFileURL(join(f.directory, 'preload.mjs')).href,
+      '--import', pathToFileURL(removePreload).href,
+      cli, 'open', 'plus',
+    ], {
+      encoding: 'utf8', timeout: 15_000,
+      env: { ...process.env, LOCALAPPDATA: join(f.directory, 'localappdata'), TRACE: join(f.directory, 'trace.jsonl') },
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, new RegExp(`Opened edge/${plus.name}`));
+    assert.equal(existsSync(vanished.path), false);
+    assert.equal(existsSync(first.path), true);
+  } finally { f.dispose(); }
+});
+
 test('a hidden shortcut receives a visible error when no Plus profile can be opened', () => {
   const f = fixture();
   try {

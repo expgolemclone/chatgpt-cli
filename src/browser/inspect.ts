@@ -1,9 +1,10 @@
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { Page } from 'playwright';
 import { AccessBlockedError, assertAccess, emailPattern, isAllowedOrigin, isLoginSurface, observeAccount, type AccessOptions, type Account } from './account.ts';
 import { launchProfile } from './chromium.ts';
-import { assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
+import { assertDedicatedDirectory, assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
 
 export interface Inspection {
@@ -148,7 +149,11 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
 export async function* inspectProfiles(profiles: Profile[], inspect: (profile: Profile) => Promise<Inspection> = inspectProfile) {
   let finished: number | undefined;
   for (const profile of profiles) {
+    assertDedicatedDirectory(profile.path, false);
+    if (!lstatSync(profile.path, { throwIfNoEntry: false })) continue;
     if (finished !== undefined) await setTimeout(Math.max(0, 30_000 - (Date.now() - finished)));
+    assertDedicatedDirectory(profile.path, false);
+    if (!lstatSync(profile.path, { throwIfNoEntry: false })) continue;
     assertIdentity(profile);
     const inspection = await inspect(profile);
     if (inspection.reason !== 'profile_in_use') finished = Date.now();

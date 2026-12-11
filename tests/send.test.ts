@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +9,6 @@ import { acquirePathLock } from '../src/storage/lock.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 const sendUrl = new URL('../src/send.ts', import.meta.url).href;
-const lock = new URL('./fixtures/send-lock.mjs', import.meta.url).href;
 
 function fixture() {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-send-');
@@ -103,7 +102,21 @@ function fixture() {
       if (process.env.FIXTURE_UNCERTAIN === page.name) throw new Error('sign-in uncertain');
       const accounts = JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}');
       const email = accounts[page.browser + '/' + page.name] || page.name + '@example.test';
-      options.onAccount?.(email, prompts);
+      await options.onAccount?.(email, prompts);
+      globalThis.fixtureVisits = (globalThis.fixtureVisits || 0) + 1;
+      const holdVisit = Number(process.env.FIXTURE_HOLD_VISIT || '1');
+      if (process.env.FIXTURE_HOLD_FILE && (!process.env.FIXTURE_HOLD_PROFILE || process.env.FIXTURE_HOLD_PROFILE === page.name) &&
+          globalThis.fixtureVisits === holdVisit) {
+        const { existsSync, writeFileSync } = await import('node:fs');
+        if (process.env.FIXTURE_SIGNAL_FILE) writeFileSync(process.env.FIXTURE_SIGNAL_FILE, page.name);
+        while (existsSync(process.env.FIXTURE_HOLD_FILE)) await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (process.env.FIXTURE_HOLD2_FILE && (!process.env.FIXTURE_HOLD_PROFILE || process.env.FIXTURE_HOLD_PROFILE === page.name) &&
+          globalThis.fixtureVisits === holdVisit + 1) {
+        const { existsSync, writeFileSync } = await import('node:fs');
+        if (process.env.FIXTURE_SIGNAL2_FILE) writeFileSync(process.env.FIXTURE_SIGNAL2_FILE, page.name);
+        while (existsSync(process.env.FIXTURE_HOLD2_FILE)) await new Promise(resolve => setTimeout(resolve, 25));
+      }
       if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) {
         options.onEvent?.('sending', prompts[0]);
         throw new LoginRequiredError('signed out');
@@ -133,12 +146,28 @@ function fixture() {
     });
   `);
   const run = (args: string[], settings: Record<string, string> = {}) => spawnSync(process.execPath,
-    ['--import', lock, '--import', pathToFileURL(preload).href, cli, ...args], {
+    ['--import', pathToFileURL(preload).href, cli, ...args], {
       encoding: 'utf8', timeout: 15_000, env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...settings },
     });
+  const start = (args: string[], settings: Record<string, string> = {}) => {
+    const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, cli, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...settings },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const done = new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', status => resolve({ status, stdout, stderr }));
+    });
+    return { child, done };
+  };
   const traces = (): { event: string; profile?: string; browser?: string; profiles?: string[] }[] => existsSync(trace)
     ? readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
-  return { directory, root, logs, trace, run, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
+  return { directory, root, logs, trace, run, start, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
 test('cached paid profiles are checked, and confirmed signed-out profiles are deleted', () => {
@@ -295,5 +324,85 @@ test('verified accounts are deduplicated across browsers, including cloned profi
     assert.equal(sent.filter(record => record.browser === 'chrome').length, 25);
     assert.notEqual(chrome.id, brave.id);
   } finally { f.dispose(); }
+});
+
+test('concurrent sends partition profiles, deduplicate shared accounts across processes, and skip concurrently removed profiles', async () => {
+  const f = fixture();
+  const waitFor = async (path: string) => {
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(path)) {
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${path}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+  let releaseExplicit: (() => Promise<void>) | undefined;
+  try {
+    const freeA = createNamedProfile(f.root, 'a-free');
+    const freeB = createNamedProfile(f.root, 'b-free');
+    const dupEdge = createNamedProfile(join(f.root, '..', 'edge-profiles'), 'c-dup', 'edge');
+    const removed = createNamedProfile(f.root, 'd-removed');
+    const accounts = JSON.stringify({
+      'brave/a-free': 'same@example.test',
+      'brave/b-free': 'other@example.test',
+      'edge/c-dup': 'same@example.test',
+    });
+    const holdA = join(f.directory, 'hold-a');
+    const sigA = join(f.directory, 'sig-a');
+    const holdA2 = join(f.directory, 'hold-a2');
+    const sigA2 = join(f.directory, 'sig-a2');
+    const holdB = join(f.directory, 'hold-b');
+    const sigB = join(f.directory, 'sig-b');
+    const holdB2 = join(f.directory, 'hold-b2');
+    const sigB2 = join(f.directory, 'sig-b2');
+    writeFileSync(holdA, '1');
+    writeFileSync(holdA2, '1');
+    writeFileSync(holdB, '1');
+    writeFileSync(holdB2, '1');
+
+    const first = f.start(['send', '--seed', 'first'], {
+      FIXTURE_ACCOUNTS: accounts, FIXTURE_HOLD_FILE: holdA, FIXTURE_HOLD2_FILE: holdA2,
+      FIXTURE_HOLD_PROFILE: freeA.name, FIXTURE_SIGNAL_FILE: sigA, FIXTURE_SIGNAL2_FILE: sigA2,
+    });
+    await waitFor(sigA);
+
+    const explicitLocked = f.run(['send', '--profile', freeA.name, '--seed', 'explicit'], { FIXTURE_ACCOUNTS: accounts });
+    assert.equal(explicitLocked.status, 1, explicitLocked.stdout + explicitLocked.stderr);
+
+    const second = f.start(['send', '--seed', 'second'], {
+      FIXTURE_ACCOUNTS: accounts, FIXTURE_HOLD_FILE: holdB, FIXTURE_HOLD2_FILE: holdB2,
+      FIXTURE_HOLD_PROFILE: freeB.name, FIXTURE_SIGNAL_FILE: sigB, FIXTURE_SIGNAL2_FILE: sigB2,
+    });
+    await waitFor(sigB);
+
+    rmSync(removed.path, { recursive: true, force: true });
+    rmSync(holdA);
+    rmSync(holdB);
+    await Promise.all([waitFor(sigA2), waitFor(sigB2)]);
+    rmSync(holdA2);
+    rmSync(holdB2);
+
+    const [firstResult, secondResult] = await Promise.all([first.done, second.done]);
+    assert.equal(firstResult.status, 0, firstResult.stdout + firstResult.stderr);
+    assert.equal(secondResult.status, 0, secondResult.stdout + secondResult.stderr);
+
+    const records = readdirSync(f.logs).flatMap(name =>
+      readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
+    const sent = records.filter(record => record.event === 'sending');
+    assert.equal(sent.length, 50);
+    assert.equal(sent.filter(record => record.profile === freeA.name).length, 25);
+    assert.equal(sent.filter(record => record.profile === freeB.name).length, 25);
+    assert.equal(sent.some(record => record.profile === dupEdge.name), false);
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.profile === dupEdge.name &&
+      record.reason === 'duplicate-account'));
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.profile === removed.name &&
+      record.reason === 'missing'));
+
+    releaseExplicit = await acquirePathLock(freeA.path);
+    const partial = f.run(['send', '--seed', 'third'], { FIXTURE_ACCOUNTS: accounts });
+    assert.equal(partial.status, 0, partial.stdout + partial.stderr);
+  } finally {
+    await releaseExplicit?.();
+    f.dispose();
+  }
 });
 

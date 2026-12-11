@@ -19,7 +19,7 @@ export interface ChatOptions extends AccessOptions {
   readyTimeoutMs?: number;
   answerTimeoutMs?: number;
   expectedEmail?: string;
-  onAccount?: (email: string, prompts: Prompt[]) => void;
+  onAccount?: (email: string, prompts: Prompt[]) => void | Promise<void>;
   beforeSend?: () => Promise<void>;
   onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt) => void;
 }
@@ -162,7 +162,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
         }
         throw error;
       }
-      if (index === 0 && !image) options.onAccount?.(account.identity!.email!, prompts);
+      if (index === 0 && !image) await options.onAccount?.(account.identity!.email!, prompts);
       const prompt = prompts[index]!;
       stage = 'submission';
       const references = image?.references ?? [];

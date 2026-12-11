@@ -80,6 +80,7 @@ export function listProfiles(root: string, name?: string, browser: BrowserName =
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name.toLowerCase() === 'archive' || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
     const path = join(root, entry.name);
+    if (!lstatSync(path, { throwIfNoEntry: false })) continue;
     assertProfileDirectory(path, true);
     const id = readProfileId(path);
     if (id === undefined) continue;

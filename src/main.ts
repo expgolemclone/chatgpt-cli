@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs, type ParseArgsOptionDescriptor } from 'node:util';
@@ -69,8 +70,27 @@ const commands: Record<string, Command> = {
     notes: 'Use --profile to reopen an existing profile instead of creating a new one.',
     async run(root, { profile: name }, _args, browser) {
       await assertStandardUser();
-      const profile = name === undefined ? createProfile(root, browser) : listProfiles(root, name, browser)[0]!;
-      await openProfile(profile, 'https://chatgpt.com/');
+      const { tryAcquirePathLock, waitForPathLock } = await import('./storage/lock.ts');
+      let profile: Profile;
+      let releaseProfile: (() => Promise<void>) | undefined;
+      if (name === undefined) {
+        const releaseRoot = await waitForPathLock(root);
+        try {
+          profile = createProfile(root, browser);
+          releaseProfile = await tryAcquirePathLock(profile.path);
+        } finally {
+          await releaseRoot();
+        }
+        releaseProfile ??= await waitForPathLock(profile.path);
+      } else {
+        profile = listProfiles(root, name, browser)[0]!;
+        releaseProfile = await waitForPathLock(profile.path);
+      }
+      try {
+        await openProfile(profile, 'https://chatgpt.com/');
+      } finally {
+        await releaseProfile();
+      }
       console.log(`Opened ${profile.name}. Sign in to ChatGPT in ${browsers[browser].name}.`);
     },
   },
@@ -80,9 +100,22 @@ const commands: Record<string, Command> = {
     async run(root, { profile: name }) {
       const profiles = listAllProfiles(dirname(root), name);
       if (!profiles.length) console.log(noProfiles);
+      const { tryAcquirePathLock, waitForPathLock } = await import('./storage/lock.ts');
       for (const profile of profiles) {
-        await openProfile(profile, 'https://chatgpt.com/#settings/Usage');
-        console.log(`Opened ${profile.browser}/${profile.name}.`);
+        const release = name === undefined
+          ? await tryAcquirePathLock(profile.path)
+          : await waitForPathLock(profile.path);
+        if (!release) {
+          console.error(`${profile.browser}/${profile.name}: skipped because another chatgpt-cli command is using this profile.`);
+          continue;
+        }
+        try {
+          if (name === undefined && !lstatSync(profile.path, { throwIfNoEntry: false })) continue;
+          await openProfile(profile, 'https://chatgpt.com/#settings/Usage');
+          console.log(`Opened ${profile.browser}/${profile.name}.`);
+        } finally {
+          await release();
+        }
       }
     },
     subcommands: {
@@ -115,8 +148,18 @@ const commands: Record<string, Command> = {
         async run(root, { profile: name }, _args, browser) {
           await assertStandardUser();
           const profile = listProfiles(root, name, browser)[0]!;
+          const { waitForPathLock } = await import('./storage/lock.ts');
+          const { isProfileRunning } = await import('./browser/processes.ts');
           const { inspectProfile } = await import('./browser/inspect.ts');
-          console.log(`${profile.name}: ${describeInspection(await inspectProfile(profile))}`);
+          const release = await waitForPathLock(profile.path);
+          try {
+            const inspection = isProfileRunning(profile)
+              ? { status: 'unknown' as const, email_address: null, state: '不明' as const, reason: 'profile_in_use' }
+              : await inspectProfile(profile);
+            console.log(`${profile.name}: ${describeInspection(inspection)}`);
+          } finally {
+            await release();
+          }
         },
       },
       sync: {
@@ -178,12 +221,8 @@ const commands: Record<string, Command> = {
     async run(root, { profile: name, reference }, [brief, output], browser) {
       await assertStandardUser();
       const profile = listProfiles(root, name, browser)[0]!;
-      const { acquireSendLock } = await import('./send-lock.ts');
-      const release = acquireSendLock();
-      try {
-        const { generateImage } = await import('./image.ts');
-        console.log(await generateImage(profile, brief!, output!, reference));
-      } finally { release(); }
+      const { generateImage } = await import('./image.ts');
+      console.log(await generateImage(profile, brief!, output!, reference));
     },
   },
 };

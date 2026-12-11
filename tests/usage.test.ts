@@ -1,17 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Inspection } from '../src/browser/inspect.ts';
 import { createProfile, listProfiles } from '../src/browser/profiles.ts';
+import { pruneProfiles } from '../src/browser/prune.ts';
 import { readRegularFile, replaceRegularFile } from '../src/storage/files.ts';
 import { readLedger } from '../src/usage/ledger.ts';
 import { syncUsage } from '../src/usage/sync.ts';
-import { createNamedProfile } from './fixtures/profiles.ts';
 
-const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 const fixtureCsv = 'kind,value,state\nemail,a@example.test,無料\nemail,other@example.test,不明\ncard,1234,使用済み\nphone,0123456789,使用中\n';
 const inspection = (email_address: string | null = 'a@example.test', state: Inspection['state'] = 'plus',
   status: Inspection['status'] = 'logged_in', reason = 'confirmed'): Inspection => ({ email_address, state, status, reason });
@@ -28,11 +25,6 @@ function fixture() {
   for (const profile of profiles) writeFileSync(join(profile.path, 'cookies.txt'), 'existing browser data');
   return { temporary, localAppData, root, ledger, profiles, dispose: () => rmSync(temporary, { recursive: true, force: true }) };
 }
-
-const run = (localAppData: string, args: string[], preload?: string) => spawnSync(process.execPath,
-  [...(preload ? ['--import', pathToFileURL(preload).href] : []), cli, ...args], {
-    encoding: 'utf8', timeout: 60_000, env: { ...process.env, LOCALAPPDATA: localAppData },
-  });
 
 test('standard CSV parsing preserves unrelated quoted and multiline fields and validates the email inventory', () => {
   const f = fixture();
@@ -161,7 +153,7 @@ test('access rejection and cooldown stop the whole collection without retrying o
   }
 });
 
-test('profile and ledger locks exclude other CLI processes and release after inspection failure', async () => {
+test('sync and prune run concurrently across profiles and browsers while serializing ledger updates and same-profile access', async () => {
   const f = fixture();
   let resume!: () => void;
   let entered!: () => void;
@@ -174,24 +166,35 @@ test('profile and ledger locks exclude other CLI processes and release after ins
   });
   try {
     await started;
-    const otherLocal = join(f.temporary, 'other-pc');
-    createProfile(join(otherLocal, 'chatgpt-cli', 'brave-profiles'));
-    const tty = join(f.temporary, 'tty.mjs');
-    writeFileSync(tty, "Object.defineProperty(process.stdin, 'isTTY', {value:true}); Object.defineProperty(process.stdout, 'isTTY', {value:true});");
-    for (const [local, ...args] of [
-      [f.localAppData, 'profiles', 'sync', f.ledger],
-      [otherLocal, 'profiles', 'sync', f.ledger],
-      [f.localAppData, 'profiles', 'prune'],
-    ]) {
-      const child = run(local!, args, args[1] === 'prune' ? tty : undefined);
-      assert.equal(child.error, undefined);
-      assert.equal(child.status, 1, child.stdout + child.stderr);
-      assert.match(child.stderr, /already being held/);
-    }
+    const edgeRoot = join(f.localAppData, 'chatgpt-cli', 'edge-profiles');
+    const edgeProfile = createProfile(edgeRoot, 'edge');
+
+    const [secondSync, edgeSync, pruned, fullSync] = await Promise.all([
+      syncUsage(f.root, f.ledger, f.profiles[1]!.name, async () => inspection('second@example.test', 'plus')),
+      syncUsage(edgeRoot, f.ledger, edgeProfile.name, async () => inspection('edge@example.test', '無料'), 'edge'),
+      (async () => {
+        const items = [];
+        for await (const item of pruneProfiles(f.root, async () => false, async () => unknown())) items.push(item);
+        return items;
+      })(),
+      syncUsage(f.root, f.ledger, undefined, async () => unknown()),
+    ]);
+    assert.equal(secondSync[0]!.renamed, true);
+    assert.equal(edgeSync[0]!.renamed, true);
+    assert.ok(pruned.some(item => item.profile.id === f.profiles[0]!.id && item.reason === 'profile_in_use'));
+    assert.ok(fullSync.some(item => item.profile.id === f.profiles[0]!.id && item.reason === 'profile_in_use'));
+    const emails = new Map(readLedger(f.ledger).rows.filter(row => row.kind === 'email').map(row => [row.value, row.state]));
+    assert.equal(emails.get('second@example.test'), 'plus');
+    assert.equal(emails.get('edge@example.test'), '無料');
+
+    const queued = syncUsage(f.root, f.ledger, f.profiles[0]!.name, async () => inspection('first@example.test', 'plus'));
+    await new Promise(resolve => setTimeout(resolve, 150));
     resume();
     await assert.rejects(first, /fixture inspection failure/);
-    const next = await syncUsage(f.root, f.ledger, f.profiles[0]!.name, async () => unknown());
+    const next = await queued;
     assert.equal(next.length, 1);
+    assert.equal(next[0]!.profile.name, 'first@example.test');
+    assert.equal(readLedger(f.ledger).rows.find(row => row.value === 'first@example.test')?.state, 'plus');
   } finally {
     resume();
     await first.catch(() => {});

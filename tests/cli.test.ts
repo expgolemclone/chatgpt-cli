@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { assertDedicatedDirectory, createProfile } from '../src/browser/profiles.ts';
+import { assertDedicatedDirectory, createProfile, listProfiles } from '../src/browser/profiles.ts';
+import { acquirePathLock } from '../src/storage/lock.ts';
 import { generateBatches, type Prompt } from '../src/prompts/generate.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 
@@ -16,8 +17,7 @@ test('the standalone CLI discovers the default collection and validates each com
   const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
   const env = { ...process.env, LOCALAPPDATA: localAppData, PATH: dirname(process.execPath) };
-  const lock = new URL('./fixtures/send-lock.mjs', import.meta.url).href;
-  const run = (...args: string[]) => spawnSync(process.execPath, ['--import', lock, cli, ...args], {
+  const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
     encoding: 'utf8', timeout: 10_000, env,
   });
   try {
@@ -153,7 +153,7 @@ test('the standalone CLI discovers the default collection and validates each com
         ['profiles', 'check', '--profile', names[0]!], ['profiles', 'sync', ledger],
         ['profiles', 'prune'], ['send'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
       ]) {
-        const result = spawnSync(process.execPath, ['--import', lock, '--import', pathToFileURL(elevated).href, cli, ...args],
+        const result = spawnSync(process.execPath, ['--import', pathToFileURL(elevated).href, cli, ...args],
           { encoding: 'utf8', timeout: 10_000, env });
         assert.equal(result.status, 1, result.stderr);
         assert.match(result.stderr, /non-elevated Windows terminal/);
@@ -190,4 +190,166 @@ test('dedicated directories reject normal browser data, files, and links', () =>
       assert.throws(() => assertDedicatedDirectory(path, false), /unlinked/);
     }
   } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+test('parallel login, open, profiles check, and image commands coordinate per profile without global blocking', async () => {
+  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-cli-parallel-');
+  const localAppData = join(temporary, 'localappdata');
+  const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
+  const trace = join(temporary, 'trace.jsonl');
+  const preload = join(temporary, 'preload.mjs');
+  const imageUrl = new URL('../src/image.ts', import.meta.url).href;
+  const mainUrl = new URL('../src/main.ts', import.meta.url).href;
+  const waitFor = async (path: string) => {
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(path)) {
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${path}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+  const browserFixture = `
+    import { appendFileSync } from 'node:fs';
+    export async function assertStandardUser() {}
+    export async function openProfile(profile, url) {
+      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'open', browser: profile.browser, name: profile.name, url }) + '\\n');
+    }
+    export async function launchProfile(profile) {
+      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'launch', name: profile.name }) + '\\n');
+      return {
+        context: { newPage: async () => ({ name: profile.name }) },
+        close: async () => { appendFileSync(process.env.TRACE, JSON.stringify({ event: 'close', name: profile.name }) + '\\n'); },
+      };
+    }
+  `;
+  const processesFixture = `
+    export function isProfileRunning(profile) {
+      return JSON.parse(process.env.IN_USE || '[]').includes(profile.name);
+    }
+  `;
+  const inspectFixture = `
+    import { appendFileSync } from 'node:fs';
+    export async function inspectProfile(profile) {
+      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'check', name: profile.name }) + '\\n');
+      return { status: 'logged_in', email_address: profile.name + '@example.test', state: 'plus', reason: 'native_profile_confirmed' };
+    }
+  `;
+  const chatFixture = `
+    import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+    export class ProfileNotReadyError extends Error {}
+    export async function runChat(page) {
+      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'image-start', name: page.name, out: process.env.IMAGE_OUT }) + '\\n');
+      if (process.env.SIGNAL_FILE) writeFileSync(process.env.SIGNAL_FILE, page.name);
+      if (process.env.HOLD_FILE) {
+        while (existsSync(process.env.HOLD_FILE)) await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      writeFileSync(process.env.IMAGE_OUT, 'png-bytes');
+      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'image-end', name: page.name, out: process.env.IMAGE_OUT }) + '\\n');
+    }
+  `;
+  writeFileSync(preload, `
+    import { registerHooks } from 'node:module';
+    const sources = ${JSON.stringify({
+      'fixture:browser': browserFixture,
+      'fixture:processes': processesFixture,
+      'fixture:inspect': inspectFixture,
+      'fixture:chat': chatFixture,
+    })};
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') return { url: 'fixture:browser', shortCircuit: true };
+        if (specifier === './browser/processes.ts') return { url: 'fixture:processes', shortCircuit: true };
+        if (specifier === './browser/inspect.ts' && context.parentURL === ${JSON.stringify(mainUrl)}) return { url: 'fixture:inspect', shortCircuit: true };
+        if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(imageUrl)}) return { url: 'fixture:chat', shortCircuit: true };
+        return next(specifier, context);
+      },
+      load(url, context, next) {
+        return Object.hasOwn(sources, url) ? { format: 'module', source: sources[url], shortCircuit: true } : next(url, context);
+      },
+    });
+  `);
+  const start = (args: string[], extra: Record<string, string> = {}) => {
+    const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, cli, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...extra },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const done = new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', status => resolve({ status, stdout, stderr }));
+    });
+    return { child, done };
+  };
+  let releaseLocked: (() => Promise<void>) | undefined;
+  try {
+    const [login1, login2] = await Promise.all([start(['login']).done, start(['login']).done]);
+    assert.equal(login1.status, 0, login1.stderr);
+    assert.equal(login2.status, 0, login2.stderr);
+    assert.deepEqual(listProfiles(root).map(profile => profile.name), ['未ログイン-001', '未ログイン-002']);
+
+    const plusA = createNamedProfile(root, 'plus-a');
+    const plusB = createNamedProfile(root, 'plus-b');
+    const busy = createNamedProfile(root, 'busy');
+    writeFileSync(join(plusA.path, 'Local State'), '{}');
+    writeFileSync(join(plusB.path, 'Local State'), '{}');
+    const brief = join(temporary, 'brief.txt');
+    writeFileSync(brief, 'Draw a lantern');
+
+    releaseLocked = await acquirePathLock(busy.path);
+    const holdA = join(temporary, 'hold-a');
+    const sigA = join(temporary, 'sig-a');
+    const holdB = join(temporary, 'hold-b');
+    const sigB = join(temporary, 'sig-b');
+    writeFileSync(holdA, '1');
+    writeFileSync(holdB, '1');
+    const outA = join(temporary, 'a.png');
+    const outB = join(temporary, 'b.png');
+    const outA2 = join(temporary, 'a2.png');
+
+    const imgA = start(['image', brief, outA, '--profile', plusA.name], { HOLD_FILE: holdA, SIGNAL_FILE: sigA, IMAGE_OUT: outA });
+    const imgB = start(['image', brief, outB, '--profile', plusB.name], { HOLD_FILE: holdB, SIGNAL_FILE: sigB, IMAGE_OUT: outB });
+    await Promise.all([waitFor(sigA), waitFor(sigB)]);
+
+    const imgAQueued = start(['image', brief, outA2, '--profile', plusA.name], { IMAGE_OUT: outA2 });
+    const imgADupOut = start(['image', brief, outA, '--profile', plusA.name], { IMAGE_OUT: outA });
+    const openAll = await start(['open']).done;
+    assert.equal(openAll.status, 0, openAll.stderr);
+    assert.doesNotMatch(openAll.stdout, /busy|plus-a|plus-b/);
+    assert.match(openAll.stdout, /未ログイン-001/);
+
+    const checkRunning = start(['profiles', 'check', '--profile', plusA.name], { IN_USE: JSON.stringify([plusA.name]) });
+    const openQueued = start(['open', '--profile', busy.name]);
+
+    rmSync(holdA);
+    rmSync(holdB);
+    await releaseLocked();
+    releaseLocked = undefined;
+
+    const [resA, resB, resA2, resDup, resOpenQueued, resCheckRunning] = await Promise.all([
+      imgA.done, imgB.done, imgAQueued.done, imgADupOut.done, openQueued.done, checkRunning.done,
+    ]);
+    assert.equal(resA.status, 0, resA.stderr);
+    assert.equal(resB.status, 0, resB.stderr);
+    assert.equal(resA2.status, 0, resA2.stderr);
+    assert.equal(resDup.status, 1);
+    assert.match(resDup.stderr, /Not sent: Choose a new writable \.png output path/);
+    assert.equal(resOpenQueued.status, 0, resOpenQueued.stderr);
+    assert.match(resOpenQueued.stdout, /Opened brave\/busy/);
+    assert.equal(resCheckRunning.status, 0, resCheckRunning.stderr);
+    assert.match(resCheckRunning.stdout, /profile_in_use/);
+
+    const events = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const endA = events.findIndex(event => event.event === 'image-end' && event.out === outA);
+    const startA2 = events.findIndex(event => event.event === 'image-start' && event.out === outA2);
+    assert.ok(endA !== -1 && startA2 > endA, 'same-profile image commands must run serially');
+    assert.equal(events.filter(event => event.event === 'launch' && event.name === plusA.name).length, 2,
+      'duplicate output path fails before launching the browser');
+  } finally {
+    await releaseLocked?.();
+    rmSync(temporary, { recursive: true, force: true });
+  }
 });

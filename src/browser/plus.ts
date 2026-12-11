@@ -1,6 +1,7 @@
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { profilePlanHint, readSendHistory } from '../storage/history.ts';
-import { acquirePathLock, isLockedError } from '../storage/lock.ts';
+import { tryAcquirePathLock } from '../storage/lock.ts';
 import { openProfile } from './chromium.ts';
 import { inspectProfiles, observeProfile, type Inspection } from './inspect.ts';
 import { isProfileRunning } from './processes.ts';
@@ -22,17 +23,13 @@ export async function openPlusProfile(base: string): Promise<Profile> {
   const profiles = [...listed].sort((a, b) => rank(a) - rank(b));
   let inUseCount = 0;
   for await (const { profile, inspection } of inspectProfiles(profiles, async profile => {
-    let release: (() => Promise<void>) | undefined;
-    try {
-      release = await acquirePathLock(profile.path);
-    } catch (error) {
-      if (isLockedError(error)) {
-        inUseCount++;
-        return inUse;
-      }
-      throw error;
+    const release = await tryAcquirePathLock(profile.path);
+    if (!release) {
+      inUseCount++;
+      return inUse;
     }
     try {
+      if (!lstatSync(profile.path, { throwIfNoEntry: false })) return inUse;
       if (isProfileRunning(profile)) {
         inUseCount++;
         return inUse;

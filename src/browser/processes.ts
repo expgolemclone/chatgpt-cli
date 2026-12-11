@@ -43,7 +43,7 @@ function commandLine(handle: number | bigint): string | undefined {
   const buffer = Buffer.alloc(65_536 + koffi.sizeof(unicode));
   const status = query(handle, 60 /* ProcessCommandLineInformation */, buffer, buffer.length, null);
   if (status !== 0) {
-    if (wait(handle, 0) === 0) return undefined; // The process exited during enumeration.
+    if (wait(handle, status === 0xc000010a ? 500 : 0) === 0) return undefined; // The process exited during enumeration.
     throw new Error('Cannot read a running browser command line.');
   }
   const value = koffi.decode(buffer, unicode) as { length: number; buffer: bigint };

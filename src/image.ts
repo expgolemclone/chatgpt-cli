@@ -8,6 +8,7 @@ import { launchProfile } from './browser/chromium.ts';
 import { isProfileRunning } from './browser/processes.ts';
 import { assertIdentity, type Profile } from './browser/profiles.ts';
 import { ProfileNotReadyError, runChat } from './chat.ts';
+import { waitForPathLock } from './storage/lock.ts';
 
 class ImageError extends Error {}
 
@@ -83,32 +84,39 @@ export async function generateImage(profile: Profile, promptFile: string, destin
     if (extname(output).toLowerCase() !== '.png' || lstatSync(output, { throwIfNoEntry: false })) throw new ImageError(hint);
     hint = 'Check the selected profile with chatgpt-cli profiles.';
     assertIdentity(profile);
-    if (!lstatSync(join(profile.path, 'Local State'), { throwIfNoEntry: false })?.isFile()) {
-      throw new ImageError('Sign in first with chatgpt-cli login --profile NAME, then close the browser.');
-    }
-    if (isProfileRunning(profile)) throw new ImageError('Close the selected dedicated browser profile before running image.');
-    hint = 'Choose a new writable .png output path.';
-    await mkdir(dirname(output), { recursive: true });
-    await access(dirname(output), constants.W_OK);
-    hint = 'Check that the dedicated browser profile is closed and available to the current user.';
-    const artifacts = await mkdtemp(resolve('C:/dev/tmp/chatgpt-image-'));
+    const release = await waitForPathLock(profile.path);
     try {
-      const browser = await launchProfile(profile, artifacts);
+      hint = 'Choose a new writable .png output path.';
+      if (lstatSync(output, { throwIfNoEntry: false })) throw new ImageError(hint);
+      hint = 'Check the selected profile with chatgpt-cli profiles.';
+      assertIdentity(profile);
+      if (!lstatSync(join(profile.path, 'Local State'), { throwIfNoEntry: false })?.isFile()) {
+        throw new ImageError('Sign in first with chatgpt-cli login --profile NAME, then close the browser.');
+      }
+      if (isProfileRunning(profile)) throw new ImageError('Close the selected dedicated browser profile before running image.');
+      hint = 'Choose a new writable .png output path.';
+      await mkdir(dirname(output), { recursive: true });
+      await access(dirname(output), constants.W_OK);
+      hint = 'Check that the dedicated browser profile is closed and available to the current user.';
+      const artifacts = await mkdtemp(resolve('C:/dev/tmp/chatgpt-image-'));
       try {
-        const page = await browser.context.newPage();
-        hint = 'Check the signed-in Plus account and the new chat.';
-        await runChat(page, {
-          prompt: { id: 'image', text: `Generate exactly one image from this brief:\n\n${brief}` },
-          ...(emailPattern.test(profile.name) && { expectedEmail: profile.name }),
-          references,
-          save: turn => downloadImage(turn, output, artifacts),
-        }, { onEvent: event => {
-          if (event === 'sending') { state = 'Submission unconfirmed'; hint = 'No confirmed acknowledgement.'; }
-          if (event === 'sent') { state = 'Sent'; hint = 'Could not confirm the completed image reply.'; }
-          if (event === 'completed') { state = 'PNG saved'; hint = 'Check the saved file and close the dedicated profile.'; }
-        } });
-      } finally { await browser.close(); }
-    } finally { await rm(artifacts, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+        const browser = await launchProfile(profile, artifacts);
+        try {
+          const page = await browser.context.newPage();
+          hint = 'Check the signed-in Plus account and the new chat.';
+          await runChat(page, {
+            prompt: { id: 'image', text: `Generate exactly one image from this brief:\n\n${brief}` },
+            ...(emailPattern.test(profile.name) && { expectedEmail: profile.name }),
+            references,
+            save: turn => downloadImage(turn, output, artifacts),
+          }, { onEvent: event => {
+            if (event === 'sending') { state = 'Submission unconfirmed'; hint = 'No confirmed acknowledgement.'; }
+            if (event === 'sent') { state = 'Sent'; hint = 'Could not confirm the completed image reply.'; }
+            if (event === 'completed') { state = 'PNG saved'; hint = 'Check the saved file and close the dedicated profile.'; }
+          } });
+        } finally { await browser.close(); }
+      } finally { await rm(artifacts, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+    } finally { await release(); }
     return output;
   } catch (error) {
     // Do not print browser call logs, ledger rows, signed URLs or prompt contents.
