@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline/promises';
 import { parseArgs, type ParseArgsOptionDescriptor } from 'node:util';
-import { assertStandardUser, openProfile } from './browser/brave.ts';
+import { assertStandardUser, openProfile } from './browser/chromium.ts';
 import type { Inspection } from './browser/inspect.ts';
 import { createProfile, listProfiles, profileRoot, type Profile } from './browser/profiles.ts';
+import { browsers, defaultBrowser, type BrowserName } from './browser/browsers.ts';
 
 const flags = {
   profile: { type: 'string', metavar: 'NAME', description: 'Use one name from chatgpt-cli profiles.' },
-  'dry-run': { type: 'boolean', description: 'Print the planned prompts and seed without opening Brave or writing files.' },
+  browser: { type: 'string', metavar: 'BROWSER', description: `Use brave, edge, or chrome. Default: ${defaultBrowser}.` },
+  'dry-run': { type: 'boolean', description: 'Preview profiles and prompts without opening browsers or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview while profiles and send history are unchanged.' },
   reference: { type: 'string', multiple: true, metavar: 'IMAGE', description: 'Attach a local PNG, JPEG, or WebP. Repeat for more images.' },
   help: { type: 'boolean', short: 'h', description: 'Show this help.' },
@@ -25,7 +27,7 @@ interface Command {
   requireProfile?: boolean;
   subcommands?: Record<string, Command>;
   notes?: string;
-  run: (root: string, values: Values, args: string[]) => void | Promise<void>;
+  run: (root: string, values: Values, args: string[], browser: BrowserName) => void | Promise<void>;
 }
 
 const noProfiles = 'No dedicated profiles. Run chatgpt-cli login to create one.';
@@ -45,7 +47,7 @@ async function confirmDeletion(profile: Profile): Promise<boolean> {
   const timeout = setTimeout(() => cancel.abort(), 60_000);
   try {
     const answer = await terminal.question(
-      `Signed out ${profile.name}. Delete the entire Brave profile? Type delete within 60 seconds to confirm: `,
+      `Signed out ${profile.name}. Delete the entire ${browsers[profile.browser].name} profile? Type delete within 60 seconds to confirm: `,
       { signal: cancel.signal });
     return answer.trim() === 'delete';
   } catch (error) {
@@ -60,21 +62,21 @@ async function confirmDeletion(profile: Profile): Promise<boolean> {
 
 const commands: Record<string, Command> = {
   login: {
-    description: 'Create one profile and open Brave for manual sign-in.',
+    description: 'Create one profile and open its browser for manual sign-in.',
     options: { profile: flags.profile },
     notes: 'Use --profile to reopen an existing profile instead of creating a new one.',
-    async run(root, { profile: name }) {
+    async run(root, { profile: name }, _args, browser) {
       await assertStandardUser();
-      const profile = name === undefined ? createProfile(root) : listProfiles(root, name)[0]!;
+      const profile = name === undefined ? createProfile(root, browser) : listProfiles(root, name, browser)[0]!;
       await openProfile(profile, 'https://chatgpt.com/');
-      console.log(`Opened ${profile.name}. Sign in to ChatGPT in Brave.`);
+      console.log(`Opened ${profile.name}. Sign in to ChatGPT in ${browsers[browser].name}.`);
     },
   },
   open: {
-    description: 'Open your profiles at ChatGPT Usage in Brave, or open one Plus profile.',
+    description: 'Open your profiles at ChatGPT Usage, or open one Plus profile.',
     options: { profile: flags.profile },
-    async run(root, { profile: name }) {
-      const profiles = listProfiles(root, name);
+    async run(root, { profile: name }, _args, browser) {
+      const profiles = listProfiles(root, name, browser);
       if (!profiles.length) console.log(noProfiles);
       for (const profile of profiles) {
         await openProfile(profile, 'https://chatgpt.com/#settings/Usage');
@@ -83,12 +85,12 @@ const commands: Record<string, Command> = {
     },
     subcommands: {
       plus: {
-        description: 'Open one local Plus profile listed in a private CSV at ChatGPT in Brave.',
+        description: 'Open one local Plus profile listed in a private CSV at ChatGPT.',
         args: ['ACCOUNTS.csv'],
         notes: 'Use an existing CSV with kind,value,state columns. Opens the first matching local Plus profile in CSV order.',
-        async run(root, _values, [ledger]) {
+        async run(root, _values, [ledger], browser) {
           const { findPlusProfile } = await import('./usage/ledger.ts');
-          const profile = findPlusProfile(root, ledger!);
+          const profile = findPlusProfile(root, ledger!, browser);
           await openProfile(profile, 'https://chatgpt.com/');
           console.log(`Opened ${profile.name}.`);
         },
@@ -97,9 +99,9 @@ const commands: Record<string, Command> = {
   },
   profiles: {
     description: 'List profile names, or check, sync, or prune them.',
-    notes: 'Only marked profiles in %LOCALAPPDATA%/chatgpt-cli/brave-profiles are used. Archived profiles are excluded.',
-    run(root) {
-      const profiles = listProfiles(root);
+    notes: 'Only marked profiles in the selected dedicated browser collection are used.',
+    run(root, _values, _args, browser) {
+      const profiles = listProfiles(root, undefined, browser);
       console.log(profiles.length ? profiles.map(profile => profile.name).join('\n') : noProfiles);
     },
     subcommands: {
@@ -107,10 +109,10 @@ const commands: Record<string, Command> = {
         description: 'Check one profile for sign-in and its personal plan.',
         options: { profile: flags.profile },
         requireProfile: true,
-        notes: 'Use a non-elevated terminal and close the profile in Brave first. A confirmed plan refreshes the send skip history. The displayed plan is personal; send checks all workspaces.',
-        async run(root, { profile: name }) {
+        notes: 'Use a non-elevated terminal and close the dedicated browser profile first. A confirmed plan refreshes the send skip history. The displayed plan is personal; send checks all workspaces.',
+        async run(root, { profile: name }, _args, browser) {
           await assertStandardUser();
-          const profile = listProfiles(root, name)[0]!;
+          const profile = listProfiles(root, name, browser)[0]!;
           const { inspectProfile } = await import('./browser/inspect.ts');
           console.log(`${profile.name}: ${describeInspection(await inspectProfile(profile))}`);
         },
@@ -119,11 +121,11 @@ const commands: Record<string, Command> = {
         description: 'Update a private CSV and name confirmed profiles after their email address.',
         args: ['ACCOUNTS.csv'],
         options: { profile: flags.profile },
-        notes: 'Use an existing CSV with kind,value,state columns and a non-elevated terminal. Close the selected profiles in Brave first.',
-        async run(root, { profile: name }, [ledger]) {
+        notes: 'Use an existing CSV with kind,value,state columns and a non-elevated terminal. Close the selected browser profiles first.',
+        async run(root, { profile: name }, [ledger], browser) {
           await assertStandardUser();
           const { syncUsage } = await import('./usage/sync.ts');
-          const results = await syncUsage(root, ledger!, name);
+          const results = await syncUsage(root, ledger!, name, undefined, browser);
           if (!results.length) console.log(noProfiles);
           for (const result of results) {
             const updates = [result.updated && 'Ledger updated.', result.renamed && 'Profile renamed.'].filter(Boolean);
@@ -133,14 +135,14 @@ const commands: Record<string, Command> = {
       },
       prune: {
         description: 'Check profiles and ask before deleting each signed-out profile.',
-        notes: 'Use a non-elevated interactive terminal and close dedicated Brave windows. Each profile is checked once; confirming deletion does not contact ChatGPT again.',
-        async run(root) {
+        notes: 'Use a non-elevated interactive terminal and close dedicated browser windows. Each profile is checked once; confirming deletion does not contact ChatGPT again.',
+        async run(root, _values, _args, browser) {
           await assertStandardUser();
           if (!process.stdin.isTTY || !process.stdout.isTTY) {
             throw new Error('Prune requires an interactive terminal for per-profile confirmation.');
           }
           const { pruneProfiles } = await import('./browser/prune.ts');
-          for await (const { profile, status, action, reason } of pruneProfiles(root, confirmDeletion)) {
+          for await (const { profile, status, action, reason } of pruneProfiles(root, confirmDeletion, undefined, browser)) {
             const label = action === 'deleted' ? 'Deleted' : 'Kept';
             const state = status === 'logged_in' ? 'signed in' : status === 'logged_out' ? 'signed out' : 'unknown';
             console.log(`${label} ${profile.name} (${state}: ${reason}).`);
@@ -153,7 +155,7 @@ const commands: Record<string, Command> = {
     description: 'Send scheduled prompt batches to signed-in Free profiles.',
     options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed },
     notes: [
-      'Start with --dry-run. A live send closes any open Brave windows in the selected eligible dedicated profiles.',
+      'Start with --dry-run. A live send visits all browsers and closes selected dedicated profile windows.',
       'It visits Free profiles in 5 loops, with 5 rounds per visit and at least 30 seconds (plus jitter) between profile visits and submissions.',
       'In collection runs, non-free and initially signed-out profiles are skipped.',
       'Previously confirmed non-free profiles are not opened. Any paid workspace makes a profile non-free for send.',
@@ -171,10 +173,10 @@ const commands: Record<string, Command> = {
     args: ['BRIEF.txt', 'NEW.png'],
     options: { profile: flags.profile, reference: flags.reference },
     requireProfile: true,
-    notes: 'Use a non-elevated terminal. Sign in to personal Plus and close the profile in Brave. Paths are relative to the current directory. Success prints only the PNG path.',
-    async run(root, { profile: name, reference }, [brief, output]) {
+    notes: 'Use a non-elevated terminal. Sign in to personal Plus and close the browser profile. Paths are relative to the current directory. Success prints only the PNG path.',
+    async run(root, { profile: name, reference }, [brief, output], browser) {
       await assertStandardUser();
-      const profile = listProfiles(root, name)[0]!;
+      const profile = listProfiles(root, name, browser)[0]!;
       const { acquireSendLock } = await import('./send-lock.ts');
       const release = acquireSendLock();
       try {
@@ -225,7 +227,7 @@ async function main([first, ...args]: string[]): Promise<void> {
     name += ' ' + operation;
     args = args.slice(1);
   }
-  const options: Record<string, Option> = { ...command.options, help: flags.help };
+  const options: Record<string, Option> = { ...command.options, ...(name === 'send' ? {} : { browser: flags.browser }), help: flags.help };
   const invalid = (message: string) => new Error(`${message}\nRun chatgpt-cli ${name} --help for usage.`);
   let parsed;
   try {
@@ -256,8 +258,10 @@ async function main([first, ...args]: string[]): Promise<void> {
       (command.requireProfile && values.profile === undefined)) {
     throw invalid(usage(name, command));
   }
-  if (process.platform !== 'win32') throw new Error('This command requires Windows and Brave.');
-  await command.run(profileRoot(), values, positionals);
+  if (process.platform !== 'win32') throw new Error('This command requires Windows.');
+  const browser = values.browser ?? defaultBrowser;
+  if (!Object.hasOwn(browsers, browser)) throw invalid(`Unknown browser: ${browser}. Use brave, edge, or chrome.`);
+  await command.run(profileRoot(browser as BrowserName), values, positionals, browser as BrowserName);
 }
 
 main(process.argv.slice(2)).catch(error => {

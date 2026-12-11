@@ -4,7 +4,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { crc32 } from 'node:zlib';
 import type { Locator } from 'playwright';
 import { AccessBlockedError, CloudflareChallengeError, emailPattern } from './browser/account.ts';
-import { launchProfile } from './browser/brave.ts';
+import { launchProfile } from './browser/chromium.ts';
 import { isProfileRunning } from './browser/processes.ts';
 import { assertIdentity, type Profile } from './browser/profiles.ts';
 import { ProfileNotReadyError, runChat } from './chat.ts';
@@ -84,13 +84,13 @@ export async function generateImage(profile: Profile, promptFile: string, destin
     hint = 'Check the selected profile with chatgpt-cli profiles.';
     assertIdentity(profile);
     if (!lstatSync(join(profile.path, 'Local State'), { throwIfNoEntry: false })?.isFile()) {
-      throw new ImageError('Sign in first with chatgpt-cli login --profile NAME, then close Brave.');
+      throw new ImageError('Sign in first with chatgpt-cli login --profile NAME, then close the browser.');
     }
-    if (isProfileRunning(profile)) throw new ImageError('Close the selected dedicated Brave profile before running image.');
+    if (isProfileRunning(profile)) throw new ImageError('Close the selected dedicated browser profile before running image.');
     hint = 'Choose a new writable .png output path.';
     await mkdir(dirname(output), { recursive: true });
     await access(dirname(output), constants.W_OK);
-    hint = 'Check that the dedicated Brave profile is closed and available to the current user.';
+    hint = 'Check that the dedicated browser profile is closed and available to the current user.';
     const artifacts = await mkdtemp(resolve('C:/dev/tmp/chatgpt-image-'));
     try {
       const browser = await launchProfile(profile, artifacts);
@@ -113,7 +113,7 @@ export async function generateImage(profile: Profile, promptFile: string, destin
   } catch (error) {
     // Do not print browser call logs, ledger rows, signed URLs or prompt contents.
     const reason = state === 'Not sent' && error instanceof CloudflareChallengeError
-      ? 'Cloudflare verification did not clear. Check ChatGPT in Brave, or use --profile NAME for another signed-in Plus profile that already has normal access.'
+      ? 'Cloudflare verification did not clear. Check ChatGPT in the browser, or use --profile NAME for another signed-in Plus profile that already has normal access.'
       : error instanceof AccessBlockedError ? 'Access is restricted; check ChatGPT manually.'
       : error instanceof ImageError || error instanceof ProfileNotReadyError ? error.message : hint;
     throw new Error(`${state}: ${reason}${state === 'Sent' || state === 'Submission unconfirmed' ? ' Check chat history before retrying.' : ''}`, { cause: error });

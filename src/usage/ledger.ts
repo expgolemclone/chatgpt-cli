@@ -4,6 +4,7 @@ import { stringify } from 'csv-stringify/sync';
 import { emailPattern } from '../browser/account.ts';
 import { assertProfileDirectory, containsPath, listProfiles, type Profile } from '../browser/profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
+import { defaultBrowser, type BrowserName } from '../browser/browsers.ts';
 
 export interface LedgerRow { kind: string; value: string; state: string }
 export interface Ledger { contents: string; rows: LedgerRow[] }
@@ -17,8 +18,8 @@ export function resolveLedgerPath(root: string, ledgerPath: string): string {
   return ledgerFile;
 }
 
-export function findPlusProfile(root: string, ledgerPath: string): Profile {
-  const profiles = listProfiles(root);
+export function findPlusProfile(root: string, ledgerPath: string, browser: BrowserName = defaultBrowser): Profile {
+  const profiles = listProfiles(root, undefined, browser);
   const ledger = readLedger(resolveLedgerPath(root, ledgerPath));
   if (!profiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
   const byName = new Map(profiles.map(profile => [profile.name.toLowerCase(), profile]));

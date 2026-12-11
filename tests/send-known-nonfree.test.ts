@@ -25,7 +25,7 @@ function fixture() {
     export async function assertStandardUser() {}
     export async function openProfile() { throw new Error('Unexpected manual Brave open'); }
     export async function launchProfile(profile) {
-      trace('launch', { profile: profile.name });
+      trace('launch', { profile: profile.name, browser: profile.browser });
       const origin = 'https://chatgpt.com';
       const makePage = () => {
         const emitter = new EventEmitter();
@@ -36,7 +36,7 @@ function fixture() {
           async isVisible() { return false; }, async evaluateAll() { return []; },
         };
         return Object.assign(emitter, {
-          name: profile.name,
+          name: profile.name, browser: profile.browser,
           url: () => url, isClosed: () => false, mainFrame: () => frame, frames: () => [],
           title: async () => 'ChatGPT', setDefaultTimeout() {},
           getByText: () => neutral, getByRole: () => neutral, locator: () => neutral,
@@ -88,10 +88,14 @@ function fixture() {
     }
   `;
   const chat = `
+    export class AccountMismatchError extends Error {}
     export class LoginRequiredError extends Error {}
     export class NonFreeAccountError extends Error {}
     export async function runChat(page, prompts, options) {
       if (process.env.FIXTURE_PAID === page.name) throw new NonFreeAccountError('paid');
+      const accounts = JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}');
+      const email = accounts[page.browser + '/' + page.name] || page.name + '@example.test';
+      options.onAccount?.(email, prompts);
       for (const prompt of prompts) {
         options.onEvent?.('sending', prompt);
         options.onEvent?.('sent', prompt);
@@ -104,7 +108,7 @@ function fixture() {
     import { registerHooks } from 'node:module';
     registerHooks({
       resolve(specifier, context, next) {
-        if (specifier === './browser/brave.ts' || specifier === './brave.ts') return { url: 'fixture:edge', shortCircuit: true };
+        if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') return { url: 'fixture:edge', shortCircuit: true };
         if (specifier === './browser/processes.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:chat', shortCircuit: true };
         if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:pacing', shortCircuit: true };
@@ -120,7 +124,7 @@ function fixture() {
     ['--import', lock, '--import', pathToFileURL(preload).href, cli, ...args], {
       encoding: 'utf8', timeout: 15_000, env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...settings },
     });
-  const traces = (): { event: string; profile?: string; profiles?: string[] }[] => existsSync(trace)
+  const traces = (): { event: string; profile?: string; browser?: string; profiles?: string[] }[] => existsSync(trace)
     ? readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   return { directory, root, logs, trace, run, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
@@ -135,12 +139,13 @@ test('legacy non-free history prevents process termination and Brave launches, i
     writeFileSync(join(f.logs, 'old.jsonl'), oldLog);
     const preview = f.run(['send', '--dry-run', '--seed', 'fixture']);
     assert.equal(preview.status, 0, preview.stderr);
-    assert.deepEqual(JSON.parse(preview.stdout), { seed: 'fixture', profiles: [], skipped: [paid.name] });
+    assert.deepEqual(JSON.parse(preview.stdout), { seed: 'fixture', profiles: [], skipped: [`brave/${paid.name}`],
+      accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts' });
     for (const args of [['send'], ['send', '--profile', paid.name]]) {
       const result = f.run(args);
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /No eligible profiles/);
-      assert.match(result.stderr, /profiles check --profile/);
+      assert.match(result.stderr, /profiles check --browser brave --profile/);
     }
     assert.deepEqual(f.traces(), []);
     assert.deepEqual(readdirSync(f.logs), ['old.jsonl']);
@@ -198,6 +203,39 @@ test('a mixed collection never closes or launches known non-free profiles and lo
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'known-non-free-account' &&
       record.profileId === paid.id));
     assert.equal(records.filter(record => record.event === 'sending').length, 25);
+  } finally { f.dispose(); }
+});
+
+test('verified accounts are deduplicated across browsers, including cloned profile identities', () => {
+  const f = fixture();
+  try {
+    const brave = createNamedProfile(f.root, 'brave-user');
+    const edge = createNamedProfile(join(f.root, '..', 'edge-profiles'), 'edge-user', 'edge');
+    const chrome = createNamedProfile(join(f.root, '..', 'chrome-profiles'), 'chrome-user', 'chrome');
+    writeFileSync(join(edge.path, '.gpt-usage-id'), brave.id);
+    const preview = f.run(['send', '--dry-run', '--seed', 'fixture']);
+    assert.equal(preview.status, 0, preview.stderr);
+    const plan = JSON.parse(preview.stdout);
+    assert.equal(plan.accounts, 'unverified');
+    assert.deepEqual(plan.profiles.map((p: { browser: string }) => p.browser), ['brave', 'edge', 'chrome']);
+    assert.deepEqual(f.traces(), []);
+    const accounts = JSON.stringify({ 'brave/brave-user': 'same@example.test', 'edge/edge-user': 'same@example.test',
+      'chrome/chrome-user': 'other@example.test' });
+    const result = f.run(['send', '--seed', 'fixture'], { FIXTURE_ACCOUNTS: accounts });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const launches = f.traces().filter(event => event.event === 'launch');
+    assert.equal(launches.filter(event => event.browser === 'brave').length, 5);
+    assert.equal(launches.filter(event => event.browser === 'edge').length, 1);
+    assert.equal(launches.filter(event => event.browser === 'chrome').length, 5);
+    const records = readdirSync(f.logs).flatMap(name =>
+      readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
+    const sent = records.filter(record => record.event === 'sending');
+    assert.equal(sent.length, 50);
+    assert.equal(new Set(sent.map(record => record.accountId)).size, 2);
+    assert.equal(sent.some(record => record.browser === 'edge'), false);
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'duplicate-account'));
+    assert.equal(sent.filter(record => record.browser === 'chrome').length, 25);
+    assert.notEqual(chrome.id, brave.id);
   } finally { f.dispose(); }
 });
 

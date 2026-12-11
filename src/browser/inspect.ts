@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { AccessBlockedError, assertAccess, emailPattern, isAllowedOrigin, isLoginSurface, observeAccount, type AccessOptions, type Account } from './account.ts';
-import { launchProfile } from './brave.ts';
+import { launchProfile } from './chromium.ts';
 import { assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
 import { recordProfilePlan } from '../storage/history.ts';
@@ -112,7 +112,7 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
       if (now >= deadline || (account.identity?.status === 200 && account.identity.settled && account.plan?.settled)) {
         const inspection = classifyProfile(account, visible, emailPattern.test(profile.name) ? profile.name : undefined);
         if (inspection.status === 'logged_in' && account.plan?.settled && account.plan.sending !== 'unknown') {
-          recordProfilePlan(profile, account.plan.sending);
+          recordProfilePlan(profile, account.plan.sending, inspection.email_address!);
         }
         return inspection.status === 'logged_out' && (loginSince === undefined || now - loginSince < 1500)
           ? result('unknown', 'login_surface_not_stable') : inspection;

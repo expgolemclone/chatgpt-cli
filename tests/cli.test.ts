@@ -51,10 +51,10 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.deepEqual(JSON.parse(result.stdout), {
         seed: 'test-seed',
         profiles: names.map((name, index) => ({
-          name,
+          browser: 'brave', name,
           sessions: Array.from({ length: 5 }, (_, session) => prompts[index]!.slice(session * 5, (session + 1) * 5)),
         })),
-        skipped: [],
+        skipped: [], accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts',
       });
       const single = run('send', '--dry-run', '--profile', 'FREE ONE');
       assert.equal(single.status, 0, single.stderr);
@@ -85,6 +85,22 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.deepEqual(readdirSync(logs), ['old.jsonl']);
       assert.equal(readFileSync(log, 'utf8'), contents);
       rmSync(logs, { recursive: true });
+    });
+
+    await t.test('browser selection isolates collections and preview includes all browsers', () => {
+      const edge = createNamedProfile(join(localAppData, 'chatgpt-cli', 'edge-profiles'), 'edge-user', 'edge');
+      const chrome = createNamedProfile(join(localAppData, 'chatgpt-cli', 'chrome-profiles'), 'chrome-user', 'chrome');
+      assert.equal(run('profiles', '--browser', 'edge').stdout.trim(), edge.name);
+      assert.equal(run('profiles', '--browser', 'chrome').stdout.trim(), chrome.name);
+      const invalid = run('profiles', '--browser', 'unknown');
+      assert.equal(invalid.status, 1);
+      assert.match(invalid.stderr, /Unknown browser/);
+      const preview = run('send', '--dry-run', '--seed', 'test-seed');
+      assert.equal(preview.status, 0, preview.stderr);
+      assert.deepEqual(JSON.parse(preview.stdout).profiles.map((profile: { browser: string }) => profile.browser),
+        ['brave', 'brave', 'edge', 'chrome']);
+      rmSync(edge.path, { recursive: true });
+      rmSync(chrome.path, { recursive: true });
     });
 
     await t.test('elevated live commands stop before touching Brave, profiles, logs, or the ledger', () => {
@@ -125,7 +141,9 @@ test('dedicated directories reject normal browser data, files, and links', () =>
     const local = process.env.LOCALAPPDATA!;
     const normalEdge = join(local, 'Microsoft', 'Edge', 'User Data');
     const normalBrave = join(local, 'BraveSoftware', 'Brave-Browser', 'User Data');
-    for (const path of [local, normalEdge, join(normalEdge, 'Default'), normalBrave, join(normalBrave, 'Default'), 'relative']) {
+    const normalChrome = join(local, 'Google', 'Chrome', 'User Data');
+    for (const path of [local, normalEdge, join(normalEdge, 'Default'), normalBrave, join(normalBrave, 'Default'),
+      normalChrome, join(normalChrome, 'Default'), 'relative']) {
       assert.throws(() => assertDedicatedDirectory(path, false));
     }
     const file = join(temporary, 'file');

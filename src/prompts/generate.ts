@@ -39,7 +39,7 @@ export function profileTraits(profileId: string) {
 
 /** Plan from each profile's attempted sends, preferring distinct prompts within the batch. */
 export function generateBatches(profileIds: string[], seed: string, count = 5,
-  histories: ReadonlyMap<string, ReadonlyMap<string, number>> = new Map()): Prompt[][] {
+  histories: ReadonlyMap<string, ReadonlyMap<string, number>> = new Map(), batchUsed = new Set<string>()): Prompt[][] {
   if (!Number.isInteger(count) || count < 1 || count > maxPrompts) {
     throw new Error(`Prompt count must be between 1 and ${maxPrompts}.`);
   }
@@ -56,7 +56,6 @@ export function generateBatches(profileIds: string[], seed: string, count = 5,
       ranked: catalog.map(prompt => ({ ...prompt, rank: rank(seed, profileId, prompt.id) })),
     };
   });
-  const batchUsed = new Set<string>();
   for (let index = 0; index < count; index++) {
     for (const profile of profiles) {
       const categories = promptKinds.map((_, category) => category)

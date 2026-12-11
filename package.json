@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Manage dedicated ChatGPT Brave profiles, send prompts, and generate images on Windows.",
+  "description": "Manage dedicated ChatGPT browser profiles, send prompts, and generate images on Windows.",
   "bin": {
     "chatgpt-cli": "src/main.ts"
   },
@@ -11,7 +11,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "pretest": "node --input-type=module -e \"import { assertStandardUser } from './src/browser/brave.ts'; await assertStandardUser()\"",
+    "pretest": "node --input-type=module -e \"import { assertStandardUser } from './src/browser/chromium.ts'; await assertStandardUser()\"",
     "test": "tsc && node --test --test-concurrency=1 tests/*.test.ts"
   },
   "dependencies": {

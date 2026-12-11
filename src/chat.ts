@@ -8,13 +8,18 @@ import { classifyProfile } from './browser/inspect.ts';
 
 export class ProfileNotReadyError extends Error {}
 export class LoginRequiredError extends ProfileNotReadyError {}
-export class NonFreeAccountError extends Error {}
+export class AccountMismatchError extends ProfileNotReadyError {}
+export class NonFreeAccountError extends Error {
+  readonly email: string | undefined;
+  constructor(message: string, email?: string) { super(message); this.email = email; }
+}
 
 export interface ChatOptions extends AccessOptions {
   url?: string;
   readyTimeoutMs?: number;
   answerTimeoutMs?: number;
   expectedEmail?: string;
+  onAccount?: (email: string, prompts: Prompt[]) => void;
   beforeSend?: () => Promise<void>;
   onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt) => void;
 }
@@ -76,15 +81,17 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
   const accessOptions = { ...options, onChallenge };
   const { account, dispose } = observeAccount(page, origin, onChallenge);
   let expectedEmail = (image?.expectedEmail ?? options.expectedEmail)?.toLowerCase();
+  const nonFree = () => new NonFreeAccountError('Non-free account detected; this profile will be skipped.',
+    account.identity?.settled ? account.identity.email ?? undefined : undefined);
   const hasRequiredPlan = () => {
     if (!image) {
       if (account.plan?.settled && account.plan.sending === 'non-free') {
-        throw new NonFreeAccountError('Non-free account detected; this profile will be skipped.');
+        throw nonFree();
       }
       if (!account.identity?.settled) return false;
       const email = account.identity.email?.toLowerCase();
       if (!email) return false;
-      if (expectedEmail && email !== expectedEmail) throw new ProfileNotReadyError('Account changed; check the selected profile.');
+      if (expectedEmail && email !== expectedEmail) throw new AccountMismatchError('Account changed; check the selected profile.');
       if (!account.plan?.settled || account.plan.sending !== 'free') return false;
       expectedEmail = email;
       return true;
@@ -92,7 +99,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
     const inspection = classifyProfile(account, false); // guard separately rejects a visible login control.
     if (inspection.status !== 'logged_in' || !account.plan?.settled) return false;
     const email = inspection.email_address!.toLowerCase();
-    if (expectedEmail && email !== expectedEmail) throw new ProfileNotReadyError('Account changed; check the selected profile.');
+    if (expectedEmail && email !== expectedEmail) throw new AccountMismatchError('Account changed; check the selected profile.');
     if (inspection.state !== 'plus') throw new ProfileNotReadyError('Personal Plus is not confirmed; check the selected account.');
     expectedEmail = email; // Pin even an explicitly selected profile with a non-email directory name.
     return true;
@@ -103,7 +110,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
     options.signal?.throwIfAborted();
     const pausedMs = await assertAccess(page, account, accessOptions);
     if (image && new URL(page.url()).origin !== origin) throw new ProfileNotReadyError('Chat origin changed; check the selected profile.');
-    if (!image && account.plan?.sending === 'non-free') throw new NonFreeAccountError('Non-free account detected; this profile will be skipped.');
+    if (!image && account.plan?.sending === 'non-free') throw nonFree();
     if (await isLoginSurface(page, origin)) {
       throw new LoginRequiredError('Login required; manual login is needed.');
     }
@@ -125,7 +132,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
     const composer = page.getByRole('textbox', {
       name: /ChatGPT に聞く|Ask anything|Ask ChatGPT|Message ChatGPT/i,
     }).filter({ visible: true }).first();
-    for (const prompt of prompts) {
+    for (let index = 0; index < prompts.length; index++) {
       stage = 'readiness';
       const readiness = { signedIn: false, planConfirmed: false, composerVisible: false, composerEditable: false, generating: false };
       try {
@@ -153,6 +160,8 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
         }
         throw error;
       }
+      if (index === 0 && !image) options.onAccount?.(account.identity!.email!, prompts);
+      const prompt = prompts[index]!;
       stage = 'submission';
       const references = image?.references ?? [];
       const names = references.map(file => basename(file));

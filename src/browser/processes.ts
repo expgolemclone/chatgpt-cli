@@ -1,7 +1,7 @@
 import koffi from 'koffi';
 import { isAbsolute, parse, resolve } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { braveExecutable } from './brave.ts';
+import { browserExecutable, type BrowserName } from './browsers.ts';
 import { assertIdentity, type Profile } from './profiles.ts';
 
 const kernel = koffi.load('kernel32.dll');
@@ -22,7 +22,7 @@ const unicode = koffi.struct({ length: 'uint16_t', maximum: 'uint16_t', buffer: 
 export function profileDirectory(command: string): string | undefined {
   const count = [0];
   const pointer = argv(command, count);
-  if (!pointer) throw new Error('Cannot parse the Brave command line; no prompts will be sent.');
+  if (!pointer) throw new Error('Cannot parse the browser command line; no prompts will be sent.');
   let arguments_: string[];
   try {
     arguments_ = koffi.decode(pointer, 'str16', count[0]!) as string[];
@@ -46,19 +46,22 @@ function commandLine(handle: number | bigint): string | undefined {
   const status = query(handle, 60 /* ProcessCommandLineInformation */, buffer, buffer.length, null);
   if (status !== 0) {
     if (wait(handle, 0) === 0) return undefined; // The process exited during enumeration.
-    throw new Error('Cannot read a running Brave command line.');
+    throw new Error('Cannot read a running browser command line.');
   }
   const value = koffi.decode(buffer, unicode) as { length: number; buffer: bigint };
   const offset = Number(value.buffer - koffi.address(buffer));
   if (value.length % 2 || offset < koffi.sizeof(unicode) || offset + value.length > buffer.length) {
-    throw new Error('Incomplete Brave command line.');
+    throw new Error('Incomplete browser command line.');
   }
   return buffer.toString('utf16le', offset, offset + value.length);
 }
 
 // Keep each query handle open while yielding so its PID cannot be recycled by the caller.
 function* runningProfileProcesses(profiles: Profile[]) {
-  const executable = resolve(braveExecutable()).toLowerCase();
+  const executables = new Map<BrowserName, string>();
+  for (const profile of profiles) {
+    if (!executables.has(profile.browser)) executables.set(profile.browser, resolve(browserExecutable(profile.browser)).toLowerCase());
+  }
   let pids = new Uint32Array(256);
   const used = [0];
   for (;;) {
@@ -73,12 +76,14 @@ function* runningProfileProcesses(profiles: Profile[]) {
     try {
       const name = Buffer.alloc(65_536);
       const length = [name.length / 2];
-      if (!image(handle, 0, name, length) ||
-          resolve(name.toString('utf16le', 0, length[0]! * 2)).toLowerCase() !== executable) continue;
+      if (!image(handle, 0, name, length)) continue;
+      const executable = resolve(name.toString('utf16le', 0, length[0]! * 2)).toLowerCase();
+      if (![...executables.values()].includes(executable)) continue;
       const command = commandLine(handle);
       if (command === undefined) continue;
       const directory = profileDirectory(command);
-      const profile = profiles.find(profile => resolve(profile.path).toLowerCase() === directory);
+      const profile = profiles.find(profile => executables.get(profile.browser) === executable &&
+        resolve(profile.path).toLowerCase() === directory);
       if (profile) yield { profile, pid };
     } finally { close(handle); }
   }
@@ -100,11 +105,11 @@ export async function terminateProfiles(profiles: Profile[]): Promise<{ profile:
     try {
       for (const { profile, pid } of runningProfileProcesses(profiles)) {
         const owned: number | bigint = open(0x1 | 0x100000 /* TERMINATE | SYNCHRONIZE */, 0, pid);
-        if (!owned) throw new Error('Cannot terminate the selected Brave profile; no prompts will be sent.');
+        if (!owned) throw new Error('Cannot terminate the selected browser profile; no prompts will be sent.');
         targets.push({ profile, pid, handle: owned });
       }
       if (!targets.length) return terminated;
-      if (Date.now() >= deadline) throw new Error('Selected Brave profiles did not exit; no prompts will be sent.');
+      if (Date.now() >= deadline) throw new Error('Selected browser profiles did not exit; no prompts will be sent.');
       // Finish selection before terminating anything, so discovery/permission errors cannot partially kill the batch.
       // A child process already tearing down via its parent browser job can return ERROR_ACCESS_DENIED before its handle signals.
       const failed: typeof targets = [];
@@ -116,8 +121,8 @@ export async function terminateProfiles(profiles: Profile[]): Promise<{ profile:
       while (targets.some(target => wait(target.handle, 0) !== 0)) {
         if (Date.now() >= deadline) {
           throw new Error(failed.some(target => wait(target.handle, 0) !== 0)
-            ? 'Selected Brave profile could not be terminated; no prompts will be sent.'
-            : 'Selected Brave profiles did not exit; no prompts will be sent.');
+            ? 'Selected browser profile could not be terminated; no prompts will be sent.'
+            : 'Selected browser profiles did not exit; no prompts will be sent.');
         }
         await setTimeout(100);
       }

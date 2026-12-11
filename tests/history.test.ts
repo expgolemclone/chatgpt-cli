@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { isKnownNonFree, promptHistoryFor, readSendHistory, recordProfilePlan } from '../src/storage/history.ts';
+import { accountKey, isKnownNonFree, promptHistoryFor, promptHistoryForAccount, readSendHistory, recordProfilePlan } from '../src/storage/history.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 
-const fixtureProfile = { name: 'fixture@example.test', id: 'a'.repeat(32), path: 'C:/fixture' };
+const fixtureProfile = { name: 'fixture@example.test', id: 'a'.repeat(32), path: 'C:/fixture', browser: 'brave' as const };
 const line = (event: string, time: string, promptId?: string) =>
   JSON.stringify({ event, time, promptId, profile: fixtureProfile.name });
 
@@ -55,7 +55,7 @@ test('malformed logs and invalid sending events fail instead of silently losing 
 
 test('plan history uses the latest evidence, including legacy names and stable profile identities', () => {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-plan-history-');
-  const profile = (name: string, id: string) => ({ name, id: id.repeat(32), path: join(directory, name) });
+  const profile = (name: string, id: string) => ({ name, id: id.repeat(32), path: join(directory, name), browser: 'brave' as const });
   const legacy = profile('Legacy@example.test', 'a');
   const renamed = profile('renamed@example.test', 'b');
   const replaced = profile('old-name@example.test', 'c');
@@ -108,8 +108,8 @@ test('confirmed inspection plans are recorded by identity and can refresh old sk
 
 test('prompt history is isolated by identity and imports only matching legacy names', () => {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-prompt-identities-');
-  const first = { name: 'renamed@example.test', id: 'a'.repeat(32), path: join(directory, 'renamed') };
-  const second = { name: 'other@example.test', id: 'b'.repeat(32), path: join(directory, 'other') };
+  const first = { name: 'renamed@example.test', id: 'a'.repeat(32), path: join(directory, 'renamed'), browser: 'brave' as const };
+  const second = { name: 'other@example.test', id: 'b'.repeat(32), path: join(directory, 'other'), browser: 'brave' as const };
   const event = (fields: Record<string, unknown>) => JSON.stringify({ event: 'sending', time: '2026-01-01T00:00:00Z', ...fields });
   try {
     writeFileSync(join(directory, 'history.jsonl'), [
@@ -126,6 +126,27 @@ test('prompt history is isolated by identity and imports only matching legacy na
     assert.equal(promptHistoryFor(history, replacement).size, 0);
     writeFileSync(join(directory, 'history.jsonl'), event({ profile: first.name, profileId: 'invalid', promptId: 'x' }));
     assert.throws(() => readSendHistory(directory), /Invalid sending event/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('verified account history is shared across browsers without guessing unnamed legacy profiles', () => {
+  const directory = mkdtempSync('C:/dev/tmp/chatgpt-account-history-');
+  const email = 'same@example.test';
+  const unnamed = { name: 'temporary', id: 'a'.repeat(32), path: join(directory, 'temporary'), browser: 'edge' as const };
+  const named = { ...unnamed, name: email, browser: 'brave' as const };
+  const event = (fields: Record<string, unknown>) => JSON.stringify({ time: '2026-01-01T00:00:00Z', ...fields });
+  try {
+    writeFileSync(join(directory, 'history.jsonl'), [
+      event({ event: 'sending', profile: unnamed.name, profileId: unnamed.id, promptId: 'unverified-legacy' }),
+      event({ event: 'sending', profile: email, profileId: 'c'.repeat(32), promptId: 'verified-by-name' }),
+      event({ event: 'sending', profile: email, profileId: 'd'.repeat(32), accountId: accountKey('other@example.test'), promptId: 'different-account' }),
+      event({ event: 'sending', profile: 'elsewhere', profileId: 'b'.repeat(32), accountId: accountKey(email), promptId: 'verified' }),
+      event({ event: 'profile-plan', profile: 'elsewhere', profileId: 'b'.repeat(32), accountId: accountKey(email), plan: 'non-free' }),
+    ].join('\n'));
+    const history = readSendHistory(directory);
+    assert.deepEqual(new Set(promptHistoryForAccount(history, email).keys()), new Set(['verified-by-name', 'verified']));
+    assert.equal(isKnownNonFree(history, named, accountKey(email)), true);
+    assert.equal(isKnownNonFree(history, unnamed, accountKey('other@example.test')), false);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

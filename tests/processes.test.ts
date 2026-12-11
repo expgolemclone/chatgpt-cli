@@ -5,10 +5,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { profileDirectory, terminateProfiles } from '../src/browser/processes.ts';
-import { braveExecutable } from '../src/browser/brave.ts';
+import { browserExecutable } from '../src/browser/browsers.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 
-const executable = braveExecutable();
+const executable = browserExecutable('brave');
 const profilePath = "C:\\dedicated profiles\\日本語's account@example.test";
 const command = (arguments_: string) => '"' + executable + '" ' + arguments_;
 const matches = (commandLine: string) => profileDirectory(commandLine) === resolve(profilePath).toLowerCase();

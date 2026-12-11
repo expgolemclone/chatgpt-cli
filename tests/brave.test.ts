@@ -5,8 +5,9 @@ import { chromium, type Browser } from 'playwright';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { launchProfile, parseEndpoint } from '../src/browser/brave.ts';
+import { launchProfile, parseEndpoint } from '../src/browser/chromium.ts';
 import { createProfile } from '../src/browser/profiles.ts';
+import { browsers, type BrowserName } from '../src/browser/browsers.ts';
 
 test('CDP endpoint metadata accepts only a loopback browser path and valid port', () => {
   assert.deepEqual(parseEndpoint('12345\n/devtools/browser/abc-123\n'),
@@ -35,14 +36,14 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
     assert.equal(readFileSync(outside, 'utf8'), 'untouched');
     rmSync(marker);
     writeFileSync(marker, '12345\nhttps://outside.invalid/');
-    await assert.rejects(launchProfile(profile), /Invalid Brave CDP endpoint/);
+    await assert.rejects(launchProfile(profile), /Invalid browser CDP endpoint/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-for (const exits of [true, false]) {
-  test(`cleanup verifies the owned parent after taskkill reports a child failure: exits=${exits}`, async t => {
-    const temporary = mkdtempSync('C:/dev/tmp/gpt-brave-cleanup-');
-    const profile = createProfile(join(temporary, 'profiles'));
+for (const [browserName, exits] of [['brave', true], ['brave', false], ['edge', true], ['chrome', true]] as [BrowserName, boolean][]) {
+  test(`${browserName} routes its executable, settings, and owned process cleanup: exits=${exits}`, async t => {
+    const temporary = mkdtempSync('C:/dev/tmp/gpt-browser-cleanup-');
+    const profile = createProfile(join(temporary, 'profiles'), browserName);
     const child = new ChildProcess();
     Object.defineProperty(child, 'pid', { value: 32123 });
     const terminationError = new Error('A child process has already exited.');
@@ -50,6 +51,7 @@ for (const exits of [true, false]) {
     let disconnected = false;
     let clock = 0;
     const commands: string[] = [];
+    const navigations: string[] = [];
     const select = () => {
       let value = '';
       return { selectOption: async (next: string) => { value = next; }, inputValue: async () => value };
@@ -59,7 +61,7 @@ for (const exits of [true, false]) {
       '#fingerprintingToggleControlType': { evaluate: async () => true },
     };
     const page = {
-      url: () => 'about:blank', setDefaultTimeout() {}, goto: async () => {},
+      url: () => 'about:blank', setDefaultTimeout() {}, goto: async (target: string) => { navigations.push(target); },
       locator: () => ({ locator: (selector: string) => controls[selector] }),
     };
     const context = {
@@ -80,7 +82,10 @@ for (const exits of [true, false]) {
     } as unknown as Browser;
     t.mock.method(Date, 'now', () => clock += 11_000);
     t.mock.method(childProcess, 'execFileSync', ((file: string, args: string[]) => {
-      if (file === 'reg.exe') return 'REG_SZ C:\\Program Files\\Microsoft\\Brave\\Application\\brave.exe';
+      if (file === 'reg.exe') {
+        assert.equal(args[1], browsers[browserName].appPath);
+        return `REG_SZ C:\\Program Files\\Browser\\${browserName}.exe`;
+      }
       if (file === 'netstat.exe') return child.exitCode === null ? 'TCP 127.0.0.1:12345 0.0.0.0:0 LISTENING 32123' : '';
       assert.equal(file, 'taskkill.exe');
       assert.deepEqual(args, ['/PID', '32123', '/T', '/F']);
@@ -88,7 +93,9 @@ for (const exits of [true, false]) {
       if (exits) Object.defineProperty(child, 'exitCode', { value: 0 });
       throw terminationError;
     }) as typeof childProcess.execFileSync);
-    t.mock.method(childProcess, 'spawn', ((_file: string, args: string[], options: { windowsHide: boolean }) => {
+    t.mock.method(childProcess, 'spawn', ((file: string, args: string[], options: { windowsHide: boolean }) => {
+      assert.equal(file, `C:\\Program Files\\Browser\\${browserName}.exe`);
+      for (const argument of browsers[browserName].arguments) assert.ok(args.includes(argument));
       assert.ok(args.includes('--start-minimized'));
       assert.equal(options.windowsHide, true);
       writeFileSync(join(profile.path, 'DevToolsActivePort'), '12345\n/devtools/browser/fixture\n');
@@ -100,9 +107,10 @@ for (const exits of [true, false]) {
     try {
       const edge = await launchProfile(profile);
       assert.deepEqual(commands, ['Browser.getWindowForTarget', 'Browser.setWindowBounds', 'Browser.getWindowBounds']);
+      assert.deepEqual(navigations, browserName === 'brave' ? ['brave://settings/shields', 'about:blank'] : []);
       if (exits) await edge.close();
       else await assert.rejects(edge.close(), error => error instanceof Error &&
-        error.message === 'Owned Brave process did not exit.' && error.cause === terminationError);
+        error.message === 'Owned browser process did not exit.' && error.cause === terminationError);
       assert.equal(killed, true);
       assert.equal(disconnected, exits);
     } finally {

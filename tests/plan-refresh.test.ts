@@ -81,6 +81,23 @@ test('a different account cannot receive a profile batch', async () => {
   assert.equal(f.state.sent, 0);
 });
 
+test('verified identity selects prompts before filling, and a duplicate can stop before submission', async () => {
+  const blocked = fixture();
+  await assert.rejects(runChat(blocked.page, [prompt], { ...options, onAccount: email => {
+    assert.equal(email, 'fixture@example.test');
+    throw new Error('duplicate');
+  } }), /duplicate/);
+  assert.equal(blocked.state.sent, 0);
+  assert.equal(blocked.state.text, '');
+
+  const selected = fixture();
+  await runChat(selected.page, [prompt], { ...options, onAccount: (_email, prompts) => {
+    prompts.splice(0, 1, { id: 'selected', text: 'account-specific message' });
+  } });
+  assert.equal(selected.state.sent, 1);
+  assert.equal(selected.state.text, 'account-specific message');
+});
+
 test('an in-flight native plan refresh resolves before a single submission', async () => {
   const f = fixture();
   const events: string[] = [];

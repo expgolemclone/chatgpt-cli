@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { assertIdentity, assertProfileDirectory, type Profile } from '../browser/profiles.ts';
@@ -10,7 +10,12 @@ export interface SendHistory {
   promptsByLegacyName: Map<string, Map<string, number>>;
   byId: Map<string, Evidence>;
   byLegacyName: Map<string, Evidence>;
+  promptsByAccount: Map<string, Map<string, number>>;
+  promptsByName: Map<string, Map<string, number>>;
+  byAccount: Map<string, Evidence>;
 }
+
+export const accountKey = (email: string): string => createHash('sha256').update(email.toLowerCase()).digest('hex');
 
 const latest = (first: Evidence | undefined, second: Evidence | undefined): Evidence | undefined => {
   if (!first) return second;
@@ -19,8 +24,9 @@ const latest = (first: Evidence | undefined, second: Evidence | undefined): Evid
   return first.nonFree ? first : second;
 };
 
-export function isKnownNonFree(history: SendHistory, profile: Profile): boolean {
-  return latest(history.byId.get(profile.id), history.byLegacyName.get(profile.name.toLowerCase()))?.nonFree ?? false;
+export function isKnownNonFree(history: SendHistory, profile: Profile, account?: string): boolean {
+  return latest(latest(history.byId.get(profile.id), history.byLegacyName.get(profile.name.toLowerCase())),
+    account ? history.byAccount.get(account) : undefined)?.nonFree ?? false;
 }
 
 export function promptHistoryFor(history: SendHistory, profile: Profile): Map<string, number> {
@@ -31,10 +37,20 @@ export function promptHistoryFor(history: SendHistory, profile: Profile): Map<st
   return prompts;
 }
 
+/** Account history is shared across browsers; only matching legacy email names can be attributed safely. */
+export function promptHistoryForAccount(history: SendHistory, email: string): Map<string, number> {
+  const prompts = new Map(history.promptsByName.get(email.toLowerCase()) ?? []);
+  for (const [id, time] of history.promptsByAccount.get(accountKey(email)) ?? []) {
+    prompts.set(id, Math.max(prompts.get(id) ?? -Infinity, time));
+  }
+  return prompts;
+}
+
 /** Read attempted prompts and confirmed plan evidence from the same append-only history. */
 export function readSendHistory(directory: string): SendHistory {
   const history: SendHistory = {
     promptsById: new Map(), promptsByLegacyName: new Map(), byId: new Map(), byLegacyName: new Map(),
+    promptsByAccount: new Map(), promptsByName: new Map(), byAccount: new Map(),
   };
   const entry = lstatSync(directory, { throwIfNoEntry: false });
   if (!entry) return history;
@@ -58,8 +74,22 @@ export function readSendHistory(directory: string): SendHistory {
         if (id !== undefined && (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id))) {
           throw new Error(`Invalid sending event in prompt log: ${name}`);
         }
+        const account = 'accountId' in record ? record.accountId : undefined;
+        if (account !== undefined && (typeof account !== 'string' || !/^[0-9a-f]{64}$/.test(account))) {
+          throw new Error(`Invalid sending event in prompt log: ${name}`);
+        }
+        if (typeof account === 'string') {
+          const prompts = history.promptsByAccount.get(account) ?? new Map<string, number>();
+          prompts.set(record.promptId, Math.max(prompts.get(record.promptId) ?? -Infinity, parsedTime));
+          history.promptsByAccount.set(account, prompts);
+        }
         const legacyName = 'profile' in record && typeof record.profile === 'string' && record.profile
           ? record.profile.toLowerCase() : undefined;
+        if (legacyName && (account === undefined || account === accountKey(legacyName))) {
+          const prompts = history.promptsByName.get(legacyName) ?? new Map<string, number>();
+          prompts.set(record.promptId, Math.max(prompts.get(record.promptId) ?? -Infinity, parsedTime));
+          history.promptsByName.set(legacyName, prompts);
+        }
         const key = id ?? legacyName;
         if (key) {
           const histories = id === undefined ? history.promptsByLegacyName : history.promptsById;
@@ -81,6 +111,11 @@ export function readSendHistory(directory: string): SendHistory {
           ('profileId' in record && (typeof record.profileId !== 'string' || !/^[0-9a-f]{32}$/.test(record.profileId)))) {
         throw new Error(`Invalid profile event in prompt log: ${name}`);
       }
+      const account = 'accountId' in record ? record.accountId : undefined;
+      if (account !== undefined && (typeof account !== 'string' || !/^[0-9a-f]{64}$/.test(account))) {
+        throw new Error(`Invalid profile event in prompt log: ${name}`);
+      }
+      if (typeof account === 'string') history.byAccount.set(account, latest(history.byAccount.get(account), { time: parsedTime, nonFree })!);
       const id = 'profileId' in record ? record.profileId as string : undefined;
       const key = id ?? record.profile.toLowerCase();
       const evidence = id === undefined ? history.byLegacyName : history.byId;
@@ -91,7 +126,7 @@ export function readSendHistory(directory: string): SendHistory {
 }
 
 /** A successful inspection refreshes the same plan history used by send. */
-export function recordProfilePlan(profile: Profile, plan: 'free' | 'non-free'): void {
+export function recordProfilePlan(profile: Profile, plan: 'free' | 'non-free', email?: string): void {
   assertIdentity(profile);
   const directory = join(dirname(dirname(profile.path)), 'logs');
   assertProfileDirectory(directory, false);
@@ -99,5 +134,6 @@ export function recordProfilePlan(profile: Profile, plan: 'free' | 'non-free'): 
   assertProfileDirectory(directory, true);
   const time = new Date().toISOString();
   const file = join(directory, `${time.replaceAll(':', '-')}-${randomUUID()}.jsonl`);
-  replaceRegularFile(file, JSON.stringify({ time, event: 'profile-plan', profile: profile.name, profileId: profile.id, plan }) + '\n');
+  replaceRegularFile(file, JSON.stringify({ time, event: 'profile-plan', profile: profile.name, profileId: profile.id,
+    ...(email && { accountId: accountKey(email) }), plan }) + '\n');
 }

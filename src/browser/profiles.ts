@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path';
 import { readRegularFile } from '../storage/files.ts';
+import { browsers, defaultBrowser, type BrowserName } from './browsers.ts';
 
-export interface Profile { name: string; path: string; id: string }
+export interface Profile { name: string; path: string; id: string; browser: BrowserName }
 const identityFile = '.gpt-usage-id';
 const samePath = (a: string, b: string) => normalize(a).toLowerCase() === normalize(b).toLowerCase();
 export const containsPath = (parent: string, child: string) => {
@@ -19,18 +20,16 @@ function localAppData(): string {
   return resolve(path);
 }
 
-export function profileRoot(): string {
-  return join(localAppData(), 'chatgpt-cli', 'brave-profiles');
+export function profileRoot(browser: BrowserName = defaultBrowser): string {
+  return join(localAppData(), 'chatgpt-cli', browsers[browser].directory);
 }
 
 export function assertDedicatedDirectory(path: string, required: boolean): void {
   if (!absolute(path)) throw new Error('Dedicated profile directories must be absolute.');
-  for (const [browser, directory] of [
-    ['Edge', join(localAppData(), 'Microsoft', 'Edge', 'User Data')],
-    ['Brave', join(localAppData(), 'BraveSoftware', 'Brave-Browser', 'User Data')],
-  ]) {
-    if (containsPath(directory!, path) || containsPath(path, directory!)) {
-      throw new Error(`Normal ${browser} user data and its parent directories cannot be used for automation.`);
+  for (const settings of Object.values(browsers)) {
+    const directory = join(localAppData(), ...settings.normalDirectory);
+    if (containsPath(directory, path) || containsPath(path, directory)) {
+      throw new Error(`Normal ${settings.name} user data and its parent directories cannot be used for automation.`);
     }
   }
   assertProfileDirectory(path, required);
@@ -68,7 +67,7 @@ export function assertIdentity(profile: Profile): void {
 }
 
 /** Only marked direct children are selectable, never arbitrary paths. */
-export function listProfiles(root: string, name?: string): Profile[] {
+export function listProfiles(root: string, name?: string, browser: BrowserName = defaultBrowser): Profile[] {
   assertDedicatedDirectory(root, false);
   const profiles: Profile[] = [];
   const ids = new Set<string>();
@@ -81,7 +80,7 @@ export function listProfiles(root: string, name?: string): Profile[] {
     if (id === undefined) continue;
     if (ids.has(id)) throw new Error('Duplicate local profile identity.');
     ids.add(id);
-    profiles.push({ name: entry.name, path, id });
+    profiles.push({ name: entry.name, path, id, browser });
   }
   if (name === undefined) return profiles;
   const matches = profiles.filter(profile => profile.name.toLowerCase() === name.toLowerCase());
@@ -90,13 +89,13 @@ export function listProfiles(root: string, name?: string): Profile[] {
   return matches;
 }
 
-export function createProfile(root: string): Profile {
+export function createProfile(root: string, browser: BrowserName = defaultBrowser): Profile {
   assertDedicatedDirectory(root, false);
   const occupied = new Set(lstatSync(root, { throwIfNoEntry: false }) ? readdirSync(root).map(name => name.toLowerCase()) : []);
   let number = 1;
   while (occupied.has(`未ログイン-${String(number).padStart(3, '0')}`)) number++;
   const name = `未ログイン-${String(number).padStart(3, '0')}`;
-  const profile = { name, path: join(root, name), id: randomUUID().replaceAll('-', '') };
+  const profile = { name, path: join(root, name), id: randomUUID().replaceAll('-', ''), browser };
   const temporary = mkdtempSync('C:/dev/tmp/gpt-profile-');
   try {
     writeFileSync(join(temporary, identityFile), profile.id, { flag: 'wx' });
