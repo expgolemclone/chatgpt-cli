@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path';
 import { readRegularFile } from '../storage/files.ts';
-import { browsers, defaultBrowser, type BrowserName } from './browsers.ts';
+import { browserNames, browsers, defaultBrowser, type BrowserName } from './browsers.ts';
 
 export interface Profile { name: string; path: string; id: string; browser: BrowserName }
 const identityFile = '.gpt-usage-id';
@@ -86,6 +86,14 @@ export function listProfiles(root: string, name?: string, browser: BrowserName =
   const matches = profiles.filter(profile => profile.name.toLowerCase() === name.toLowerCase());
   if (!matches.length) throw new Error(`No profile named "${name}". Run chatgpt-cli profiles to see available names.`);
   if (matches.length > 1) throw new Error(`Profile name "${name}" is ambiguous.`);
+  return matches;
+}
+
+export function listAllProfiles(base: string, name?: string): Profile[] {
+  const profiles = browserNames.flatMap(browser => listProfiles(join(base, browsers[browser].directory), undefined, browser));
+  if (name === undefined) return profiles;
+  const matches = profiles.filter(profile => profile.name.toLowerCase() === name.toLowerCase());
+  if (!matches.length) throw new Error(`No profile named "${name}". Run chatgpt-cli profiles to see available names.`);
   return matches;
 }
 

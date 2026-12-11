@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+import { dirname } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs, type ParseArgsOptionDescriptor } from 'node:util';
 import { assertStandardUser, openProfile } from './browser/chromium.ts';
 import type { Inspection } from './browser/inspect.ts';
-import { createProfile, listProfiles, profileRoot, type Profile } from './browser/profiles.ts';
+import { createProfile, listAllProfiles, listProfiles, profileRoot, type Profile } from './browser/profiles.ts';
 import { browsers, defaultBrowser, type BrowserName } from './browser/browsers.ts';
 
 const flags = {
@@ -73,26 +74,26 @@ const commands: Record<string, Command> = {
     },
   },
   open: {
-    description: 'Open your profiles at ChatGPT Usage, or open one Plus profile.',
+    description: 'Open all browser profiles at ChatGPT Usage, or open one Plus profile.',
     options: { profile: flags.profile },
-    async run(root, { profile: name }, _args, browser) {
-      const profiles = listProfiles(root, name, browser);
+    async run(root, { profile: name }) {
+      const profiles = listAllProfiles(dirname(root), name);
       if (!profiles.length) console.log(noProfiles);
       for (const profile of profiles) {
         await openProfile(profile, 'https://chatgpt.com/#settings/Usage');
-        console.log(`Opened ${profile.name}.`);
+        console.log(`Opened ${profile.browser}/${profile.name}.`);
       }
     },
     subcommands: {
       plus: {
         description: 'Open one local Plus profile listed in a private CSV at ChatGPT.',
         args: ['ACCOUNTS.csv'],
-        notes: 'Use an existing CSV with kind,value,state columns. Opens the first matching local Plus profile in CSV order.',
-        async run(root, _values, [ledger], browser) {
+        notes: 'Use an existing CSV with kind,value,state columns. Opens the first matching local Plus profile in CSV order across all browsers.',
+        async run(root, _values, [ledger]) {
           const { findPlusProfile } = await import('./usage/ledger.ts');
-          const profile = findPlusProfile(root, ledger!, browser);
+          const profile = findPlusProfile(root, ledger!);
           await openProfile(profile, 'https://chatgpt.com/');
-          console.log(`Opened ${profile.name}.`);
+          console.log(`Opened ${profile.browser}/${profile.name}.`);
         },
       },
     },
@@ -227,7 +228,8 @@ async function main([first, ...args]: string[]): Promise<void> {
     name += ' ' + operation;
     args = args.slice(1);
   }
-  const options: Record<string, Option> = { ...command.options, ...(name === 'send' ? {} : { browser: flags.browser }), help: flags.help };
+  const options: Record<string, Option> = { ...command.options,
+    ...(['open', 'open plus', 'send'].includes(name) ? {} : { browser: flags.browser }), help: flags.help };
   const invalid = (message: string) => new Error(`${message}\nRun chatgpt-cli ${name} --help for usage.`);
   let parsed;
   try {

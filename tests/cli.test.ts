@@ -90,6 +90,42 @@ test('the standalone CLI discovers the default collection and validates each com
     await t.test('browser selection isolates collections and preview includes all browsers', () => {
       const edge = createNamedProfile(join(localAppData, 'chatgpt-cli', 'edge-profiles'), 'edge-user', 'edge');
       const chrome = createNamedProfile(join(localAppData, 'chatgpt-cli', 'chrome-profiles'), 'chrome-user', 'chrome');
+      const trace = join(temporary, 'open-trace.jsonl');
+      const preload = join(temporary, 'open-fixture.mjs');
+      writeFileSync(preload, `
+        import { registerHooks } from 'node:module';
+        registerHooks({
+          resolve(specifier, context, next) {
+            if (specifier === './browser/chromium.ts') return { url: 'fixture:browser', shortCircuit: true };
+            return next(specifier, context);
+          },
+          load(url, context, next) {
+            if (url === 'fixture:browser') return { format: 'module', shortCircuit: true, source: ${JSON.stringify(`
+              import { appendFileSync } from 'node:fs';
+              export async function assertStandardUser() {}
+              export async function openProfile(profile, url) {
+                appendFileSync(process.env.OPEN_TRACE, JSON.stringify({ browser: profile.browser, name: profile.name, url }) + '\\n');
+              }
+            `)} };
+            return next(url, context);
+          },
+        });
+      `);
+      const runOpen = (...args: string[]) => spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, cli, ...args],
+        { encoding: 'utf8', timeout: 10_000, env: { ...env, OPEN_TRACE: trace } });
+      const opened = runOpen('open');
+      assert.equal(opened.status, 0, opened.stderr);
+      const calls = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(calls.map((call: { browser: string }) => call.browser), ['brave', 'brave', 'edge', 'chrome']);
+      assert.ok(calls.every((call: { url: string }) => call.url === 'https://chatgpt.com/#settings/Usage'));
+      rmSync(trace);
+      const single = runOpen('open', '--profile', 'EDGE-USER');
+      assert.equal(single.status, 0, single.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(trace, 'utf8').trim()),
+        { browser: 'edge', name: 'edge-user', url: 'https://chatgpt.com/#settings/Usage' });
+      for (const args of [['open', '--browser', 'edge'], ['open', 'plus', 'ledger.csv', '--browser', 'edge']]) {
+        assert.equal(runOpen(...args).status, 1);
+      }
       assert.equal(run('profiles', '--browser', 'edge').stdout.trim(), edge.name);
       assert.equal(run('profiles', '--browser', 'chrome').stdout.trim(), chrome.name);
       const invalid = run('profiles', '--browser', 'unknown');
@@ -99,6 +135,17 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.equal(preview.status, 0, preview.stderr);
       assert.deepEqual(JSON.parse(preview.stdout).profiles.map((profile: { browser: string }) => profile.browser),
         ['brave', 'brave', 'edge', 'chrome']);
+      const plusEdge = createNamedProfile(join(localAppData, 'chatgpt-cli', 'edge-profiles'), 'plus@example.test', 'edge');
+      const plusChrome = createNamedProfile(join(localAppData, 'chatgpt-cli', 'chrome-profiles'), 'plus@example.test', 'chrome');
+      const ledger = join(temporary, 'plus.csv');
+      writeFileSync(ledger, 'kind,value,state\nemail,plus@example.test,plus\n');
+      rmSync(trace);
+      const plus = runOpen('open', 'plus', ledger);
+      assert.equal(plus.status, 0, plus.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(trace, 'utf8').trim()),
+        { browser: 'edge', name: 'plus@example.test', url: 'https://chatgpt.com/' });
+      rmSync(plusEdge.path, { recursive: true });
+      rmSync(plusChrome.path, { recursive: true });
       rmSync(edge.path, { recursive: true });
       rmSync(chrome.path, { recursive: true });
     });

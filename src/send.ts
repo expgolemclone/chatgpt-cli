@@ -5,8 +5,7 @@ import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, LoginRequiredError, NonFreeAccountError, runChat } from './chat.ts';
 import { AccessBlockedError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
-import { listProfiles } from './browser/profiles.ts';
-import { browserNames, browsers } from './browser/browsers.ts';
+import { listAllProfiles } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
 import { accountKey, isKnownNonFree, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
 
@@ -18,9 +17,7 @@ const pacingJitterMs = 15_000;
 class DuplicateAccountError extends Error {}
 
 export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {
-  const allProfiles = browserNames.flatMap(browser => listProfiles(join(dirname(root), browsers[browser].directory), undefined, browser));
-  const selectedProfiles = profileName === undefined ? allProfiles
-    : allProfiles.filter(profile => profile.name.toLowerCase() === profileName.toLowerCase());
+  const selectedProfiles = listAllProfiles(dirname(root), profileName);
   if (!selectedProfiles.length) throw new Error(profileName === undefined
     ? 'No dedicated profiles. Run chatgpt-cli login to create one.'
     : `No profile named "${profileName}". Run chatgpt-cli profiles to see available names.`);

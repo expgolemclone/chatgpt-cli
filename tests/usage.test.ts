@@ -217,7 +217,11 @@ test('findPlusProfile selects the first matching local Plus profile in CSV order
   const f = fixture();
   try {
     const plusAlpha = createNamedProfile(f.root, 'plus-alpha@example.test');
-    const plusBeta = createNamedProfile(f.root, 'Plus-Beta@example.test');
+    const edgeRoot = join(f.localAppData, 'chatgpt-cli', 'edge-profiles');
+    const chromeRoot = join(f.localAppData, 'chatgpt-cli', 'chrome-profiles');
+    const plusBeta = createNamedProfile(edgeRoot, 'Plus-Beta@example.test', 'edge');
+    createNamedProfile(chromeRoot, 'plus-beta@example.test', 'chrome');
+    createNamedProfile(edgeRoot, 'plus-alpha@example.test', 'edge');
     createNamedProfile(f.root, 'free@example.test');
     mkdirSync(join(f.root, 'unmarked-plus@example.test'));
     writeFileSync(f.ledger, [
@@ -245,6 +249,6 @@ test('findPlusProfile selects the first matching local Plus profile in CSV order
     writeFileSync(unsafeLedger, 'kind,value,state\nemail,plus-alpha@example.test,plus\n');
     assert.throws(() => findPlusProfile(f.root, unsafeLedger), /outside/);
     assert.throws(() => findPlusProfile(f.root, join(f.temporary, 'missing.csv')), /existing ledger/);
-    assert.throws(() => findPlusProfile(join(f.temporary, 'empty-root'), f.ledger), /No dedicated profiles/);
+    assert.throws(() => findPlusProfile(join(f.temporary, 'empty-root', 'brave-profiles'), f.ledger), /No dedicated profiles/);
   } finally { f.dispose(); }
 });

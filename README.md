@@ -1,5 +1,8 @@
-| 操作 | Brave | Edge | Chrome |
-|---|---|---|---|
-| 開く | `//br` | `//ed` | `//cr` |
-| Plus を開く | `//plbr` | `//pled` | `//plcr` |
-| ログイン | `//lobr` | `//loed` | `//locr` |
+| 操作 | コマンド |
+|---|---|
+| 開く | `//open` |
+| Plus を開く | `//plus` |
+| 送信 | `//send` |
+| Brave にログイン | `//lobr` |
+| Edge にログイン | `//loed` |
+| Chrome にログイン | `//locr` |
