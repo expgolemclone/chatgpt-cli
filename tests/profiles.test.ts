@@ -182,7 +182,7 @@ test('five round-robin loops finish five rounds per session, skip non-free and i
         const localAppData = join(temporary, String(index), 'localappdata');
         const root = join(localAppData, 'chatgpt-cli', 'profiles');
         const profiles = scenario.names.map((name, order) => createNamedProfile(root, `${order + 1}-${name}`));
-        const planned = generateBatches(profiles.map(profile => profile.path.toLowerCase()), 'fixture', 25);
+        const planned = generateBatches(profiles.map(profile => profile.id), 'fixture', 25);
         const pacing = join(temporary, String(index), 'pacing.mjs');
         writeFileSync(pacing, sendPacingFixture(scenario.realDelays));
         const result = spawnSync(process.execPath, ['--import', pathToFileURL(pacing).href,

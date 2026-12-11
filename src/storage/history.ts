@@ -6,7 +6,8 @@ import { readRegularFile, replaceRegularFile } from './files.ts';
 
 type Evidence = { time: number; nonFree: boolean };
 export interface SendHistory {
-  prompts: Map<string, number>;
+  promptsById: Map<string, Map<string, number>>;
+  promptsByLegacyName: Map<string, Map<string, number>>;
   byId: Map<string, Evidence>;
   byLegacyName: Map<string, Evidence>;
 }
@@ -22,9 +23,19 @@ export function isKnownNonFree(history: SendHistory, profile: Profile): boolean 
   return latest(history.byId.get(profile.id), history.byLegacyName.get(profile.name.toLowerCase()))?.nonFree ?? false;
 }
 
+export function promptHistoryFor(history: SendHistory, profile: Profile): Map<string, number> {
+  const prompts = new Map(history.promptsByLegacyName.get(profile.name.toLowerCase()));
+  for (const [id, time] of history.promptsById.get(profile.id) ?? []) {
+    prompts.set(id, Math.max(prompts.get(id) ?? -Infinity, time));
+  }
+  return prompts;
+}
+
 /** Read attempted prompts and confirmed plan evidence from the same append-only history. */
 export function readSendHistory(directory: string): SendHistory {
-  const history: SendHistory = { prompts: new Map(), byId: new Map(), byLegacyName: new Map() };
+  const history: SendHistory = {
+    promptsById: new Map(), promptsByLegacyName: new Map(), byId: new Map(), byLegacyName: new Map(),
+  };
   const entry = lstatSync(directory, { throwIfNoEntry: false });
   if (!entry) return history;
   if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error('Prompt logs must be a regular directory.');
@@ -43,7 +54,19 @@ export function readSendHistory(directory: string): SendHistory {
             !Number.isFinite(parsedTime)) {
           throw new Error(`Invalid sending event in prompt log: ${name}`);
         }
-        history.prompts.set(record.promptId, Math.max(history.prompts.get(record.promptId) ?? -Infinity, parsedTime));
+        const id = 'profileId' in record ? record.profileId : undefined;
+        if (id !== undefined && (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id))) {
+          throw new Error(`Invalid sending event in prompt log: ${name}`);
+        }
+        const legacyName = 'profile' in record && typeof record.profile === 'string' && record.profile
+          ? record.profile.toLowerCase() : undefined;
+        const key = id ?? legacyName;
+        if (key) {
+          const histories = id === undefined ? history.promptsByLegacyName : history.promptsById;
+          const prompts = histories.get(key) ?? new Map<string, number>();
+          prompts.set(record.promptId, Math.max(prompts.get(record.promptId) ?? -Infinity, parsedTime));
+          histories.set(key, prompts);
+        }
         // Older versions did not necessarily confirm Free before sending.
         continue;
       } else if (record.event === 'profile-skipped' && 'reason' in record && record.reason === 'non-free-account') {

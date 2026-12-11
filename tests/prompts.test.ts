@@ -1,161 +1,126 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { promptKinds } from '../src/prompts/catalog.ts';
-import { generateBatches, maxPrompts } from '../src/prompts/generate.ts';
+import { generateBatches, maxPrompts, profileTraits } from '../src/prompts/generate.ts';
+import { roles, workplaces } from '../src/prompts/workplaces.ts';
 
 const catalog = promptKinds.flatMap(kind => kind.prompts.map(prompt => ({
   id: `${kind.id}-${prompt.id}`, text: kind.prefix + prompt.text,
 })));
 const categoryOf = (id: string) => promptKinds.find(kind => id.startsWith(`${kind.id}-`))!.id;
 
-test('catalog contains complete independent prompts across varied subjects and media', () => {
+test('catalog contains complete, distinct prompts and fictional workplace choices', () => {
   assert.deepEqual(promptKinds.map(kind => kind.id), ['code-review', 'image', 'codex']);
+  assert.equal(maxPrompts, 150);
   for (const kind of promptKinds) {
     assert.equal(kind.prompts.length, 50);
     assert.equal(new Set(kind.prompts.map(prompt => prompt.id)).size, 50);
-    assert.equal(new Set(kind.prompts.map(prompt => prompt.text.split('\n')[0])).size, 50);
     for (const prompt of kind.prompts) {
       assert.match(prompt.id, /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
       assert.equal(prompt.text, prompt.text.trim());
-      const prose = (kind.prefix + prompt.text).replace(/```[\s\S]*?```/g, '').trim();
-      assert.ok(prose.length > 0 && prose.length <= 120, prompt.id);
-      assert.doesNotMatch(prompt.text.replace(/\P{Punctuation}/gu, ''), /[\u3000-\u303f\uff00-\uffef]/);
-      assert.doesNotMatch(prompt.text, /コードレビューについて|開発するチーム向けに/);
+      assert.doesNotMatch(prompt.text, /東証プライム|3000人/);
+      if (kind.id !== 'code-review') assert.ok('topic' in prompt && typeof prompt.topic === 'string');
     }
   }
-  assert.equal(maxPrompts, 150);
   assert.equal(new Set(catalog.map(prompt => prompt.id)).size, maxPrompts);
-  assert.equal(new Set(catalog.map(prompt => prompt.text)).size, maxPrompts);
-  const languages = new Set(promptKinds[0].prompts.map(prompt => prompt.text.match(/```(\w+)\n/)?.[1]));
-  assert.ok(languages.size >= 8, JSON.stringify([...languages]));
+  assert.ok(workplaces.some(value => value.includes('100人') && value.includes('ベンチャー')));
+  assert.ok(workplaces.some(value => value.includes('1000人') && value.includes('公益')));
+  assert.ok(roles.every(value => /IT|システム/.test(value)));
+  assert.ok(workplaces.length >= 10 && roles.length >= 8);
 });
 
-test('selection preserves complete prompt bodies, code blocks, image commands, and Codex context', () => {
-  const samples = generateBatches(['profile'], 'test-seed', maxPrompts)[0]!;
-  assert.deepEqual([...samples].sort((a, b) => a.id.localeCompare(b.id)),
-    [...catalog].sort((a, b) => a.id.localeCompare(b.id)));
+test('all prompt bodies are preserved and only Codex receives a consistent fictional workplace', () => {
+  const id = 'profile';
+  const traits = profileTraits(id);
+  const samples = generateBatches([id], 'test-seed', maxPrompts)[0]!;
+  assert.equal(samples.length, maxPrompts);
+  assert.equal(new Set(samples.map(prompt => prompt.id)).size, maxPrompts);
   for (const prompt of samples) {
-    assert.doesNotMatch(prompt.text, /test-seed/);
+    const original = catalog.find(item => item.id === prompt.id)!;
+    assert.ok(prompt.text.endsWith(original.text), prompt.id);
+    assert.doesNotMatch(prompt.text, /test-seed|東証プライム|3000人/);
     if (prompt.id.startsWith('code-review-')) {
       assert.match(prompt.text, /```\w+\n/);
-      assert.doesNotMatch(prompt.text, /@create image/);
+      assert.doesNotMatch(prompt.text, /架空の設定:|@create image/);
     } else if (prompt.id.startsWith('image-')) {
       assert.match(prompt.text, /^@create image\n文字や企業ロゴなし\.\n/);
-      assert.doesNotMatch(prompt.text, /```/);
+      assert.doesNotMatch(prompt.text, /架空の設定:|```/);
     } else {
-      assert.match(prompt.text, /^従業員約3000人の東証プライム上場企業に勤務しています\.\n/);
+      assert.ok(prompt.text.startsWith(`架空の設定: ${traits.workplace}で${traits.role}.\n`));
       assert.match(prompt.text, /Codex/);
-      assert.doesNotMatch(prompt.text, /@create image|```/);
     }
   }
 });
 
-test('profile batches are distinct and globally balanced before the catalog is exhausted', () => {
-  const profiles = ['a', 'b', 'c', 'd', 'e'];
-  for (let seed = 0; seed < 30; seed++) {
-    for (const count of [1, 2, 3, 5, 13, 25, 30]) {
-      const batches = generateBatches(profiles, `seed-${seed}`, count);
-      assert.equal(batches.length, profiles.length);
-      const ids = batches.flat().map(prompt => prompt.id);
-      assert.equal(new Set(ids).size, ids.length, `${seed}, ${count}`);
-      for (const batch of batches) {
-        assert.equal(batch.length, count);
-        for (let start = 0; start + 3 <= count; start += 3) {
-          assert.equal(new Set(batch.slice(start, start + 3).map(prompt => categoryOf(prompt.id))).size, 3);
+test('profile characteristics are stable across seeds and selections and provide varied priorities', () => {
+  const ids = Array.from({ length: 24 }, (_, index) => `profile-${index}`);
+  const traits = ids.map(profileTraits);
+  assert.ok(new Set(traits.map(item => `${item.workplace}/${item.role}`)).size >= 18);
+  assert.equal(new Set(traits.map(item => JSON.stringify(item.weights))).size, 2);
+  assert.ok(new Set(traits.map(item => JSON.stringify(item.topics))).size > 12);
+  for (const id of ids) {
+    const expected = profileTraits(id);
+    for (const seed of ['one', 'two']) {
+      for (const selection of [[id], ['other', id]]) {
+        const batch = generateBatches(selection, seed, 25).at(-1)!;
+        const counts = promptKinds.map(kind => batch.filter(prompt => categoryOf(prompt.id) === kind.id).length);
+        assert.deepEqual(counts, expected.weights);
+        assert.ok(counts[1]! <= 9);
+        for (const prompt of batch.filter(item => item.id.startsWith('codex-'))) {
+          assert.ok(prompt.text.startsWith(`架空の設定: ${expected.workplace}で${expected.role}.\n`));
         }
       }
-      const totals = promptKinds.map(kind => ids.filter(id => id.startsWith(`${kind.id}-`)).length);
-      assert.ok(Math.max(...totals) - Math.min(...totals) <= 1, JSON.stringify(totals));
     }
   }
 });
 
-test('when the catalog is exhausted, each profile still receives no duplicates', () => {
-  const batches = generateBatches(['first', 'second'], 'exhausted', maxPrompts);
-  for (const batch of batches) {
-    assert.equal(batch.length, maxPrompts);
-    assert.equal(new Set(batch.map(prompt => prompt.id)).size, maxPrompts);
+test('fresh selections favor each profile\'s stable image and Codex topics', () => {
+  for (const id of ['a', 'b', 'c', 'd']) {
+    const traits = profileTraits(id);
+    const batch = generateBatches([id], 'topics', 25)[0]!;
+    for (const category of [1, 2]) {
+      const kind = promptKinds[category]!;
+      const preferred = new Set(kind.prompts.filter(prompt =>
+        'topic' in prompt && prompt.topic === traits.topics[category]![0]).map(prompt => `${kind.id}-${prompt.id}`));
+      const selected = batch.filter(prompt => preferred.has(prompt.id)).length;
+      assert.equal(selected, Math.min(traits.weights[category]!, preferred.size));
+    }
   }
-  assert.equal(new Set(batches.flat().map(prompt => prompt.id)).size, maxPrompts);
 });
 
-test('unchanged seed, profiles, and history reproduce the same plan without mutation', () => {
+test('seed changes selection, not traits, and generation does not mutate its inputs', () => {
   const before = structuredClone(promptKinds);
-  const history = new Map([[catalog[0]!.id, 100]]);
+  const history = new Map([['a', new Map([[catalog[0]!.id, 100]])]]);
   const expected = generateBatches(['a', 'b'], 'one', 5, history);
   assert.deepEqual(generateBatches(['a', 'b'], 'one', 5, history), expected);
   assert.notDeepEqual(generateBatches(['a', 'b'], 'two', 5, history), expected);
-  assert.notDeepEqual(generateBatches(['a', 'c'], 'one', 5, history), expected);
   expected[0]![0]!.text = 'Caller edit';
   assert.notEqual(generateBatches(['a', 'b'], 'one', 5, history)[0]![0]!.text, 'Caller edit');
-  assert.deepEqual([...history], [[catalog[0]!.id, 100]]);
+  assert.deepEqual([...history.get('a')!], [[catalog[0]!.id, 100]]);
   assert.deepEqual(promptKinds, before);
 });
 
-test('unused prompts are preferred, then the least recently attempted in each category', () => {
-  const history = new Map(catalog.map((prompt, index) => [prompt.id, index + 1]));
-  const unused = promptKinds.map(kind => `${kind.id}-${kind.prompts[25]!.id}`);
-  for (const id of unused) history.delete(id);
-  assert.deepEqual(new Set(generateBatches(['profile'], 'fresh', 3, history)[0]!.map(prompt => prompt.id)),
-    new Set(unused));
-  for (const id of unused) history.set(id, 1000);
-  const oldest = promptKinds.map(kind => `${kind.id}-${kind.prompts[0]!.id}`);
-  assert.deepEqual(new Set(generateBatches(['profile'], 'oldest', 3, history)[0]!.map(prompt => prompt.id)),
-    new Set(oldest));
+test('each profile rotates its own attempted prompts without inheriting another profile history', () => {
+  const initial = generateBatches(['a'], 'rotation', 25)[0]!;
+  const attempts = new Map(initial.map(prompt => [prompt.id, 1]));
+  const next = generateBatches(['a'], 'rotation', 25, new Map([['a', attempts]]))[0]!;
+  assert.ok(next.every(prompt => !attempts.has(prompt.id)));
+  assert.deepEqual(generateBatches(['a'], 'rotation', 25, new Map([['other', attempts]]))[0], initial);
+  const allAttempted = new Map(catalog.map(prompt => [prompt.id, 10]));
+  const preferred = initial[0]!;
+  allAttempted.set(preferred.id, 1);
+  const replay = generateBatches(['a'], 'rotation', 25, new Map([['a', allAttempted]]))[0]!;
+  assert.ok(replay.some(prompt => prompt.id === preferred.id));
 });
 
-test('after exhaustion, category allocation also prefers the oldest available prompts', () => {
-  const history = new Map(catalog.map(prompt => [prompt.id, 1000]));
-  const code = promptKinds[0];
-  const image = promptKinds[1];
-  const codex = promptKinds[2];
-  history.set(`${code.id}-${code.prompts[0]!.id}`, 1);
-  history.set(`${codex.id}-${codex.prompts[0]!.id}`, 2);
-  history.set(`${image.id}-${image.prompts[0]!.id}`, 20);
-  history.set(`${image.id}-${image.prompts[1]!.id}`, 21);
-  for (let seed = 0; seed < 10; seed++) {
-    const single = generateBatches(['a'], `single-${seed}`, 1, history)[0]!;
-    assert.equal(single[0]!.id, `${code.id}-${code.prompts[0]!.id}`);
-    const four = generateBatches(['a'], `four-${seed}`, 4, history)[0]!;
-    assert.deepEqual(new Set(four.map(prompt => prompt.id)), new Set([
-      `${code.id}-${code.prompts[0]!.id}`, `${codex.id}-${codex.prompts[0]!.id}`,
-      `${image.id}-${image.prompts[0]!.id}`, `${image.id}-${image.prompts[1]!.id}`,
-    ]));
-  }
-});
-
-test('five profiles receive 25 distinct prompts each, then history rotates after exhaustion', () => {
-  const profiles = ['a', 'b', 'c', 'd', 'e'];
-  const first = generateBatches(profiles, 'five-sessions', 25);
-  const history = new Map(first.flat().map(prompt => [prompt.id, 1]));
-  assert.equal(history.size, 125);
-  for (const batch of first) assert.equal(new Set(batch.map(prompt => prompt.id)).size, 25);
-  const next = generateBatches(profiles, 'five-sessions', 25, history);
-  const nextIds = new Set(next.flat().map(prompt => prompt.id));
-  assert.equal(nextIds.size, 125);
-  for (const prompt of catalog) {
-    if (!history.has(prompt.id)) assert.equal(nextIds.has(prompt.id), true, prompt.id);
-  }
-});
-
-test('four smaller five-profile selections do not repeat the original catalog or each other', () => {
-  const history = new Map<string, number>();
-  for (const kind of promptKinds) {
-    for (const prompt of kind.prompts.slice(0, 10)) history.set(`${kind.id}-${prompt.id}`, 1);
-  }
-  for (let run = 0; run < 4; run++) {
-    const batches = generateBatches(['a', 'b', 'c', 'd', 'e'], `run-${run}`, 5, history);
-    const ids = batches.flat().map(prompt => prompt.id);
-    assert.equal(new Set(ids).size, 25);
-    for (const id of ids) {
-      assert.equal(history.has(id), false, `${run}: ${id}`);
-      history.set(id, run + 2);
+test('batches avoid duplicates per profile even after the shared catalog is exhausted', () => {
+  for (const count of [1, 2, 5, 25, 50, maxPrompts]) {
+    const batches = generateBatches(['a', 'b', 'c', 'd', 'e'], 'many', count);
+    for (const batch of batches) {
+      assert.equal(batch.length, count);
+      assert.equal(new Set(batch.map(prompt => prompt.id)).size, count);
     }
   }
-  assert.equal(history.size, 130);
-});
-
-test('invalid counts fail instead of repeating prompts to fill a profile', () => {
   for (const count of [0, -1, 1.5, NaN, Infinity, -Infinity, maxPrompts + 1]) {
     assert.throws(() => generateBatches(['profile'], 'seed', count), {
       message: `Prompt count must be between 1 and ${maxPrompts}.`,

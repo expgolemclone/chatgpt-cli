@@ -97,7 +97,7 @@ test('the standalone CLI discovers the default collection and validates each com
     mkdirSync(join(root, 'unmarked'));
     createProfile(join(root, 'archive'));
     const names = profiles.map(profile => profile.name);
-    const ids = profiles.map(profile => profile.path.toLowerCase());
+    const ids = profiles.map(profile => profile.id);
     await t.test('preview uses owned profiles and supports an exact case-insensitive name', () => {
       assert.equal(run('profiles').stdout.trimEnd(), names.join('\n'));
       const result = run('send', '--dry-run', '--seed', 'test-seed');
@@ -125,7 +125,7 @@ test('the standalone CLI discovers the default collection and validates each com
       const attempted = generateBatches(ids, 'history', 25)[0]![0]!.id;
       const time = new Date().toISOString();
       const contents = [
-        JSON.stringify({ event: 'sending', time, promptId: attempted }),
+        JSON.stringify({ event: 'sending', time, promptId: attempted, profile: profiles[0]!.name, profileId: profiles[0]!.id }),
         JSON.stringify({ event: 'profile-failed', time }),
       ].join('\n') + '\n';
       mkdirSync(logs);
@@ -135,7 +135,7 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.equal(result.status, 0, result.stderr);
       const batches: Prompt[][][] = JSON.parse(result.stdout).profiles.map((profile: { sessions: Prompt[][] }) => profile.sessions);
       assert.deepEqual(batches.map(sessions => sessions.flat()),
-        generateBatches(ids, 'history', 25, new Map([[attempted, Date.parse(time)]])));
+        generateBatches(ids, 'history', 25, new Map([[ids[0]!, new Map([[attempted, Date.parse(time)]])]])));
       assert.equal(new Set(batches.flat(2).map(prompt => prompt.id)).size, 50);
       const preload = join(temporary, 'stop-before-edge.mjs');
       writeFileSync(preload, `

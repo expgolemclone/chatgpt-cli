@@ -2,16 +2,18 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { isKnownNonFree, readSendHistory, recordProfilePlan } from '../src/storage/history.ts';
+import { isKnownNonFree, promptHistoryFor, readSendHistory, recordProfilePlan } from '../src/storage/history.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 
-const line = (event: string, time: string, promptId?: string) => JSON.stringify({ event, time, promptId });
+const fixtureProfile = { name: 'fixture@example.test', id: 'a'.repeat(32), path: 'C:/fixture' };
+const line = (event: string, time: string, promptId?: string) =>
+  JSON.stringify({ event, time, promptId, profile: fixtureProfile.name });
 
 test('history uses latest attempted sends, including failures and uncertain outcomes', () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-prompt-history-');
   try {
     const logs = join(temporary, 'logs');
-    assert.deepEqual([...readSendHistory(logs).prompts], []);
+    assert.deepEqual([...promptHistoryFor(readSendHistory(logs), fixtureProfile)], []);
     mkdirSync(logs);
     const first = [
       line('started', '2026-01-01T00:00:00.000Z'),
@@ -29,7 +31,7 @@ test('history uses latest attempted sends, including failures and uncertain outc
     writeFileSync(join(logs, 'a.jsonl'), first);
     writeFileSync(join(logs, 'b.jsonl'), second);
     writeFileSync(join(logs, 'ignored.txt'), 'not JSON');
-    assert.deepEqual(readSendHistory(logs).prompts, new Map([
+    assert.deepEqual(promptHistoryFor(readSendHistory(logs), fixtureProfile), new Map([
       ['image-first', Date.parse('2026-01-02T00:00:01.000Z')],
       ['codex-uncertain', Date.parse('2026-01-01T00:00:03.000Z')],
     ]));
@@ -51,7 +53,7 @@ test('recent interrupted and failed sends retain attempted prompt history', () =
       JSON.stringify({ event: 'started', command: 'send', time }),
       JSON.stringify({ event: 'finished', success: false, time }),
     ].join('\n'));
-    assert.deepEqual(readSendHistory(directory).prompts, new Map([
+    assert.deepEqual(promptHistoryFor(readSendHistory(directory), fixtureProfile), new Map([
       ['failed', Date.parse(time)],
       ['interrupted', Date.parse(time)],
     ]));
@@ -103,7 +105,7 @@ test('plan history uses the latest evidence, including legacy names and stable p
     assert.equal(isKnownNonFree(history, refreshed), false, 'a later confirmed free inspection clears older evidence');
     assert.equal(isKnownNonFree(history, tied), true, 'conflicting evidence at the same instant is conservative');
     assert.equal(isKnownNonFree(history, sentLater), true, 'old sends do not prove the plan was Free');
-    assert.equal(history.prompts.get('previous-send'), Date.parse('2026-01-03T00:00:00Z'));
+    assert.equal(promptHistoryFor(history, sentLater).get('previous-send'), Date.parse('2026-01-03T00:00:00Z'));
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -121,6 +123,29 @@ test('confirmed inspection plans are recorded by identity and can refresh old sk
     await new Promise(resolve => setTimeout(resolve, 5));
     recordProfilePlan(renamed, 'free');
     assert.equal(isKnownNonFree(readSendHistory(logs), renamed), false);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('prompt history is isolated by identity and imports only matching legacy names', () => {
+  const directory = mkdtempSync('C:/dev/tmp/chatgpt-prompt-identities-');
+  const first = { name: 'renamed@example.test', id: 'a'.repeat(32), path: join(directory, 'renamed') };
+  const second = { name: 'other@example.test', id: 'b'.repeat(32), path: join(directory, 'other') };
+  const event = (fields: Record<string, unknown>) => JSON.stringify({ event: 'sending', time: '2026-01-01T00:00:00Z', ...fields });
+  try {
+    writeFileSync(join(directory, 'history.jsonl'), [
+      event({ profile: 'old@example.test', profileId: first.id, promptId: 'first' }),
+      event({ profile: second.name, profileId: second.id, promptId: 'second' }),
+      event({ profile: 'RENAMED@example.test', promptId: 'legacy' }),
+      event({ profile: 'unknown@example.test', promptId: 'unmatched' }),
+      event({ promptId: 'unidentified' }),
+    ].join('\n'));
+    const history = readSendHistory(directory);
+    assert.deepEqual(new Set(promptHistoryFor(history, first).keys()), new Set(['first', 'legacy']));
+    assert.deepEqual(new Set(promptHistoryFor(history, second).keys()), new Set(['second']));
+    const replacement = { ...first, id: 'c'.repeat(32), name: 'different@example.test' };
+    assert.equal(promptHistoryFor(history, replacement).size, 0);
+    writeFileSync(join(directory, 'history.jsonl'), event({ profile: first.name, profileId: 'invalid', promptId: 'x' }));
+    assert.throws(() => readSendHistory(directory), /Invalid sending event/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

@@ -7,7 +7,7 @@ import { AccessBlockedError } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/edge.ts';
 import { listProfiles } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
-import { isKnownNonFree, readSendHistory } from './storage/history.ts';
+import { isKnownNonFree, promptHistoryFor, readSendHistory } from './storage/history.ts';
 
 const sessionCount = 5;
 const roundsPerSession = 5;
@@ -25,8 +25,8 @@ export async function send(root: string, profileName?: string, seed: string = ra
     const history = readSendHistory(logs);
     const skipped = selectedProfiles.filter(profile => isKnownNonFree(history, profile));
     const profiles = selectedProfiles.filter(profile => !isKnownNonFree(history, profile));
-    const promptBatches = generateBatches(profiles.map(profile => profile.path.toLowerCase()), seed,
-      sessionCount * roundsPerSession, history.prompts);
+    const promptBatches = generateBatches(profiles.map(profile => profile.id), seed,
+      sessionCount * roundsPerSession, new Map(profiles.map(profile => [profile.id, promptHistoryFor(history, profile)])));
     const batches = profiles.map((profile, index) => ({
       profile,
       sessions: Array.from({ length: sessionCount }, (_, session) =>
