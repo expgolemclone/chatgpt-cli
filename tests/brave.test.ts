@@ -40,21 +40,23 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-test('reopening a dedicated Edge profile starts with one fresh tab', async () => {
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-edge-startup-');
-  try {
-    const profile = createProfile(directory, 'edge');
-    const first = await launchProfile(profile);
+for (const browserName of ['edge', 'brave'] as const) {
+  test(`reopening a dedicated ${browserName} profile starts with one fresh tab`, async () => {
+    const directory = mkdtempSync('C:/dev/tmp/chatgpt-startup-');
     try {
-      await first.page.goto('edge://version/');
-    } finally { await first.close(); }
+      const profile = createProfile(directory, browserName);
+      const first = await launchProfile(profile);
+      try {
+        await first.page.goto('data:text/html,<title>previous tab</title>');
+      } finally { await first.close(); }
 
-    const next = await launchProfile(profile);
-    try {
-      assert.deepEqual(next.page.context().pages().map(page => page.url()), ['about:blank']);
-    } finally { await next.close(); }
-  } finally { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
-});
+      const next = await launchProfile(profile);
+      try {
+        assert.deepEqual(next.page.context().pages().map(page => page.url()), ['about:blank']);
+      } finally { await next.close(); }
+    } finally { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+  });
+}
 
 for (const [browserName, exits] of [['brave', true], ['brave', false], ['edge', true], ['chrome', true]] as [BrowserName, boolean][]) {
   test(`${browserName} routes its executable, settings, and owned process cleanup: exits=${exits}`, async t => {
@@ -78,7 +80,7 @@ for (const [browserName, exits] of [['brave', true], ['brave', false], ['edge', 
     };
     const page = {
       url: () => 'about:blank', setDefaultTimeout() {}, goto: async (target: string) => { navigations.push(target); },
-      locator: () => ({ locator: (selector: string) => controls[selector] }),
+      locator: () => ({ locator: (selector: string) => controls[selector], getAttribute: async () => '' }),
     };
     const context = {
       pages: () => [page],
@@ -124,7 +126,8 @@ for (const [browserName, exits] of [['brave', true], ['brave', false], ['edge', 
       const launched = await launchProfile(profile);
       assert.equal(launched.page, page);
       assert.deepEqual(commands, ['Browser.getWindowForTarget', 'Browser.setWindowBounds', 'Browser.getWindowBounds']);
-      assert.deepEqual(navigations, browserName === 'brave' ? ['brave://settings/shields', 'about:blank'] : []);
+      assert.deepEqual(navigations, browserName === 'brave'
+        ? ['brave://settings/onStartup', 'brave://settings/shields', 'about:blank'] : []);
       if (exits) await launched.close();
       else await assert.rejects(launched.close(), error => error instanceof Error &&
         error.message === 'Owned browser process did not exit.' && error.cause === terminationError);

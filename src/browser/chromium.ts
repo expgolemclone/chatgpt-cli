@@ -37,9 +37,13 @@ export async function openProfile(profile: Profile, url: string): Promise<void> 
   process.unref();
 }
 
-/** Apply the requested Shields settings before the profile visits any external site. */
-async function configureShields(page: Page): Promise<void> {
+/** Brave defaults to restoring the previous session even when given a URL. */
+async function configureBrave(page: Page): Promise<void> {
   page.setDefaultTimeout(10_000);
+  await page.goto('brave://settings/onStartup', { waitUntil: 'domcontentloaded' });
+  const newTab = page.locator('#onStartupRadioGroup [name="5"]');
+  if (await newTab.getAttribute('checked') === null) await newTab.click();
+
   await page.goto('brave://settings/shields', { waitUntil: 'domcontentloaded' });
   const shields = page.locator('settings-default-brave-shields-page');
   const ads = shields.locator('#adControlType');
@@ -148,7 +152,7 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
           const { bounds } = await session.send('Browser.getWindowBounds', { windowId });
           if (bounds.windowState !== 'minimized') throw new Error('Browser window could not be minimized.');
         } finally { await session.detach(); }
-        if (browsers[profile.browser].shields) await configureShields(page);
+        if (browsers[profile.browser].shields) await configureBrave(page);
         return { page, close };
       }
       await setTimeout(100);
