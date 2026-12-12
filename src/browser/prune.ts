@@ -2,16 +2,13 @@ import { lstatSync } from 'node:fs';
 import { sep } from 'node:path';
 import { inspectProfile, inspectProfiles, profileInUse } from './inspect.ts';
 import { isProfileRunning } from './processes.ts';
-import { assertDedicatedDirectory, listProfiles, removeProfile, type Profile } from './profiles.ts';
-import { defaultBrowser, type BrowserName } from './browsers.ts';
+import { listProfiles, removeProfile, type Profile } from './profiles.ts';
 
 type ConfirmDeletion = (profile: Profile) => Promise<boolean>;
 
-export async function* pruneProfiles(root: string, confirm: ConfirmDeletion, inspect = inspectProfile, browser: BrowserName = defaultBrowser) {
-  assertDedicatedDirectory(root, false);
+export async function* pruneProfiles(root: string, confirm: ConfirmDeletion, inspect = inspectProfile) {
   if (root.toLowerCase().split(sep).includes('archive')) throw new Error('Archived profiles cannot be pruned.');
-  if (!lstatSync(root, { throwIfNoEntry: false })) return;
-  const profiles = listProfiles(root, undefined, browser);
+  const profiles = listProfiles(root);
   yield* inspectProfiles(profiles, inspect, async (profile, inspection) => {
     let { status, reason } = inspection;
     let action: 'keep' | 'deleted' = 'keep';

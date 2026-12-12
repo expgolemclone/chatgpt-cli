@@ -16,14 +16,13 @@ const unknown = () => inspection(null, '不明', 'unknown', 'fixture');
 
 function fixture() {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-usage-test-');
-  const localAppData = join(temporary, 'localappdata');
-  const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
+  const root = join(temporary, 'profiles');
   const ledger = join(temporary, 'private-data', 'ledger.csv');
   mkdirSync(join(temporary, 'private-data'));
   writeFileSync(ledger, fixtureCsv);
   const profiles = [createProfile(root), createProfile(root)];
   for (const profile of profiles) writeFileSync(join(profile.path, 'cookies.txt'), 'existing browser data');
-  return { temporary, localAppData, root, ledger, profiles, dispose: () => rmSync(temporary, { recursive: true, force: true }) };
+  return { temporary, root, ledger, profiles, dispose: () => rmSync(temporary, { recursive: true, force: true }) };
 }
 
 test('standard CSV parsing preserves unrelated quoted and multiline fields and validates the email inventory', () => {
@@ -153,7 +152,7 @@ test('access rejection and cooldown stop the whole collection without retrying o
   }
 });
 
-test('sync and prune run concurrently across profiles and browsers while serializing ledger updates and same-profile access', async () => {
+test('sync and prune run concurrently across profiles while serializing ledger updates and same-profile access', async () => {
   const f = fixture();
   let resume!: () => void;
   let entered!: () => void;
@@ -166,12 +165,11 @@ test('sync and prune run concurrently across profiles and browsers while seriali
   });
   try {
     await started;
-    const edgeRoot = join(f.localAppData, 'chatgpt-cli', 'edge-profiles');
-    const edgeProfile = createProfile(edgeRoot, 'edge');
+    const third = createProfile(f.root);
 
-    const [secondSync, edgeSync, pruned, fullSync] = await Promise.all([
+    const [secondSync, thirdSync, pruned, fullSync] = await Promise.all([
       syncUsage(f.root, f.ledger, f.profiles[1]!.name, async () => inspection('second@example.test', 'plus')),
-      syncUsage(edgeRoot, f.ledger, edgeProfile.name, async () => inspection('edge@example.test', '無料'), 'edge'),
+      syncUsage(f.root, f.ledger, third.name, async () => inspection('third@example.test', '無料')),
       (async () => {
         const items = [];
         for await (const item of pruneProfiles(f.root, async () => false, async () => unknown())) items.push(item);
@@ -180,12 +178,12 @@ test('sync and prune run concurrently across profiles and browsers while seriali
       syncUsage(f.root, f.ledger, undefined, async () => unknown()),
     ]);
     assert.equal(secondSync[0]!.renamed, true);
-    assert.equal(edgeSync[0]!.renamed, true);
+    assert.equal(thirdSync[0]!.renamed, true);
     assert.ok(pruned.some(item => item.profile.id === f.profiles[0]!.id && item.reason === 'profile_in_use'));
     assert.ok(fullSync.some(item => item.profile.id === f.profiles[0]!.id && item.reason === 'profile_in_use'));
     const emails = new Map(readLedger(f.ledger).rows.filter(row => row.kind === 'email').map(row => [row.value, row.state]));
     assert.equal(emails.get('second@example.test'), 'plus');
-    assert.equal(emails.get('edge@example.test'), '無料');
+    assert.equal(emails.get('third@example.test'), '無料');
 
     const queued = syncUsage(f.root, f.ledger, f.profiles[0]!.name, async () => inspection('first@example.test', 'plus'));
     await new Promise(resolve => setTimeout(resolve, 150));

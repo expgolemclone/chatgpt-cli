@@ -1,6 +1,6 @@
 import koffi from 'koffi';
 import { isAbsolute, parse, resolve } from 'node:path';
-import { browserExecutable, type BrowserName } from './browsers.ts';
+import { edgeExecutable } from './chromium.ts';
 import type { Profile } from './profiles.ts';
 
 const kernel = koffi.load('kernel32.dll');
@@ -54,12 +54,9 @@ function commandLine(handle: number | bigint): string | undefined {
   return buffer.toString('utf16le', offset, offset + value.length);
 }
 
-// Keep each query handle open while yielding so its PID cannot be recycled by the caller.
-function* runningProfileProcesses(profiles: Profile[]) {
-  const executables = new Map<BrowserName, string>();
-  for (const profile of profiles) {
-    if (!executables.has(profile.browser)) executables.set(profile.browser, resolve(browserExecutable(profile.browser)).toLowerCase());
-  }
+export function isProfileRunning(profile: Profile): boolean {
+  const executable = resolve(edgeExecutable()).toLowerCase();
+  const directory = resolve(profile.path).toLowerCase();
   let pids = new Uint32Array(256);
   const used = [0];
   for (;;) {
@@ -75,20 +72,11 @@ function* runningProfileProcesses(profiles: Profile[]) {
       const name = Buffer.alloc(65_536);
       const length = [name.length / 2];
       if (!image(handle, 0, name, length)) continue;
-      const executable = resolve(name.toString('utf16le', 0, length[0]! * 2)).toLowerCase();
-      if (![...executables.values()].includes(executable)) continue;
+      if (resolve(name.toString('utf16le', 0, length[0]! * 2)).toLowerCase() !== executable) continue;
       const command = commandLine(handle);
-      if (command === undefined) continue;
-      const directory = profileDirectory(command);
-      const profile = profiles.find(profile => executables.get(profile.browser) === executable &&
-        resolve(profile.path).toLowerCase() === directory);
-      if (profile) yield { profile, pid };
+      if (command !== undefined && profileDirectory(command) === directory) return true;
     } finally { close(handle); }
   }
-}
-
-export function isProfileRunning(profile: Profile): boolean {
-  for (const _ of runningProfileProcesses([profile])) return true;
   return false;
 }
 

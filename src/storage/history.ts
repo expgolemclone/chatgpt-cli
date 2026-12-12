@@ -34,7 +34,7 @@ export function promptHistoryFor(history: SendHistory, profile: Profile): Map<st
   return prompts;
 }
 
-/** Account history is shared across browsers; only matching legacy email names can be attributed safely. */
+/** Account history is shared across profiles; only matching legacy email names can be attributed safely. */
 export function promptHistoryForAccount(history: SendHistory, email: string): Map<string, number> {
   const prompts = new Map(history.promptsByName.get(email.toLowerCase()) ?? []);
   for (const [id, time] of history.promptsByAccount.get(accountKey(email)) ?? []) {

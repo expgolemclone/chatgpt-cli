@@ -17,6 +17,7 @@ function fixture() {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-plus-');
   const localAppData = join(directory, 'localappdata');
   const base = join(localAppData, 'chatgpt-cli');
+  const root = join(base, 'edge-profiles');
   const trace = join(directory, 'trace.jsonl');
   const preload = join(directory, 'preload.mjs');
   const browser = `
@@ -26,7 +27,7 @@ function fixture() {
     export async function launchProfile() { throw new Error('Unexpected browser launch'); }
     export async function openProfile(profile, url) {
       assertIdentity(profile);
-      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'open', browser: profile.browser, name: profile.name, url }) + '\\n');
+      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'open', name: profile.name, url }) + '\\n');
     }
   `;
   const inspect = `
@@ -34,16 +35,15 @@ function fixture() {
     import { join } from 'node:path';
     export { inspectProfiles } from ${JSON.stringify(inspectUrl)};
     export async function observeProfile(profile) {
-      const key = profile.browser + '/' + profile.name;
-      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'inspect', browser: profile.browser, name: profile.name }) + '\\n');
-      if (process.env.CHANGE_ID === key) writeFileSync(join(profile.path, '.gpt-usage-id'), '0'.repeat(32));
-      return JSON.parse(process.env.INSPECTIONS || '{}')[key] ||
+      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'inspect', name: profile.name }) + '\\n');
+      if (process.env.CHANGE_ID === profile.name) writeFileSync(join(profile.path, '.gpt-usage-id'), '0'.repeat(32));
+      return JSON.parse(process.env.INSPECTIONS || '{}')[profile.name] ||
         { status: 'unknown', email_address: null, state: '不明', reason: 'fixture' };
     }
   `;
   const processes = `
     export function isProfileRunning(profile) {
-      return JSON.parse(process.env.IN_USE || '[]').includes(profile.browser + '/' + profile.name);
+      return JSON.parse(process.env.IN_USE || '[]').includes(profile.name);
     }
   `;
   const notify = `
@@ -78,28 +78,28 @@ export async function setTimeout(ms) {
     ['--import', pathToFileURL(preload).href, cli, 'open', 'plus', ...(notify ? ['--notify'] : [])], {
       encoding: 'utf8', timeout: 15_000, env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...settings },
     });
-  const traces = (): { event: string; browser: string; name: string; url?: string }[] => existsSync(trace)
+  const traces = (): { event: string; name: string; url?: string }[] => existsSync(trace)
     ? readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
-  return { directory, base, run, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
+  return { directory, root, logs: join(base, 'logs'), run, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
 const inspection = (state: '無料' | 'plus' | '不明', status: 'logged_in' | 'logged_out' | 'unknown' = 'logged_in', reason = 'native_profile_confirmed') =>
   ({ status, email_address: status === 'logged_in' ? 'actual@example.test' : null, state, reason });
 
-test('Plus opening checks actual plans across browsers and leaves in-use profiles alone', () => {
+test('Plus opening checks actual plans and leaves in-use profiles alone', () => {
   const f = fixture();
   try {
-    const free = createNamedProfile(join(f.base, 'brave-profiles'), 'a-free');
-    const inUse = createNamedProfile(join(f.base, 'brave-profiles'), 'b-in-use');
-    const plus = createNamedProfile(join(f.base, 'edge-profiles'), 'c-plus', 'edge');
-    const result = f.run({ IN_USE: JSON.stringify([`brave/${inUse.name}`]), INSPECTIONS: JSON.stringify({
-      [`brave/${free.name}`]: inspection('無料'), [`edge/${plus.name}`]: inspection('plus'),
+    const free = createNamedProfile(f.root, 'a-free');
+    const inUse = createNamedProfile(f.root, 'b-in-use');
+    const plus = createNamedProfile(f.root, 'c-plus');
+    const result = f.run({ IN_USE: JSON.stringify([inUse.name]), INSPECTIONS: JSON.stringify({
+      [free.name]: inspection('無料'), [plus.name]: inspection('plus'),
     }) });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.deepEqual(f.traces().filter(trace => trace.event !== 'sleep'), [
-      { event: 'inspect', browser: 'brave', name: free.name },
-      { event: 'inspect', browser: 'edge', name: plus.name },
-      { event: 'open', browser: 'edge', name: plus.name, url: 'https://chatgpt.com/' },
+      { event: 'inspect', name: free.name },
+      { event: 'inspect', name: plus.name },
+      { event: 'open', name: plus.name, url: 'https://chatgpt.com/' },
     ]);
     assert.ok(existsSync(inUse.path));
   } finally { f.dispose(); }
@@ -109,13 +109,13 @@ test('Plus opening skips locked profiles without pacing and prioritizes previous
   const f = fixture();
   let releaseBusy: (() => Promise<void>) | undefined;
   try {
-    const free = createNamedProfile(join(f.base, 'brave-profiles'), 'a-free');
-    const recycled = createNamedProfile(join(f.base, 'brave-profiles'), '未ログイン-002');
-    const locked = createNamedProfile(join(f.base, 'edge-profiles'), 'b-locked', 'edge');
-    const downgraded = createNamedProfile(join(f.base, 'edge-profiles'), 'c-downgraded', 'edge');
-    const plus = createNamedProfile(join(f.base, 'edge-profiles'), 'd-plus', 'edge');
-    mkdirSync(join(f.base, 'logs'), { recursive: true });
-    writeFileSync(join(f.base, 'logs', 'history.jsonl'), [
+    const free = createNamedProfile(f.root, 'a-free');
+    const recycled = createNamedProfile(f.root, '未ログイン-002');
+    const locked = createNamedProfile(f.root, 'b-locked');
+    const downgraded = createNamedProfile(f.root, 'c-downgraded');
+    const plus = createNamedProfile(f.root, 'd-plus');
+    mkdirSync(f.logs, { recursive: true });
+    writeFileSync(join(f.logs, 'history.jsonl'), [
       JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped', profile: recycled.name, reason: 'non-free-account' }),
       JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'sending', profile: free.name, profileId: free.id, promptId: 'p1' }),
       JSON.stringify({ time: '2026-01-01T00:00:01Z', event: 'profile-skipped', profile: locked.name, profileId: locked.id, reason: 'non-free-account' }),
@@ -124,27 +124,27 @@ test('Plus opening skips locked profiles without pacing and prioritizes previous
     ].join('\n') + '\n');
     releaseBusy = await acquirePathLock(locked.path);
     const result = f.run({ INSPECTIONS: JSON.stringify({
-      [`brave/${free.name}`]: inspection('無料'),
-      [`edge/${downgraded.name}`]: inspection('無料'),
-      [`edge/${plus.name}`]: inspection('plus'),
+      [free.name]: inspection('無料'),
+      [downgraded.name]: inspection('無料'),
+      [plus.name]: inspection('plus'),
     }) });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.deepEqual(f.traces().filter(trace => trace.event !== 'sleep'), [
-      { event: 'inspect', browser: 'edge', name: downgraded.name },
-      { event: 'inspect', browser: 'edge', name: plus.name },
-      { event: 'open', browser: 'edge', name: plus.name, url: 'https://chatgpt.com/' },
+      { event: 'inspect', name: downgraded.name },
+      { event: 'inspect', name: plus.name },
+      { event: 'open', name: plus.name, url: 'https://chatgpt.com/' },
     ]);
     assert.equal(f.traces().filter(trace => trace.event === 'sleep').length, 1);
 
     rmSync(join(f.directory, 'trace.jsonl'));
-    const immediate = f.run({ IN_USE: JSON.stringify([`edge/${downgraded.name}`]), INSPECTIONS: JSON.stringify({
-      [`edge/${plus.name}`]: inspection('plus'),
+    const immediate = f.run({ IN_USE: JSON.stringify([downgraded.name]), INSPECTIONS: JSON.stringify({
+      [plus.name]: inspection('plus'),
     }) });
     assert.equal(immediate.status, 0, immediate.stdout + immediate.stderr);
     assert.equal(f.traces().some(trace => trace.event === 'sleep'), false);
     assert.deepEqual(f.traces(), [
-      { event: 'inspect', browser: 'edge', name: plus.name },
-      { event: 'open', browser: 'edge', name: plus.name, url: 'https://chatgpt.com/' },
+      { event: 'inspect', name: plus.name },
+      { event: 'open', name: plus.name, url: 'https://chatgpt.com/' },
     ]);
   } finally {
     await releaseBusy?.();
@@ -155,9 +155,9 @@ test('Plus opening skips locked profiles without pacing and prioritizes previous
 test('Plus opening skips a profile concurrently removed before inspection', () => {
   const f = fixture();
   try {
-    const first = createNamedProfile(join(f.base, 'brave-profiles'), 'a-first');
-    const vanished = createNamedProfile(join(f.base, 'brave-profiles'), 'b-vanished');
-    const plus = createNamedProfile(join(f.base, 'edge-profiles'), 'c-plus', 'edge');
+    const first = createNamedProfile(f.root, 'a-first');
+    const vanished = createNamedProfile(f.root, 'b-vanished');
+    const plus = createNamedProfile(f.root, 'c-plus');
     const removePreload = join(f.directory, 'remove-preload.mjs');
     const removeInspectSource = `
       import { rmSync } from 'node:fs';
@@ -196,7 +196,7 @@ test('Plus opening skips a profile concurrently removed before inspection', () =
       env: { ...process.env, LOCALAPPDATA: join(f.directory, 'localappdata'), TRACE: join(f.directory, 'trace.jsonl') },
     });
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, new RegExp(`Opened edge/${plus.name}`));
+    assert.match(result.stdout, new RegExp(`Opened ${plus.name}`));
     assert.equal(existsSync(vanished.path), false);
     assert.equal(existsSync(first.path), true);
   } finally { f.dispose(); }
@@ -215,19 +215,19 @@ test('a hidden shortcut receives a visible error when no Plus profile can be ope
 test('unknown, in-use, blocked, or changed profiles cannot be opened as Plus', () => {
   const f = fixture();
   try {
-    const first = createNamedProfile(join(f.base, 'brave-profiles'), 'a-unknown');
-    const second = createNamedProfile(join(f.base, 'edge-profiles'), 'b-in-use', 'edge');
-    const unknown = f.run({ IN_USE: JSON.stringify([`edge/${second.name}`]) });
+    const first = createNamedProfile(f.root, 'a-unknown');
+    const second = createNamedProfile(f.root, 'b-in-use');
+    const unknown = f.run({ IN_USE: JSON.stringify([second.name]) });
     assert.equal(unknown.status, 1);
     assert.match(unknown.stderr, /No currently signed-in personal Plus.*Close dedicated browser/);
     assert.equal(f.traces().some(trace => trace.event === 'open'), false);
     rmSync(join(f.directory, 'trace.jsonl'));
-    const blocked = f.run({ INSPECTIONS: JSON.stringify({ [`brave/${first.name}`]: inspection('plus', 'logged_in', 'profile:access_blocked') }) });
+    const blocked = f.run({ INSPECTIONS: JSON.stringify({ [first.name]: inspection('plus', 'logged_in', 'profile:access_blocked') }) });
     assert.equal(blocked.status, 1);
     assert.match(blocked.stderr, /Access rejected/);
     assert.deepEqual(f.traces().map(trace => trace.name), [first.name]);
     rmSync(join(f.directory, 'trace.jsonl'));
-    const changed = f.run({ CHANGE_ID: `brave/${first.name}`, INSPECTIONS: JSON.stringify({ [`brave/${first.name}`]: inspection('plus') }) });
+    const changed = f.run({ CHANGE_ID: first.name, INSPECTIONS: JSON.stringify({ [first.name]: inspection('plus') }) });
     assert.equal(changed.status, 1);
     assert.match(changed.stderr, /Profile identity changed/);
     assert.equal(f.traces().some(trace => trace.event === 'open'), false);

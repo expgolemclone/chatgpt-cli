@@ -5,16 +5,15 @@ import { inspectProfile, inspectProfiles, type Inspection } from '../browser/ins
 import { assertDedicatedDirectory, assertIdentity, listProfiles, type Profile } from '../browser/profiles.ts';
 import { waitForPathLock } from '../storage/lock.ts';
 import { readLedger, resolveLedgerPath, writeLedger } from './ledger.ts';
-import { defaultBrowser, type BrowserName } from '../browser/browsers.ts';
 
 export interface SyncResult extends Inspection { profile: Profile; updated: boolean; renamed: boolean }
 
 export async function syncUsage(root: string, ledgerPath: string, profileName?: string,
-  inspect: (profile: Profile) => Promise<Inspection> = inspectProfile, browser: BrowserName = defaultBrowser): Promise<SyncResult[]> {
+  inspect: (profile: Profile) => Promise<Inspection> = inspectProfile): Promise<SyncResult[]> {
   assertDedicatedDirectory(root, true);
   const ledgerFile = resolveLedgerPath(root, ledgerPath);
   readLedger(ledgerFile);
-  const profiles = listProfiles(root, profileName, browser);
+  const profiles = listProfiles(root, profileName);
   const updates = inspectProfiles(profiles, inspect, async (profile, inspection) => {
     const result: SyncResult = { ...inspection, profile, updated: false, renamed: false };
     if (inspection.status !== 'logged_in') return result;

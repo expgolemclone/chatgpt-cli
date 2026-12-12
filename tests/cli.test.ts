@@ -11,10 +11,10 @@ import { createNamedProfile } from './fixtures/profiles.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 
-test('the standalone CLI discovers the default collection and validates each command before side effects', async t => {
+test('the standalone CLI discovers dedicated Edge profiles and validates each command before side effects', async t => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-cli-test-');
   const localAppData = join(temporary, 'localappdata');
-  const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
+  const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
   const env = { ...process.env, LOCALAPPDATA: localAppData, PATH: dirname(process.execPath) };
   const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
@@ -36,6 +36,7 @@ test('the standalone CLI discovers the default collection and validates each com
     });
 
     const profiles = [createNamedProfile(root, 'free one'), createNamedProfile(root, 'free-two')];
+    createProfile(join(localAppData, 'chatgpt-cli', 'unrelated'));
     mkdirSync(join(root, 'unmarked'));
     createProfile(join(root, 'archive'));
     const names = profiles.map(profile => profile.name);
@@ -48,7 +49,7 @@ test('the standalone CLI discovers the default collection and validates each com
       assert.deepEqual(JSON.parse(result.stdout), {
         seed: 'test-seed',
         profiles: names.map((name, index) => ({
-          browser: 'brave', name,
+          name,
           sessions: Array.from({ length: 5 }, (_, session) => prompts[index]!.slice(session * 5, (session + 1) * 5)),
         })),
         accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts',
@@ -84,59 +85,7 @@ test('the standalone CLI discovers the default collection and validates each com
       rmSync(logs, { recursive: true });
     });
 
-    await t.test('browser selection isolates collections and preview includes all browsers', () => {
-      const edge = createNamedProfile(join(localAppData, 'chatgpt-cli', 'edge-profiles'), 'edge-user', 'edge');
-      const chrome = createNamedProfile(join(localAppData, 'chatgpt-cli', 'chrome-profiles'), 'chrome-user', 'chrome');
-      const trace = join(temporary, 'open-trace.jsonl');
-      const preload = join(temporary, 'open-fixture.mjs');
-      writeFileSync(preload, `
-        import { registerHooks } from 'node:module';
-        registerHooks({
-          resolve(specifier, context, next) {
-            if (specifier === './browser/chromium.ts') return { url: 'fixture:browser', shortCircuit: true };
-            return next(specifier, context);
-          },
-          load(url, context, next) {
-            if (url === 'fixture:browser') return { format: 'module', shortCircuit: true, source: ${JSON.stringify(`
-              import { appendFileSync } from 'node:fs';
-              export async function assertStandardUser() {}
-              export async function openProfile(profile, url) {
-                appendFileSync(process.env.OPEN_TRACE, JSON.stringify({ browser: profile.browser, name: profile.name, url }) + '\\n');
-              }
-            `)} };
-            return next(url, context);
-          },
-        });
-      `);
-      const runOpen = (...args: string[]) => spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, cli, ...args],
-        { encoding: 'utf8', timeout: 10_000, env: { ...env, OPEN_TRACE: trace } });
-      const opened = runOpen('open');
-      assert.equal(opened.status, 0, opened.stderr);
-      const calls = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      assert.deepEqual(calls.map((call: { browser: string }) => call.browser), ['brave', 'brave', 'edge', 'chrome']);
-      assert.ok(calls.every((call: { url: string }) => call.url === 'https://chatgpt.com/#settings/Usage'));
-      rmSync(trace);
-      const single = runOpen('open', '--profile', 'EDGE-USER');
-      assert.equal(single.status, 0, single.stderr);
-      assert.deepEqual(JSON.parse(readFileSync(trace, 'utf8').trim()),
-        { browser: 'edge', name: 'edge-user', url: 'https://chatgpt.com/#settings/Usage' });
-      for (const args of [['open', '--browser', 'edge'], ['open', 'plus', 'ledger.csv', '--browser', 'edge']]) {
-        assert.equal(runOpen(...args).status, 1);
-      }
-      assert.equal(run('profiles', '--browser', 'edge').stdout.trim(), edge.name);
-      assert.equal(run('profiles', '--browser', 'chrome').stdout.trim(), chrome.name);
-      const invalid = run('profiles', '--browser', 'unknown');
-      assert.equal(invalid.status, 1);
-      assert.match(invalid.stderr, /Unknown browser/);
-      const preview = run('send', '--dry-run', '--seed', 'test-seed');
-      assert.equal(preview.status, 0, preview.stderr);
-      assert.deepEqual(JSON.parse(preview.stdout).profiles.map((profile: { browser: string }) => profile.browser),
-        ['brave', 'brave', 'edge', 'chrome']);
-      rmSync(edge.path, { recursive: true });
-      rmSync(chrome.path, { recursive: true });
-    });
-
-    await t.test('elevated live commands stop before touching Brave, profiles, logs, or the ledger', () => {
+    await t.test('elevated live commands stop before touching Edge, profiles, logs, or the ledger', () => {
       const elevated = join(temporary, 'elevated.mjs');
       writeFileSync(elevated, [
         'import koffi from ' + JSON.stringify(import.meta.resolve('koffi')) + ';',
@@ -173,10 +122,7 @@ test('dedicated directories reject normal browser data, files, and links', () =>
   try {
     const local = process.env.LOCALAPPDATA!;
     const normalEdge = join(local, 'Microsoft', 'Edge', 'User Data');
-    const normalBrave = join(local, 'BraveSoftware', 'Brave-Browser', 'User Data');
-    const normalChrome = join(local, 'Google', 'Chrome', 'User Data');
-    for (const path of [local, normalEdge, join(normalEdge, 'Default'), normalBrave, join(normalBrave, 'Default'),
-      normalChrome, join(normalChrome, 'Default'), 'relative']) {
+    for (const path of [local, normalEdge, join(normalEdge, 'Default'), join(local, 'chatgpt-cli', 'logs'), 'relative']) {
       assert.throws(() => assertDedicatedDirectory(path, false));
     }
     const file = join(temporary, 'file');
@@ -195,7 +141,7 @@ test('dedicated directories reject normal browser data, files, and links', () =>
 test('parallel login, open, profiles check, and image commands coordinate per profile without global blocking', async () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-cli-parallel-');
   const localAppData = join(temporary, 'localappdata');
-  const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
+  const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const trace = join(temporary, 'trace.jsonl');
   const preload = join(temporary, 'preload.mjs');
   const imageUrl = new URL('../src/image.ts', import.meta.url).href;
@@ -210,7 +156,7 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     import { appendFileSync } from 'node:fs';
     export async function assertStandardUser() {}
     export async function openProfile(profile, url) {
-      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'open', browser: profile.browser, name: profile.name, url }) + '\\n');
+      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'open', name: profile.name, url }) + '\\n');
     }
     export async function launchProfile(profile) {
       appendFileSync(process.env.TRACE, JSON.stringify({ event: 'launch', name: profile.name }) + '\\n');
@@ -279,7 +225,8 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     const [login1, login2] = await Promise.all([start(['login']).done, start(['login']).done]);
     assert.equal(login1.status, 0, login1.stderr);
     assert.equal(login2.status, 0, login2.stderr);
-    assert.deepEqual(listProfiles(root).map(profile => profile.name), ['未ログイン-001', '未ログイン-002']);
+    const logins = listProfiles(root).map(profile => profile.name);
+    assert.deepEqual(logins, ['未ログイン-001', '未ログイン-002']);
 
     const plusA = createNamedProfile(root, 'plus-a');
     const plusB = createNamedProfile(root, 'plus-b');
@@ -316,7 +263,7 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     const crossProfile = await start(['image', brief, outA, '--profile', plusB.name], { IMAGE_OUT: outA }).done;
 
     const checkRunning = start(['profiles', 'check', '--profile', plusA.name], { IN_USE: JSON.stringify([plusA.name]) });
-    const openQueued = start(['open', '--profile', busy.name]);
+    const openQueued = start(['open', '--profile', busy.name.toUpperCase()]);
 
     rmSync(holdA);
     await releaseLocked();
@@ -333,11 +280,12 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     assert.equal(resDup.status, 1);
     assert.match(resDup.stderr, /Not sent: Choose a new writable \.png output path/);
     assert.equal(resOpenQueued.status, 0, resOpenQueued.stderr);
-    assert.match(resOpenQueued.stdout, /Opened brave\/busy/);
     assert.equal(resCheckRunning.status, 0, resCheckRunning.stderr);
     assert.match(resCheckRunning.stdout, /profile_in_use/);
 
     const events = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const usage = events.filter(event => event.event === 'open' && event.url === 'https://chatgpt.com/#settings/Usage');
+    assert.deepEqual(usage.map(event => event.name), [...logins, busy.name]);
     const endA = events.findIndex(event => event.event === 'image-end' && event.out === outA);
     const startA2 = events.findIndex(event => event.event === 'image-start' && event.out === outA2);
     assert.ok(endA !== -1 && startA2 > endA, 'same-profile image commands must run serially');

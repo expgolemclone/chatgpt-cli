@@ -1,16 +1,13 @@
 #!/usr/bin/env node
 import { lstatSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs, type ParseArgsOptionDescriptor } from 'node:util';
 import { assertStandardUser, openProfile } from './browser/chromium.ts';
 import type { Inspection } from './browser/inspect.ts';
-import { createProfile, listAllProfiles, listProfiles, profileRoot, type Profile } from './browser/profiles.ts';
-import { browsers, defaultBrowser, type BrowserName } from './browser/browsers.ts';
+import { createProfile, listProfiles, profileRoot, type Profile } from './browser/profiles.ts';
 
 const flags = {
   profile: { type: 'string', metavar: 'NAME', description: 'Use one name from chatgpt-cli profiles.' },
-  browser: { type: 'string', metavar: 'BROWSER', description: `Use brave, edge, or chrome. Default: ${defaultBrowser}.` },
   'dry-run': { type: 'boolean', description: 'Preview profiles and prompts without opening browsers or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview while profiles and send history are unchanged.' },
   reference: { type: 'string', multiple: true, metavar: 'IMAGE', description: 'Attach a local PNG, JPEG, or WebP. Repeat for more images.' },
@@ -30,7 +27,7 @@ interface Command {
   requireProfile?: boolean;
   subcommands?: Record<string, Command>;
   notes?: string;
-  run: (root: string, values: Values, args: string[], browser: BrowserName) => void | Promise<void>;
+  run: (root: string, values: Values, args: string[]) => void | Promise<void>;
 }
 
 const noProfiles = 'No dedicated profiles. Run chatgpt-cli login to create one.';
@@ -50,7 +47,7 @@ async function confirmDeletion(profile: Profile): Promise<boolean> {
   const timeout = setTimeout(() => cancel.abort(), 60_000);
   try {
     const answer = await terminal.question(
-      `Signed out ${profile.name}. Delete the entire ${browsers[profile.browser].name} profile? Type delete within 60 seconds to confirm: `,
+      `Signed out ${profile.name}. Delete the entire Edge profile? Type delete within 60 seconds to confirm: `,
       { signal: cancel.signal });
     return answer.trim() === 'delete';
   } catch (error) {
@@ -65,10 +62,10 @@ async function confirmDeletion(profile: Profile): Promise<boolean> {
 
 const commands: Record<string, Command> = {
   login: {
-    description: 'Create one profile and open its browser for manual sign-in.',
+    description: 'Create a dedicated Edge profile for manual sign-in.',
     options: { profile: flags.profile },
     notes: 'Use --profile to reopen an existing profile instead of creating a new one.',
-    async run(root, { profile: name }, _args, browser) {
+    async run(root, { profile: name }) {
       await assertStandardUser();
       const { tryAcquirePathLock, waitForPathLock } = await import('./storage/lock.ts');
       let profile: Profile;
@@ -76,14 +73,14 @@ const commands: Record<string, Command> = {
       if (name === undefined) {
         const releaseRoot = await waitForPathLock(root);
         try {
-          profile = createProfile(root, browser);
+          profile = createProfile(root);
           releaseProfile = await tryAcquirePathLock(profile.path);
         } finally {
           await releaseRoot();
         }
         releaseProfile ??= await waitForPathLock(profile.path);
       } else {
-        profile = listProfiles(root, name, browser)[0]!;
+        profile = listProfiles(root, name)[0]!;
         releaseProfile = await waitForPathLock(profile.path);
       }
       try {
@@ -91,14 +88,14 @@ const commands: Record<string, Command> = {
       } finally {
         await releaseProfile();
       }
-      console.log(`Opened ${profile.name}. Sign in to ChatGPT in ${browsers[browser].name}.`);
+      console.log(`Opened ${profile.name}. Sign in to ChatGPT in Edge.`);
     },
   },
   open: {
-    description: 'Open all browser profiles at ChatGPT Usage, or open one Plus profile.',
+    description: 'Open dedicated Edge profiles at ChatGPT Usage, or open one Plus profile.',
     options: { profile: flags.profile },
     async run(root, { profile: name }) {
-      const profiles = listAllProfiles(dirname(root), name);
+      const profiles = listProfiles(root, name);
       if (!profiles.length) console.log(noProfiles);
       const { tryAcquirePathLock, waitForPathLock } = await import('./storage/lock.ts');
       for (const profile of profiles) {
@@ -106,13 +103,13 @@ const commands: Record<string, Command> = {
           ? await tryAcquirePathLock(profile.path)
           : await waitForPathLock(profile.path);
         if (!release) {
-          console.error(`${profile.browser}/${profile.name}: skipped because another chatgpt-cli command is using this profile.`);
+          console.error(`${profile.name}: skipped because another chatgpt-cli command is using this profile.`);
           continue;
         }
         try {
           if (name === undefined && !lstatSync(profile.path, { throwIfNoEntry: false })) continue;
           await openProfile(profile, 'https://chatgpt.com/#settings/Usage');
-          console.log(`Opened ${profile.browser}/${profile.name}.`);
+          console.log(`Opened ${profile.name}.`);
         } finally {
           await release();
         }
@@ -122,21 +119,21 @@ const commands: Record<string, Command> = {
       plus: {
         description: 'Open one profile after confirming its current personal Plus plan.',
         options: { notify: flags.notify },
-        notes: 'Checks closed profiles across all browsers. Existing browser windows are not closed.',
+        notes: 'Checks closed Edge profiles. Existing browser windows are not closed.',
         async run(root) {
           await assertStandardUser();
           const { openPlusProfile } = await import('./browser/plus.ts');
-          const profile = await openPlusProfile(dirname(root));
-          console.log(`Opened ${profile.browser}/${profile.name}.`);
+          const profile = await openPlusProfile(root);
+          console.log(`Opened ${profile.name}.`);
         },
       },
     },
   },
   profiles: {
     description: 'List profile names, or check, sync, or prune them.',
-    notes: 'Only marked profiles in the selected dedicated browser collection are used.',
-    run(root, _values, _args, browser) {
-      const profiles = listProfiles(root, undefined, browser);
+    notes: 'Only marked profiles in the dedicated Edge collection are used.',
+    run(root) {
+      const profiles = listProfiles(root);
       console.log(profiles.length ? profiles.map(profile => profile.name).join('\n') : noProfiles);
     },
     subcommands: {
@@ -145,9 +142,9 @@ const commands: Record<string, Command> = {
         options: { profile: flags.profile },
         requireProfile: true,
         notes: 'Use a non-elevated terminal and close the dedicated browser profile first. The displayed plan is personal; send checks all workspaces.',
-        async run(root, { profile: name }, _args, browser) {
+        async run(root, { profile: name }) {
           await assertStandardUser();
-          const profile = listProfiles(root, name, browser)[0]!;
+          const profile = listProfiles(root, name)[0]!;
           const { waitForPathLock } = await import('./storage/lock.ts');
           const { isProfileRunning } = await import('./browser/processes.ts');
           const { inspectProfile, profileInUse } = await import('./browser/inspect.ts');
@@ -165,10 +162,10 @@ const commands: Record<string, Command> = {
         args: ['ACCOUNTS.csv'],
         options: { profile: flags.profile },
         notes: 'Use an existing CSV with kind,value,state columns and a non-elevated terminal. Close the selected browser profiles first.',
-        async run(root, { profile: name }, [ledger], browser) {
+        async run(root, { profile: name }, [ledger]) {
           await assertStandardUser();
           const { syncUsage } = await import('./usage/sync.ts');
-          const results = await syncUsage(root, ledger!, name, undefined, browser);
+          const results = await syncUsage(root, ledger!, name);
           if (!results.length) console.log(noProfiles);
           for (const result of results) {
             const updates = [result.updated && 'Ledger updated.', result.renamed && 'Profile renamed.'].filter(Boolean);
@@ -179,13 +176,13 @@ const commands: Record<string, Command> = {
       prune: {
         description: 'Check profiles and ask before deleting each signed-out profile.',
         notes: 'Use a non-elevated interactive terminal and close dedicated browser windows. Each profile is checked once; confirming deletion does not contact ChatGPT again.',
-        async run(root, _values, _args, browser) {
+        async run(root) {
           await assertStandardUser();
           if (!process.stdin.isTTY || !process.stdout.isTTY) {
             throw new Error('Prune requires an interactive terminal for per-profile confirmation.');
           }
           const { pruneProfiles } = await import('./browser/prune.ts');
-          for await (const { profile, status, action, reason } of pruneProfiles(root, confirmDeletion, undefined, browser)) {
+          for await (const { profile, status, action, reason } of pruneProfiles(root, confirmDeletion)) {
             const label = action === 'deleted' ? 'Deleted' : 'Kept';
             const state = status === 'logged_in' ? 'signed in' : status === 'logged_out' ? 'signed out' : 'unknown';
             console.log(`${label} ${profile.name} (${state}: ${reason}).`);
@@ -198,7 +195,7 @@ const commands: Record<string, Command> = {
     description: 'Send scheduled prompt batches to signed-in Free profiles.',
     options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed },
     notes: [
-      'Start with --dry-run. A live send visits all browsers; close dedicated profile windows before sending.',
+      'Start with --dry-run. Close dedicated Edge profile windows before sending.',
       'It visits Free profiles in 5 loops, with 5 rounds per visit and at least 30 seconds (plus jitter) between profile visits and submissions.',
       'Confirmed signed-out profiles are deleted, including their browser data. In-use and uncertain profiles are kept.',
       'Non-free profiles are checked for sign-in but never sent messages. Any paid workspace makes a profile non-free for send.',
@@ -216,9 +213,9 @@ const commands: Record<string, Command> = {
     options: { profile: flags.profile, reference: flags.reference },
     requireProfile: true,
     notes: 'Use a non-elevated terminal. Sign in to personal Plus and close the browser profile. Paths are relative to the current directory. Success prints only the PNG path.',
-    async run(root, { profile: name, reference }, [brief, output], browser) {
+    async run(root, { profile: name, reference }, [brief, output]) {
       await assertStandardUser();
-      const profile = listProfiles(root, name, browser)[0]!;
+      const profile = listProfiles(root, name)[0]!;
       const { generateImage } = await import('./image.ts');
       console.log(await generateImage(profile, brief!, output!, reference));
     },
@@ -265,8 +262,7 @@ async function main([first, ...args]: string[]): Promise<void> {
     name += ' ' + operation;
     args = args.slice(1);
   }
-  const options: Record<string, Option> = { ...command.options,
-    ...(['open', 'open plus', 'send'].includes(name) ? {} : { browser: flags.browser }), help: flags.help };
+  const options: Record<string, Option> = { ...command.options, help: flags.help };
   const invalid = (message: string) => new Error(`${message}\nRun chatgpt-cli ${name} --help for usage.`);
   let parsed;
   try {
@@ -298,9 +294,7 @@ async function main([first, ...args]: string[]): Promise<void> {
     throw invalid(usage(name, command));
   }
   if (process.platform !== 'win32') throw new Error('This command requires Windows.');
-  const browser = values.browser ?? defaultBrowser;
-  if (!Object.hasOwn(browsers, browser)) throw invalid(`Unknown browser: ${browser}. Use brave, edge, or chrome.`);
-  await command.run(profileRoot(browser as BrowserName), values, positionals, browser as BrowserName);
+  await command.run(profileRoot(), values, positionals);
 }
 
 const arguments_ = process.argv.slice(2);

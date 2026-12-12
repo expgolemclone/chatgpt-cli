@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { launchProfile, parseEndpoint } from '../src/browser/chromium.ts';
 import { createProfile } from '../src/browser/profiles.ts';
-import { browsers, type BrowserName } from '../src/browser/browsers.ts';
+import { isProfileRunning } from '../src/browser/processes.ts';
 
 test('CDP endpoint metadata accepts only a loopback browser path and valid port', () => {
   assert.deepEqual(parseEndpoint('12345\n/devtools/browser/abc-123\n'),
@@ -20,7 +20,7 @@ test('CDP endpoint metadata accepts only a loopback browser path and valid port'
 });
 
 test('changed identities and linked CDP metadata cannot launch or redirect inspection', async () => {
-  const temporary = mkdtempSync('C:/dev/tmp/gpt-brave-boundary-');
+  const temporary = mkdtempSync('C:/dev/tmp/gpt-edge-boundary-');
   try {
     const profile = createProfile(join(temporary, 'profiles'));
     const identity = join(profile.path, '.gpt-usage-id');
@@ -40,70 +40,48 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-for (const browserName of ['edge', 'brave'] as const) {
-  test(`reopening a dedicated ${browserName} profile starts with one fresh tab`, async () => {
-    const directory = mkdtempSync('C:/dev/tmp/chatgpt-startup-');
+test('reopening a dedicated Edge profile starts with one fresh tab', async () => {
+  const directory = mkdtempSync('C:/dev/tmp/chatgpt-startup-');
+  try {
+    const profile = createProfile(directory);
+    const first = await launchProfile(profile);
     try {
-      const profile = createProfile(directory, browserName);
-      const first = await launchProfile(profile);
-      try {
-        await first.page.goto('data:text/html,<title>previous tab</title>');
-      } finally { await first.close(); }
+      assert.equal(isProfileRunning(profile), true);
+      await first.page.goto('data:text/html,<title>previous tab</title>');
+    } finally { await first.close(); }
 
-      const next = await launchProfile(profile);
-      try {
-        assert.deepEqual(next.page.context().pages().map(page => page.url()), ['about:blank']);
-      } finally { await next.close(); }
-    } finally { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
-  });
-}
+    const next = await launchProfile(profile);
+    try {
+      assert.deepEqual(next.page.context().pages().map(page => page.url()), ['about:blank']);
+    } finally { await next.close(); }
+  } finally { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+});
 
-for (const [browserName, exits] of [['brave', true], ['brave', false], ['edge', true], ['chrome', true]] as [BrowserName, boolean][]) {
-  test(`${browserName} routes its executable, settings, and owned process cleanup: exits=${exits}`, async t => {
+for (const exits of [true, false]) {
+  test(`owned Edge process cleanup tolerates taskkill errors only after exit: exits=${exits}`, async t => {
     const temporary = mkdtempSync('C:/dev/tmp/gpt-browser-cleanup-');
-    const profile = createProfile(join(temporary, 'profiles'), browserName);
+    const profile = createProfile(join(temporary, 'profiles'));
     const child = new ChildProcess();
     Object.defineProperty(child, 'pid', { value: 32123 });
     const terminationError = new Error('A child process has already exited.');
     let killed = false;
     let disconnected = false;
     let clock = 0;
-    const commands: string[] = [];
-    const navigations: string[] = [];
-    const select = () => {
-      let value = '';
-      return { selectOption: async (next: string) => { value = next; }, inputValue: async () => value };
-    };
-    const controls: Record<string, unknown> = {
-      '#adControlType': select(), '#cookieControlType': select(),
-      '#fingerprintingToggleControlType': { evaluate: async () => true },
-    };
-    const page = {
-      url: () => 'about:blank', setDefaultTimeout() {}, goto: async (target: string) => { navigations.push(target); },
-      locator: () => ({ locator: (selector: string) => controls[selector], getAttribute: async () => '' }),
-    };
-    const context = {
-      pages: () => [page],
-      newCDPSession: async () => ({
-        send: async (method: string) => {
-          commands.push(method);
-          return method === 'Browser.getWindowForTarget' ? { windowId: 1 } : { bounds: { windowState: 'minimized' } };
-        },
-        detach: async () => {},
-      }),
-    };
+    const page = { url: () => 'about:blank' };
+    const context = { pages: () => [page], waitForEvent: async () => page };
     const browser = {
       isConnected: () => true,
       contexts: () => [context],
-      newBrowserCDPSession: async () => ({ send: async () => {} }),
+      newBrowserCDPSession: async () => ({
+        send: async (method: string) => method === 'Target.createTarget'
+          ? { targetId: 'tab' } : { bounds: { windowState: 'minimized' } },
+        detach: async () => {},
+      }),
       close: async () => { disconnected = true; },
     } as unknown as Browser;
     t.mock.method(Date, 'now', () => clock += 11_000);
     t.mock.method(childProcess, 'execFileSync', ((file: string, args: string[]) => {
-      if (file === 'reg.exe') {
-        assert.equal(args[1], browsers[browserName].appPath);
-        return `REG_SZ C:\\Program Files\\Browser\\${browserName}.exe`;
-      }
+      if (file === 'reg.exe') return 'REG_SZ C:\\Program Files\\Browser\\msedge.exe';
       if (file === 'netstat.exe') return child.exitCode === null ? 'TCP 127.0.0.1:12345 0.0.0.0:0 LISTENING 32123' : '';
       assert.equal(file, 'taskkill.exe');
       assert.deepEqual(args, ['/PID', '32123', '/T', '/F']);
@@ -112,9 +90,9 @@ for (const [browserName, exits] of [['brave', true], ['brave', false], ['edge', 
       throw terminationError;
     }) as typeof childProcess.execFileSync);
     t.mock.method(childProcess, 'spawn', ((file: string, args: string[], options: { windowsHide: boolean }) => {
-      assert.equal(file, `C:\\Program Files\\Browser\\${browserName}.exe`);
-      for (const argument of browsers[browserName].arguments) assert.ok(args.includes(argument));
-      assert.ok(args.includes('--start-minimized'));
+      assert.equal(file, 'C:\\Program Files\\Browser\\msedge.exe');
+      assert.ok(args.includes(`--user-data-dir=${profile.path}`));
+      assert.ok(args.includes('--no-startup-window'));
       assert.equal(options.windowsHide, true);
       writeFileSync(join(profile.path, 'DevToolsActivePort'), '12345\n/devtools/browser/fixture\n');
       queueMicrotask(() => child.emit('spawn'));
@@ -125,9 +103,6 @@ for (const [browserName, exits] of [['brave', true], ['brave', false], ['edge', 
     try {
       const launched = await launchProfile(profile);
       assert.equal(launched.page, page);
-      assert.deepEqual(commands, ['Browser.getWindowForTarget', 'Browser.setWindowBounds', 'Browser.getWindowBounds']);
-      assert.deepEqual(navigations, browserName === 'brave'
-        ? ['brave://settings/onStartup', 'brave://settings/shields', 'about:blank'] : []);
       if (exits) await launched.close();
       else await assert.rejects(launched.close(), error => error instanceof Error &&
         error.message === 'Owned browser process did not exit.' && error.cause === terminationError);

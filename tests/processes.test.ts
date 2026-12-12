@@ -5,10 +5,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { isProfileRunning, profileDirectory } from '../src/browser/processes.ts';
-import { browserExecutable } from '../src/browser/browsers.ts';
+import { edgeExecutable } from '../src/browser/chromium.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 
-const executable = browserExecutable('brave');
+const executable = edgeExecutable();
 const profilePath = "C:\\dedicated profiles\\日本語's account@example.test";
 const command = (arguments_: string) => '"' + executable + '" ' + arguments_;
 const matches = (commandLine: string) => profileDirectory(commandLine) === resolve(profilePath).toLowerCase();
@@ -57,7 +57,7 @@ test('Windows parsing rejects ordinary profiles, ambiguous switches, URL lookali
     'Drive-relative roots cannot be resolved using a different process working directory.');
 });
 
-test('a non-Brave executable with the selected directory is not treated as a running profile', async () => {
+test('a non-Edge executable with the selected directory is not treated as a running profile', async () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-process-executable-');
   const profile = createProfile(join(temporary, 'profiles'));
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)',

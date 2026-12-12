@@ -1,12 +1,19 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { unlinkSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import type { Browser, Page } from 'playwright';
 import { assertIdentity, type Profile } from './profiles.ts';
 import { readRegularFile } from '../storage/files.ts';
-import { browserExecutable, browsers } from './browsers.ts';
+
+export function edgeExecutable(): string {
+  const key = 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\msedge.exe';
+  const value = execFileSync('reg.exe', ['query', key, '/ve'],
+    { encoding: 'utf8', windowsHide: true }).match(/REG_SZ\s+([^\r\n]+)/)?.[1]?.trim();
+  if (!value || !isAbsolute(value)) throw new Error('Installed Edge App Path is missing.');
+  return value;
+}
 
 /** Elevated Chromium hands off to a different, unelevated process. Its listener would not belong to our child. */
 export async function assertStandardUser(): Promise<void> {
@@ -18,47 +25,20 @@ export async function assertStandardUser(): Promise<void> {
 
 async function startBrowser(profile: Profile, arguments_: string[], detached: boolean): Promise<ChildProcess> {
   assertIdentity(profile);
-  const process = spawn(browserExecutable(profile.browser), [
-    ...browsers[profile.browser].arguments, `--user-data-dir=${profile.path}`, '--hide-crash-restore-bubble', ...arguments_,
+  const process = spawn(edgeExecutable(), [
+    '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode',
+    '--disable-features=msImplicitSignin,msEnableWebToBrowserSignIn,msEnableAADWebToBrowserSignIn,msSeamlessWebToBrowserSignIn,msEdgeOnRampImport,msEdgeFRESpartanImportAllowed,msEdgeContinuousMigrationUser',
+    `--user-data-dir=${profile.path}`, '--hide-crash-restore-bubble', ...arguments_,
   ], { stdio: 'ignore', detached, windowsHide: !detached });
   await once(process, 'spawn');
   return process;
 }
 
-/** Normal installed browser, with no Playwright launch or remote-debugging flags. The user owns its lifetime. */
+/** Installed Edge, with no Playwright launch or remote-debugging flags. The user owns its lifetime. */
 export async function openProfile(profile: Profile, url: string): Promise<void> {
   await assertStandardUser();
-  const { isProfileRunning } = await import('./processes.ts');
-  if (browsers[profile.browser].shields && !isProfileRunning(profile)) {
-    const prepared = await launchProfile(profile);
-    await prepared.close();
-  }
   const process = await startBrowser(profile, ['--new-window', url], true);
   process.unref();
-}
-
-/** Brave defaults to restoring the previous session even when given a URL. */
-async function configureBrave(page: Page): Promise<void> {
-  page.setDefaultTimeout(10_000);
-  await page.goto('brave://settings/onStartup', { waitUntil: 'domcontentloaded' });
-  const newTab = page.locator('#onStartupRadioGroup [name="5"]');
-  if (await newTab.getAttribute('checked') === null) await newTab.click();
-
-  await page.goto('brave://settings/shields', { waitUntil: 'domcontentloaded' });
-  const shields = page.locator('settings-default-brave-shields-page');
-  const ads = shields.locator('#adControlType');
-  const cookies = shields.locator('#cookieControlType');
-  const fingerprints = shields.locator('#fingerprintingToggleControlType');
-  await ads.selectOption('block');
-  await cookies.selectOption('block_third_party');
-  if (!await fingerprints.evaluate(element => (element as HTMLElement & { checked: boolean }).checked)) {
-    await fingerprints.locator('cr-toggle').click();
-  }
-  if (await ads.inputValue() !== 'block' || await cookies.inputValue() !== 'block_third_party' ||
-      !await fingerprints.evaluate(element => (element as HTMLElement & { checked: boolean }).checked)) {
-    throw new Error('Brave Shields settings could not be applied.');
-  }
-  await page.goto('about:blank');
 }
 
 export function parseEndpoint(value: string): { port: number; endpoint: string } {
@@ -94,7 +74,7 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
     unlinkSync(marker);
   }
   const process = await startBrowser(profile,
-    ['--start-minimized', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'], false);
+    ['--no-startup-window', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0'], false);
   let browser: Browser | undefined;
   const close = async () => {
     try {
@@ -143,17 +123,22 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
         browser = await chromium.connectOverCDP(endpoint, { timeout: 15_000, ...(artifactsDir && { artifactsDir }) });
         if (browser.contexts().length !== 1) throw new Error('Unexpected browser context count.');
         const context = browser.contexts()[0]!;
-        const page = context.pages().find(page => page.url() === 'about:blank');
-        if (!page) throw new Error('Browser did not open its initial blank page.');
-        const session = await context.newCDPSession(page);
+        // Create the window minimized instead of letting Edge take focus before CDP connects.
+        const session = await browser.newBrowserCDPSession();
         try {
-          const { windowId } = await session.send('Browser.getWindowForTarget');
-          await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-          const { bounds } = await session.send('Browser.getWindowBounds', { windowId });
-          if (bounds.windowState !== 'minimized') throw new Error('Browser window could not be minimized.');
+          const [page, { targetId }] = await Promise.all([
+            context.waitForEvent('page', { timeout: 15_000 }),
+            session.send('Target.createTarget', {
+              url: 'about:blank', newWindow: true, background: true, windowState: 'minimized',
+            }),
+          ]);
+          const { bounds } = await session.send('Browser.getWindowForTarget', { targetId });
+          if (bounds.windowState !== 'minimized') throw new Error('Edge did not start minimized.');
+          if (page.url() !== 'about:blank' || context.pages().length !== 1) {
+            throw new Error('Edge did not open a single blank tab.');
+          }
+          return { page, close };
         } finally { await session.detach(); }
-        if (browsers[profile.browser].shields) await configureBrave(page);
-        return { page, close };
       }
       await setTimeout(100);
     }

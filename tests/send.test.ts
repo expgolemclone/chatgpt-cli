@@ -13,7 +13,7 @@ const sendUrl = new URL('../src/send.ts', import.meta.url).href;
 function fixture() {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-send-');
   const localAppData = join(directory, 'localappdata');
-  const root = join(localAppData, 'chatgpt-cli', 'brave-profiles');
+  const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
   const trace = join(directory, 'trace.jsonl');
   const preload = join(directory, 'fixture.mjs');
@@ -23,10 +23,10 @@ function fixture() {
     globalThis.fixtureClosedProfiles = new Set();
     const trace = (event, data = {}) => appendFileSync(process.env.TRACE, JSON.stringify({ event, ...data }) + '\\n');
     export async function assertStandardUser() {}
-    export async function openProfile() { throw new Error('Unexpected manual Brave open'); }
+    export async function openProfile() { throw new Error('Unexpected manual Edge open'); }
     export async function launchProfile(profile) {
-      trace('launch', { profile: profile.name, browser: profile.browser });
-      const page = { name: profile.name, browser: profile.browser, url: () => 'about:blank' };
+      trace('launch', { profile: profile.name });
+      const page = { name: profile.name, url: () => 'about:blank' };
       return { page, close: async () => {
         trace('close', { profile: profile.name });
         if (process.env.FIXTURE_CLOSE_FAIL === profile.name) throw new Error('browser did not close');
@@ -37,7 +37,7 @@ function fixture() {
   `;
   const processes = `
     export function isProfileRunning(profile) {
-      return JSON.parse(process.env.FIXTURE_IN_USE || '[]').includes(profile.browser + '/' + profile.name) ||
+      return JSON.parse(process.env.FIXTURE_IN_USE || '[]').includes(profile.name) ||
         (process.env.FIXTURE_IN_USE_AFTER_CLOSE === profile.name && globalThis.fixtureClosedProfiles?.has(profile.name));
     }
   `;
@@ -50,7 +50,7 @@ function fixture() {
       if (process.env.FIXTURE_LOGOUT === page.name) throw new LoginRequiredError('signed out');
       if (process.env.FIXTURE_UNCERTAIN === page.name) throw new Error('sign-in uncertain');
       const accounts = JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}');
-      const email = accounts[page.browser + '/' + page.name] || page.name + '@example.test';
+      const email = accounts[page.name] || page.name + '@example.test';
       await options.onAccount?.(email, prompts);
       if (process.env.FIXTURE_HOLD_FILE) {
         const { existsSync, writeFileSync } = await import('node:fs');
@@ -105,7 +105,7 @@ function fixture() {
     });
     return { child, done };
   };
-  const traces = (): { event: string; profile?: string; browser?: string; profiles?: string[] }[] => existsSync(trace)
+  const traces = (): { event: string; profile?: string }[] => existsSync(trace)
     ? readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   return { directory, root, logs, trace, run, start, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
@@ -199,19 +199,23 @@ test('a confirmed logout after a submission deletes the profile and stops furthe
   } finally { f.dispose(); }
 });
 
-test('a mixed collection skips non-free and in-use profiles while sending to eligible profiles', async () => {
+test('a mixed collection skips paid and busy profiles and sends only once per verified account', async () => {
   const f = fixture();
   let releaseLocked: (() => Promise<void>) | undefined;
   try {
     const paid = createNamedProfile(f.root, 'paid');
     const free = createNamedProfile(f.root, 'free');
+    const duplicate = createNamedProfile(f.root, 'free-copy');
     const inUse = createNamedProfile(f.root, 'open');
     const locked = createNamedProfile(f.root, 'locked');
     releaseLocked = await acquirePathLock(locked.path);
     mkdirSync(f.logs, { recursive: true });
     writeFileSync(join(f.logs, 'old.jsonl'), JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped',
       profile: paid.name, reason: 'non-free-account' }));
-    const result = f.run(['send', '--seed', 'fixture'], { FIXTURE_PAID: paid.name, FIXTURE_IN_USE: JSON.stringify([`brave/${inUse.name}`]) });
+    const result = f.run(['send', '--seed', 'fixture'], {
+      FIXTURE_PAID: paid.name, FIXTURE_IN_USE: JSON.stringify([inUse.name]),
+      FIXTURE_ACCOUNTS: JSON.stringify({ [free.name]: 'same@example.test', [duplicate.name]: 'same@example.test' }),
+    });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stderr, /close the dedicated browser/);
     const traces = f.traces();
@@ -226,44 +230,15 @@ test('a mixed collection skips non-free and in-use profiles while sending to eli
       record.profileId === inUse.id));
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'in-use' &&
       record.profileId === locked.id));
-    assert.equal(records.filter(record => record.event === 'sending').length, 25);
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'duplicate-account' &&
+      record.profileId === duplicate.id));
+    const sent = records.filter(record => record.event === 'sending');
+    assert.equal(sent.length, 25);
+    assert.ok(sent.every(record => record.profileId === free.id));
   } finally {
     await releaseLocked?.();
     f.dispose();
   }
-});
-
-test('verified accounts are deduplicated across browsers, including cloned profile identities', () => {
-  const f = fixture();
-  try {
-    const brave = createNamedProfile(f.root, 'brave-user');
-    const edge = createNamedProfile(join(f.root, '..', 'edge-profiles'), 'edge-user', 'edge');
-    const chrome = createNamedProfile(join(f.root, '..', 'chrome-profiles'), 'chrome-user', 'chrome');
-    writeFileSync(join(edge.path, '.gpt-usage-id'), brave.id);
-    const preview = f.run(['send', '--dry-run', '--seed', 'fixture']);
-    assert.equal(preview.status, 0, preview.stderr);
-    const plan = JSON.parse(preview.stdout);
-    assert.equal(plan.accounts, 'unverified');
-    assert.deepEqual(plan.profiles.map((p: { browser: string }) => p.browser), ['brave', 'edge', 'chrome']);
-    assert.deepEqual(f.traces(), []);
-    const accounts = JSON.stringify({ 'brave/brave-user': 'same@example.test', 'edge/edge-user': 'same@example.test',
-      'chrome/chrome-user': 'other@example.test' });
-    const result = f.run(['send', '--seed', 'fixture'], { FIXTURE_ACCOUNTS: accounts });
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    const launches = f.traces().filter(event => event.event === 'launch');
-    assert.equal(launches.filter(event => event.browser === 'brave').length, 5);
-    assert.equal(launches.filter(event => event.browser === 'edge').length, 1);
-    assert.equal(launches.filter(event => event.browser === 'chrome').length, 5);
-    const records = readdirSync(f.logs).flatMap(name =>
-      readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
-    const sent = records.filter(record => record.event === 'sending');
-    assert.equal(sent.length, 50);
-    assert.equal(new Set(sent.map(record => record.accountId)).size, 2);
-    assert.equal(sent.some(record => record.browser === 'edge'), false);
-    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'duplicate-account'));
-    assert.equal(sent.filter(record => record.browser === 'chrome').length, 25);
-    assert.notEqual(chrome.id, brave.id);
-  } finally { f.dispose(); }
 });
 
 test('overlapping sends partition accounts even when one command finishes before the other reaches them', async () => {
@@ -279,12 +254,12 @@ test('overlapping sends partition accounts even when one command finishes before
   try {
     const freeA = createNamedProfile(f.root, 'a-free');
     const freeB = createNamedProfile(f.root, 'b-free');
-    const dupEdge = createNamedProfile(join(f.root, '..', 'edge-profiles'), 'c-dup', 'edge');
+    const duplicate = createNamedProfile(f.root, 'c-dup');
     const removed = createNamedProfile(f.root, 'd-removed');
     const accounts = JSON.stringify({
-      'brave/a-free': 'same@example.test',
-      'brave/b-free': 'other@example.test',
-      'edge/c-dup': 'same@example.test',
+      [freeA.name]: 'same@example.test',
+      [freeB.name]: 'other@example.test',
+      [duplicate.name]: 'same@example.test',
     });
     const holdA = join(f.directory, 'hold-a');
     const sigA = join(f.directory, 'sig-a');
@@ -295,7 +270,7 @@ test('overlapping sends partition accounts even when one command finishes before
     await waitFor(sigA);
 
     const explicitLocked = f.run(['send', '--profile', freeA.name], { FIXTURE_ACCOUNTS: accounts });
-    const explicitDuplicate = f.run(['send', '--profile', dupEdge.name], { FIXTURE_ACCOUNTS: accounts });
+    const explicitDuplicate = f.run(['send', '--profile', duplicate.name], { FIXTURE_ACCOUNTS: accounts });
     rmSync(removed.path, { recursive: true, force: true });
 
     // B finishes and releases both locks while the first command is still on A.
@@ -314,8 +289,8 @@ test('overlapping sends partition accounts even when one command finishes before
     assert.equal(sent.length, 50);
     assert.equal(sent.filter(record => record.profile === freeA.name).length, 25);
     assert.equal(sent.filter(record => record.profile === freeB.name).length, 25);
-    assert.equal(sent.some(record => record.profile === dupEdge.name), false);
-    for (const profile of [freeB, dupEdge]) {
+    assert.equal(sent.some(record => record.profile === duplicate.name), false);
+    for (const profile of [freeB, duplicate]) {
       assert.ok(records.some(record => record.event === 'profile-skipped' && record.profile === profile.name &&
         record.reason === 'duplicate-account'));
     }

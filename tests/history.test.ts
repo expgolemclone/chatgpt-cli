@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { accountKey, promptHistoryFor, promptHistoryForAccount, readSendHistory } from '../src/storage/history.ts';
 
-const fixtureProfile = { name: 'fixture@example.test', id: 'a'.repeat(32), path: 'C:/fixture', browser: 'brave' as const };
+const fixtureProfile = { name: 'fixture@example.test', id: 'a'.repeat(32), path: 'C:/fixture' };
 const line = (event: string, time: string, promptId?: string) =>
   JSON.stringify({ event, time, promptId, profile: fixtureProfile.name });
 
@@ -54,8 +54,8 @@ test('malformed logs and invalid sending events fail instead of silently losing 
 
 test('prompt history is isolated by identity and imports only matching legacy names', () => {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-prompt-identities-');
-  const first = { name: 'renamed@example.test', id: 'a'.repeat(32), path: join(directory, 'renamed'), browser: 'brave' as const };
-  const second = { name: 'other@example.test', id: 'b'.repeat(32), path: join(directory, 'other'), browser: 'brave' as const };
+  const first = { name: 'renamed@example.test', id: 'a'.repeat(32), path: join(directory, 'renamed') };
+  const second = { name: 'other@example.test', id: 'b'.repeat(32), path: join(directory, 'other') };
   const event = (fields: Record<string, unknown>) => JSON.stringify({ event: 'sending', time: '2026-01-01T00:00:00Z', ...fields });
   try {
     writeFileSync(join(directory, 'history.jsonl'), [
@@ -75,10 +75,10 @@ test('prompt history is isolated by identity and imports only matching legacy na
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('verified account history is shared across browsers without guessing unnamed legacy profiles', () => {
+test('verified account history is shared across profiles without guessing unnamed legacy profiles', () => {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-account-history-');
   const email = 'same@example.test';
-  const unnamed = { name: 'temporary', id: 'a'.repeat(32), path: join(directory, 'temporary'), browser: 'edge' as const };
+  const unnamed = { name: 'temporary', id: 'a'.repeat(32), path: join(directory, 'temporary') };
   const event = (fields: Record<string, unknown>) => JSON.stringify({ time: '2026-01-01T00:00:00Z', ...fields });
   try {
     writeFileSync(join(directory, 'history.jsonl'), [

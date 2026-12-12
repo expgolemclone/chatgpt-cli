@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Manage dedicated ChatGPT browser profiles, send prompts, and generate images on Windows.",
+  "description": "Manage dedicated ChatGPT profiles in Microsoft Edge, send prompts, and generate images on Windows.",
   "bin": {
     "chatgpt-cli": "src/main.ts"
   },

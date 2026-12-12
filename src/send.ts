@@ -5,7 +5,7 @@ import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, LoginRequiredError, NonFreeAccountError, runChat } from './chat.ts';
 import { AccessBlockedError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
-import { assertDedicatedDirectory, listAllProfiles, removeProfile } from './browser/profiles.ts';
+import { assertDedicatedDirectory, listProfiles, removeProfile } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
 import { accountKey, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
 import { tryAcquirePathLock } from './storage/lock.ts';
@@ -20,10 +20,8 @@ class DuplicateAccountError extends Error {}
 export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {
   const startedAt = Date.now();
   const base = dirname(root);
-  const selectedProfiles = listAllProfiles(base, profileName);
-  if (!selectedProfiles.length) throw new Error(profileName === undefined
-    ? 'No dedicated profiles. Run chatgpt-cli login to create one.'
-    : `No profile named "${profileName}". Run chatgpt-cli profiles to see available names.`);
+  const selectedProfiles = listProfiles(root, profileName);
+  if (!selectedProfiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
   const logs = join(base, 'logs');
   if (!dryRun) await assertStandardUser();
   const history = readSendHistory(logs);
@@ -38,7 +36,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
       promptBatches[index]!.slice(session * roundsPerSession, (session + 1) * roundsPerSession)),
   }));
   if (dryRun) {
-    console.log(JSON.stringify({ seed, profiles: batches.map(({ profile, sessions }) => ({ browser: profile.browser, name: profile.name, sessions })),
+    console.log(JSON.stringify({ seed, profiles: batches.map(({ profile, sessions }) => ({ name: profile.name, sessions })),
       accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts' }, null, 2));
     return;
   }
@@ -76,7 +74,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
     sending: for (let session = 0; session < sessionCount; session++) {
       for (const batch of [...batches]) {
         const { profile } = batch;
-        const details = { browser: profile.browser, profile: profile.name, profileId: profile.id, session: session + 1 };
+        const details = { profile: profile.name, profileId: profile.id, session: session + 1 };
         let sentInSession = false;
         try {
           if (!batch.releaseProfile) {
@@ -85,7 +83,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
               await dropBatch(batch);
               if (profileName !== undefined) failed = true;
               log('profile-skipped', { ...details, reason: 'in-use' });
-              console.error(`${profile.browser}/${profile.name}: skipped because another chatgpt-cli command is using this profile.`);
+              console.error(`${profile.name}: skipped because another chatgpt-cli command is using this profile.`);
               continue;
             }
             batch.releaseProfile = release;
@@ -98,14 +96,14 @@ export async function send(root: string, profileName?: string, seed: string = ra
               throw new Error('Dedicated profile directory is missing. Run chatgpt-cli login to create a profile.');
             }
             log('profile-skipped', { ...details, reason: 'missing' });
-            console.error(`${profile.browser}/${profile.name}: skipped because the profile directory was removed or renamed.`);
+            console.error(`${profile.name}: skipped because the profile directory was removed or renamed.`);
             continue;
           }
           if (isProfileRunning(profile)) {
             await dropBatch(batch);
             failed = true;
             log('profile-skipped', { ...details, reason: 'in-use' });
-            console.error(`${profile.browser}/${profile.name}: close the dedicated browser before sending.`);
+            console.error(`${profile.name}: close the dedicated browser before sending.`);
             continue;
           }
           await pace(lastVisitEnd, minVisitGapMs);
@@ -113,11 +111,11 @@ export async function send(root: string, profileName?: string, seed: string = ra
             await dropBatch(batch);
             failed = true;
             log('profile-skipped', { ...details, reason: 'in-use' });
-            console.error(`${profile.browser}/${profile.name}: close the dedicated browser before sending.`);
+            console.error(`${profile.name}: close the dedicated browser before sending.`);
             continue;
           }
           log('session-started', details);
-          console.error(`${profile.browser}/${profile.name}: session ${session + 1}/${sessionCount}.`);
+          console.error(`${profile.name}: session ${session + 1}/${sessionCount}.`);
           const prompts = batch.sessions[session]!;
           const browser = await launchProfile(profile);
           try {
@@ -176,13 +174,13 @@ export async function send(root: string, profileName?: string, seed: string = ra
             await dropBatch(batch);
             const reason = error instanceof DuplicateAccountError ? 'duplicate-account' : 'account-mismatch';
             log('profile-skipped', { ...details, reason });
-            console.error(`${profile.browser}/${profile.name}: skipped because of ${reason}.`);
+            console.error(`${profile.name}: skipped because of ${reason}.`);
             continue;
           }
           if (error instanceof NonFreeAccountError) {
             await dropBatch(batch);
             log('profile-skipped', { ...details, ...(error.email && { accountId: accountKey(error.email) }), reason: 'non-free-account' });
-            console.error(`${profile.browser}/${profile.name}: skipped because the account is not Free.`);
+            console.error(`${profile.name}: skipped because the account is not Free.`);
             continue;
           }
           if (error instanceof LoginRequiredError) {
@@ -191,7 +189,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
               if (isProfileRunning(profile)) throw new Error('Profile is in use; it was not deleted.');
               removeProfile(profile);
               log('profile-deleted', { ...details, reason: 'logged-out' });
-              console.error(`${profile.browser}/${profile.name}: deleted the signed-out browser profile.`);
+              console.error(`${profile.name}: deleted the signed-out browser profile.`);
               deleted = true;
             } catch (deletionError) {
               error = deletionError;
@@ -211,8 +209,8 @@ export async function send(root: string, profileName?: string, seed: string = ra
             : 'The session failed; review its result before sending again.';
           log('batch-stopped', { ...details, reason });
           const next = error instanceof LoginRequiredError
-            ? `Sign in with chatgpt-cli login --browser ${profile.browser} --profile "${profile.name}". ` : '';
-          console.error(`${profile.browser}/${profile.name}: ${reason} ${next}(${error instanceof Error ? error.message : String(error)}) Log: ${logFile}`);
+            ? `Sign in with chatgpt-cli login --profile "${profile.name}". ` : '';
+          console.error(`${profile.name}: ${reason} ${next}(${error instanceof Error ? error.message : String(error)}) Log: ${logFile}`);
           break sending;
         }
       }

@@ -1,18 +1,18 @@
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { profilePlanHint, readSendHistory } from '../storage/history.ts';
 import { openProfile } from './chromium.ts';
 import { inspectProfiles, observeProfile, type Inspection } from './inspect.ts';
 import { isProfileRunning } from './processes.ts';
-import { listAllProfiles, type Profile } from './profiles.ts';
+import { listProfiles, type Profile } from './profiles.ts';
 
 const confirmedPlus = (inspection: Inspection) => inspection.status === 'logged_in' &&
   inspection.state === 'plus' && inspection.reason === 'native_profile_confirmed';
 
 /** Open only a profile whose current personal account is confirmed Plus. */
-export async function openPlusProfile(base: string): Promise<Profile> {
-  const listed = listAllProfiles(base);
+export async function openPlusProfile(root: string): Promise<Profile> {
+  const listed = listProfiles(root);
   if (!listed.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
-  const history = readSendHistory(join(base, 'logs'));
+  const history = readSendHistory(join(dirname(root), 'logs'));
   const rank = (profile: Profile) => {
     const hint = profilePlanHint(history, profile);
     return hint === 'non-free' ? 0 : hint === 'unknown' ? 1 : 2;
