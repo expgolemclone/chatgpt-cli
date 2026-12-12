@@ -110,9 +110,8 @@ export async function observeProfile(profile: Profile, options: AccessOptions & 
   let observation: ReturnType<typeof observeAccount> | undefined;
   try {
     assertIdentity(profile);
-    browser = await launchProfile(profile, undefined, true);
-    const page = browser.context.pages().find(page => page.url() === 'about:blank');
-    if (!page) throw new InspectionError('blank_page_missing');
+    browser = await launchProfile(profile);
+    const { page } = browser;
     page.setDefaultTimeout(5000);
     const url = options.url ?? 'https://chatgpt.com/#settings/Account';
     const origin = new URL(url).origin;

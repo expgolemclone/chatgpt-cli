@@ -102,9 +102,8 @@ export async function generateImage(profile: Profile, promptFile: string, destin
       try {
         const browser = await launchProfile(profile, artifacts);
         try {
-          const page = await browser.context.newPage();
           hint = 'Check the signed-in Plus account and the new chat.';
-          await runChat(page, {
+          await runChat(browser.page, {
             prompt: { id: 'image', text: `Generate exactly one image from this brief:\n\n${brief}` },
             ...(emailPattern.test(profile.name) && { expectedEmail: profile.name }),
             references,

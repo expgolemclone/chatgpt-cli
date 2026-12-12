@@ -216,7 +216,7 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     export async function launchProfile(profile) {
       appendFileSync(process.env.TRACE, JSON.stringify({ event: 'launch', name: profile.name }) + '\\n');
       return {
-        context: { newPage: async () => ({ name: profile.name }) },
+        page: { name: profile.name },
         close: async () => { appendFileSync(process.env.TRACE, JSON.stringify({ event: 'close', name: profile.name }) + '\\n'); },
       };
     }

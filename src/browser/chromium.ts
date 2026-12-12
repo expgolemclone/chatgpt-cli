@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { unlinkSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
-import type { Browser, BrowserContext, Page } from 'playwright';
+import type { Browser, Page } from 'playwright';
 import { assertIdentity, type Profile } from './profiles.ts';
 import { readRegularFile } from '../storage/files.ts';
 import { browserExecutable, browsers } from './browsers.ts';
@@ -18,8 +18,9 @@ export async function assertStandardUser(): Promise<void> {
 
 async function startBrowser(profile: Profile, arguments_: string[], detached: boolean): Promise<ChildProcess> {
   assertIdentity(profile);
-  const process = spawn(browserExecutable(profile.browser), [...browsers[profile.browser].arguments, `--user-data-dir=${profile.path}`, ...arguments_],
-    { stdio: 'ignore', detached, windowsHide: !detached });
+  const process = spawn(browserExecutable(profile.browser), [
+    ...browsers[profile.browser].arguments, `--user-data-dir=${profile.path}`, '--hide-crash-restore-bubble', ...arguments_,
+  ], { stdio: 'ignore', detached, windowsHide: !detached });
   await once(process, 'spawn');
   return process;
 }
@@ -28,14 +29,11 @@ async function startBrowser(profile: Profile, arguments_: string[], detached: bo
 export async function openProfile(profile: Profile, url: string): Promise<void> {
   await assertStandardUser();
   const { isProfileRunning } = await import('./processes.ts');
-  let restore = false;
   if (browsers[profile.browser].shields && !isProfileRunning(profile)) {
-    const prepared = await launchProfile(profile, undefined, true);
+    const prepared = await launchProfile(profile);
     await prepared.close();
-    restore = true;
   }
-  const process = await startBrowser(profile,
-    [...(restore ? ['--restore-last-session'] : []), '--new-window', url], true);
+  const process = await startBrowser(profile, ['--new-window', url], true);
   process.unref();
 }
 
@@ -82,7 +80,7 @@ async function waitForExit(process: ChildProcess, milliseconds: number): Promise
 }
 
 /** Directly start the installed browser, then attach only to its owned CDP listener. */
-export async function launchProfile(profile: Profile, artifactsDir?: string, restore = false): Promise<{ context: BrowserContext; close: () => Promise<void> }> {
+export async function launchProfile(profile: Profile, artifactsDir?: string): Promise<{ page: Page; close: () => Promise<void> }> {
   await assertStandardUser();
   assertIdentity(profile);
   const marker = join(profile.path, 'DevToolsActivePort');
@@ -92,8 +90,7 @@ export async function launchProfile(profile: Profile, artifactsDir?: string, res
     unlinkSync(marker);
   }
   const process = await startBrowser(profile,
-    ['--start-minimized', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-      ...(restore ? ['--hide-crash-restore-bubble', '--restore-last-session'] : []), 'about:blank'], false);
+    ['--start-minimized', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', 'about:blank'], false);
   let browser: Browser | undefined;
   const close = async () => {
     try {
@@ -144,20 +141,15 @@ export async function launchProfile(profile: Profile, artifactsDir?: string, res
         const context = browser.contexts()[0]!;
         const page = context.pages().find(page => page.url() === 'about:blank');
         if (!page) throw new Error('Browser did not open its initial blank page.');
-        const windows = new Set<number>();
-        for (const windowPage of context.pages()) {
-          const session = await context.newCDPSession(windowPage);
-          try {
-            const { windowId } = await session.send('Browser.getWindowForTarget');
-            if (windows.has(windowId)) continue;
-            windows.add(windowId);
-            await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-            const { bounds } = await session.send('Browser.getWindowBounds', { windowId });
-            if (bounds.windowState !== 'minimized') throw new Error('Browser window could not be minimized.');
-          } finally { await session.detach(); }
-        }
+        const session = await context.newCDPSession(page);
+        try {
+          const { windowId } = await session.send('Browser.getWindowForTarget');
+          await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+          const { bounds } = await session.send('Browser.getWindowBounds', { windowId });
+          if (bounds.windowState !== 'minimized') throw new Error('Browser window could not be minimized.');
+        } finally { await session.detach(); }
         if (browsers[profile.browser].shields) await configureShields(page);
-        return { context, close };
+        return { page, close };
       }
       await setTimeout(100);
     }

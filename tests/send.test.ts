@@ -18,7 +18,6 @@ function fixture() {
   const trace = join(directory, 'trace.jsonl');
   const preload = join(directory, 'fixture.mjs');
   const edge = `
-    import { EventEmitter } from 'node:events';
     import { appendFileSync, writeFileSync } from 'node:fs';
     import { join } from 'node:path';
     globalThis.fixtureClosedProfiles = new Set();
@@ -27,58 +26,8 @@ function fixture() {
     export async function openProfile() { throw new Error('Unexpected manual Brave open'); }
     export async function launchProfile(profile) {
       trace('launch', { profile: profile.name, browser: profile.browser });
-      const origin = 'https://chatgpt.com';
-      const makePage = () => {
-        const emitter = new EventEmitter();
-        const frame = {};
-        let url = 'about:blank';
-        const neutral = {
-          or() { return this; }, filter() { return this; }, first() { return this; },
-          async isVisible() { return false; }, async evaluateAll() { return []; },
-        };
-        return Object.assign(emitter, {
-          name: profile.name, browser: profile.browser,
-          url: () => url, isClosed: () => false, mainFrame: () => frame, frames: () => [],
-          title: async () => 'ChatGPT', setDefaultTimeout() {},
-          getByText: () => neutral, getByRole: () => neutral, locator: () => neutral,
-          goto: async target => {
-            url = target;
-            const request = (path, navigation = false) => ({
-              url: () => origin + path, isNavigationRequest: () => navigation, method: () => 'GET',
-            });
-            const respond = (request, data) => {
-              const response = { url: () => request.url(), request: () => request, status: () => 200,
-                frame: () => frame, headers: () => ({}), ok: () => true, json: async () => data };
-              emitter.emit('response', response);
-              return response;
-            };
-            const navigation = respond(request('/', true), {});
-            const identity = request('/backend-api/me');
-            emitter.emit('request', identity);
-            respond(identity, { email: 'account@example.test' });
-            const plan = request('/backend-api/accounts/check/test');
-            emitter.emit('request', plan);
-            const type = process.env.FIXTURE_PLAN || 'free';
-            const personal = { account: { structure: 'personal', is_deactivated: false,
-              plan_type: type === 'mixed' ? 'free' : type } };
-            respond(plan, type === 'unknown' ? {} : { accounts: type === 'mixed'
-              ? { default: personal, work: { account: { plan_type: 'plus' } } }
-              : { default: personal } });
-            await Promise.resolve();
-            return navigation;
-          },
-        });
-      };
-      const pages = [makePage()];
-      const context = {
-        pages: () => pages,
-        newPage: async () => { const page = makePage(); pages.push(page); return page; },
-        newCDPSession: async target => {
-          if (target !== pages.at(-1) || target === pages[0]) throw new Error('Expected a new page.');
-          return { send: async () => ({ windowId: 1 }), detach: async () => {} };
-        },
-      };
-      return { context, close: async () => {
+      const page = { name: profile.name, browser: profile.browser, url: () => 'about:blank' };
+      return { page, close: async () => {
         trace('close', { profile: profile.name });
         if (process.env.FIXTURE_CLOSE_FAIL === profile.name) throw new Error('browser did not close');
         globalThis.fixtureClosedProfiles.add(profile.name);

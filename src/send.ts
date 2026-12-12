@@ -120,14 +120,9 @@ export async function send(root: string, profileName?: string, seed: string = ra
           log('session-started', details);
           console.error(`${profile.browser}/${profile.name}: session ${session + 1}/${sessionCount}.`);
           const prompts = batch.sessions[session]!;
-          const browser = await launchProfile(profile, undefined, true);
+          const browser = await launchProfile(profile);
           try {
-            const page = await browser.context.newPage();
-            const windowSession = await browser.context.newCDPSession(page);
-            try {
-              const { windowId } = await windowSession.send('Browser.getWindowForTarget');
-              await windowSession.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-            } finally { await windowSession.detach(); }
+            const { page } = browser;
             const expectedEmail = batch.email ?? (emailPattern.test(profile.name) ? profile.name : undefined);
             await runChat(page, prompts, {
               ...(expectedEmail && { expectedEmail }),
