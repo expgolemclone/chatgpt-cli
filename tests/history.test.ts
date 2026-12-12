@@ -86,9 +86,16 @@ test('verified account history is shared across browsers without guessing unname
       event({ event: 'sending', profile: email, profileId: 'c'.repeat(32), promptId: 'verified-by-name' }),
       event({ event: 'sending', profile: email, profileId: 'd'.repeat(32), accountId: accountKey('other@example.test'), promptId: 'different-account' }),
       event({ event: 'sending', profile: 'elsewhere', profileId: 'b'.repeat(32), accountId: accountKey(email), promptId: 'verified' }),
+      event({ event: 'finished', time: '2026-01-01T00:01:00Z' }),
     ].join('\n'));
-    const history = readSendHistory(directory);
+    const interrupted = accountKey('interrupted@example.test');
+    writeFileSync(join(directory, 'interrupted.jsonl'), event({
+      event: 'sending', time: '2026-01-01T00:00:45Z', accountId: interrupted, promptId: 'unconfirmed',
+    }));
+    const history = readSendHistory(directory, Date.parse('2026-01-01T00:00:30Z'));
     assert.deepEqual(new Set(promptHistoryForAccount(history, email).keys()), new Set(['verified-by-name', 'verified']));
+    assert.deepEqual(history.overlappingAccounts, new Set([accountKey(email), accountKey('other@example.test'), interrupted]));
+    assert.equal(readSendHistory(directory, Date.parse('2026-01-01T00:01:01Z')).overlappingAccounts.size, 0);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

@@ -150,12 +150,10 @@ const commands: Record<string, Command> = {
           const profile = listProfiles(root, name, browser)[0]!;
           const { waitForPathLock } = await import('./storage/lock.ts');
           const { isProfileRunning } = await import('./browser/processes.ts');
-          const { inspectProfile } = await import('./browser/inspect.ts');
+          const { inspectProfile, profileInUse } = await import('./browser/inspect.ts');
           const release = await waitForPathLock(profile.path);
           try {
-            const inspection = isProfileRunning(profile)
-              ? { status: 'unknown' as const, email_address: null, state: '不明' as const, reason: 'profile_in_use' }
-              : await inspectProfile(profile);
+            const inspection = isProfileRunning(profile) ? profileInUse : await inspectProfile(profile);
             console.log(`${profile.name}: ${describeInspection(inspection)}`);
           } finally {
             await release();

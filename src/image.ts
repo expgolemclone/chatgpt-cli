@@ -1,5 +1,5 @@
 import { constants, lstatSync } from 'node:fs';
-import { access, copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { crc32 } from 'node:zlib';
 import type { Locator } from 'playwright';
@@ -8,7 +8,7 @@ import { launchProfile } from './browser/chromium.ts';
 import { isProfileRunning } from './browser/processes.ts';
 import { assertIdentity, type Profile } from './browser/profiles.ts';
 import { ProfileNotReadyError, runChat } from './chat.ts';
-import { waitForPathLock } from './storage/lock.ts';
+import { tryAcquirePathLock, waitForPathLock } from './storage/lock.ts';
 
 class ImageError extends Error {}
 
@@ -83,20 +83,21 @@ export async function generateImage(profile: Profile, promptFile: string, destin
     const output = resolve(destination);
     if (extname(output).toLowerCase() !== '.png' || lstatSync(output, { throwIfNoEntry: false })) throw new ImageError(hint);
     hint = 'Check the selected profile with chatgpt-cli profiles.';
-    assertIdentity(profile);
-    const release = await waitForPathLock(profile.path);
+    const releaseProfile = await waitForPathLock(profile.path);
+    let releaseOutput: (() => Promise<void>) | undefined;
     try {
-      hint = 'Choose a new writable .png output path.';
-      if (lstatSync(output, { throwIfNoEntry: false })) throw new ImageError(hint);
-      hint = 'Check the selected profile with chatgpt-cli profiles.';
       assertIdentity(profile);
       if (!lstatSync(join(profile.path, 'Local State'), { throwIfNoEntry: false })?.isFile()) {
         throw new ImageError('Sign in first with chatgpt-cli login --profile NAME, then close the browser.');
       }
       if (isProfileRunning(profile)) throw new ImageError('Close the selected dedicated browser profile before running image.');
       hint = 'Choose a new writable .png output path.';
-      await mkdir(dirname(output), { recursive: true });
-      await access(dirname(output), constants.W_OK);
+      const parent = dirname(output);
+      await mkdir(parent, { recursive: true });
+      await access(parent, constants.W_OK);
+      releaseOutput = await tryAcquirePathLock(join(await realpath(parent), basename(output)));
+      if (!releaseOutput) throw new ImageError('Another image command is using this output path.');
+      if (lstatSync(output, { throwIfNoEntry: false })) throw new ImageError(hint);
       hint = 'Check that the dedicated browser profile is closed and available to the current user.';
       const artifacts = await mkdtemp(resolve('C:/dev/tmp/chatgpt-image-'));
       try {
@@ -115,7 +116,9 @@ export async function generateImage(profile: Profile, promptFile: string, destin
           } });
         } finally { await browser.close(); }
       } finally { await rm(artifacts, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
-    } finally { await release(); }
+    } finally {
+      await Promise.all([releaseOutput?.(), releaseProfile()]);
+    }
     return output;
   } catch (error) {
     // Do not print browser call logs, ledger rows, signed URLs or prompt contents.

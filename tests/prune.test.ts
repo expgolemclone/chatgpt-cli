@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Inspection } from '../src/browser/inspect.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 import { pruneProfiles } from '../src/browser/prune.ts';
+import { acquirePathLock, isLockedError } from '../src/storage/lock.ts';
 
 test('prune fails closed for linked directories, archive roots, and changed profile identities', async () => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-prune-safety-');
@@ -49,6 +50,7 @@ test('prune requires confirmation for each signed-out profile, never for signed-
         confirmations++;
         assert.equal(inspections, 1);
         assert.equal(candidate.path, emailPath);
+        await assert.rejects(acquirePathLock(candidate.path), isLockedError);
         return confirmed;
       }, async () => {
         inspections++;
@@ -61,6 +63,8 @@ test('prune requires confirmation for each signed-out profile, never for signed-
       assert.equal(inspections, 1);
       assert.equal(confirmations, status === 'logged_out' ? 1 : 0);
       assert.equal(existsSync(emailPath), !deleted);
+      const release = await acquirePathLock(emailPath);
+      await release();
     }
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
@@ -71,7 +75,7 @@ test('CLI inspects once and applies the current confirmation without opening a b
     const preload = join(temporary, 'preload.mjs');
     const inspection = `
       import { appendFileSync } from 'node:fs';
-      export { inspectProfiles } from ${JSON.stringify(new URL('../src/browser/inspect.ts', import.meta.url).href)};
+      export { inspectProfiles, profileInUse } from ${JSON.stringify(new URL('../src/browser/inspect.ts', import.meta.url).href)};
       export async function inspectProfile(profile) {
         appendFileSync(process.env.FIXTURE_INSPECTIONS, profile.name + '\\n');
         return { status: 'logged_out', email_address: null, state: '不明', reason: 'fixture' };

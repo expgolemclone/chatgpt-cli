@@ -8,6 +8,7 @@ export interface SendHistory {
   promptsById: Map<string, Map<string, number>>;
   promptsByLegacyName: Map<string, Map<string, number>>;
   promptsByAccount: Map<string, Map<string, number>>;
+  overlappingAccounts: Set<string>;
   promptsByName: Map<string, Map<string, number>>;
   planById: Map<string, PlanObservation>;
 }
@@ -43,10 +44,10 @@ export function promptHistoryForAccount(history: SendHistory, email: string): Ma
 }
 
 /** Read attempted prompts from the append-only history. */
-export function readSendHistory(directory: string): SendHistory {
+export function readSendHistory(directory: string, since = Infinity): SendHistory {
   const history: SendHistory = {
     promptsById: new Map(), promptsByLegacyName: new Map(), promptsByAccount: new Map(), promptsByName: new Map(),
-    planById: new Map(),
+    planById: new Map(), overlappingAccounts: new Set(),
   };
   const entry = lstatSync(directory, { throwIfNoEntry: false });
   if (!entry) return history;
@@ -54,12 +55,16 @@ export function readSendHistory(directory: string): SendHistory {
   for (const name of readdirSync(directory).filter(name => name.endsWith('.jsonl'))) {
     const contents = readRegularFile(join(directory, name));
     if (contents === undefined) throw new Error(`Prompt log disappeared: ${name}`);
+    const accounts = new Set<string>();
+    let overlaps = false;
     for (const line of contents.split('\n')) {
       if (!line.trim()) continue;
       let record: unknown;
       try { record = JSON.parse(line); } catch { throw new Error(`Invalid prompt log: ${name}`); }
       if (!record || typeof record !== 'object' || !('event' in record)) continue;
       const parsedTime = 'time' in record && typeof record.time === 'string' ? Date.parse(record.time) : Number.NaN;
+      // Account locks last until the run finishes, even after its final submission.
+      if ((record.event === 'sending' || record.event === 'finished') && parsedTime >= since) overlaps = true;
       if (record.event === 'sending') {
         if (!('promptId' in record) || typeof record.promptId !== 'string' || !record.promptId ||
             !Number.isFinite(parsedTime)) {
@@ -74,6 +79,7 @@ export function readSendHistory(directory: string): SendHistory {
           throw new Error(`Invalid sending event in prompt log: ${name}`);
         }
         if (typeof account === 'string') {
+          accounts.add(account);
           const prompts = history.promptsByAccount.get(account) ?? new Map<string, number>();
           prompts.set(record.promptId, Math.max(prompts.get(record.promptId) ?? -Infinity, parsedTime));
           history.promptsByAccount.set(account, prompts);
@@ -106,6 +112,7 @@ export function readSendHistory(directory: string): SendHistory {
         }
       }
     }
+    if (overlaps) for (const id of accounts) history.overlappingAccounts.add(id);
   }
   return history;
 }

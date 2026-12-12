@@ -58,7 +58,7 @@ function fixture() {
       resolve(specifier, context, next) {
         if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') return { url: 'fixture:browser', shortCircuit: true };
         if (specifier === './inspect.ts' && context.parentURL === ${JSON.stringify(plusUrl)}) return { url: 'fixture:inspect', shortCircuit: true };
-        if (specifier === './processes.ts' && context.parentURL === ${JSON.stringify(plusUrl)}) return { url: 'fixture:processes', shortCircuit: true };
+        if (specifier === './processes.ts') return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === 'koffi' && context.parentURL === ${JSON.stringify(mainUrl)}) return { url: 'fixture:notify', shortCircuit: true };
         if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(inspectUrl)}) return { url: 'fixture:timers', shortCircuit: true };
         return next(specifier, context);

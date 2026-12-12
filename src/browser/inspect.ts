@@ -6,6 +6,7 @@ import { AccessBlockedError, assertAccess, emailPattern, isAllowedOrigin, isLogi
 import { launchProfile } from './chromium.ts';
 import { assertDedicatedDirectory, assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
+import { tryAcquirePathLock, waitForPathLock } from '../storage/lock.ts';
 
 export interface Inspection {
   status: 'logged_in' | 'logged_out' | 'unknown';
@@ -144,23 +145,37 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
   return inspection;
 }
 
-/** Visit marked profiles serially and stop the collection on access restrictions. */
-export async function* inspectProfiles(profiles: Profile[], inspect: (profile: Profile) => Promise<Inspection> = inspectProfile) {
+export const profileInUse = result('unknown', 'profile_in_use');
+
+/** Keep each profile locked from inspection through the action based on its result. */
+export async function* inspectProfiles<T>(
+  profiles: Profile[],
+  inspect: (profile: Profile) => Promise<Inspection>,
+  apply: (profile: Profile, inspection: Inspection) => Promise<T>,
+  contention: 'skip' | 'wait' = 'skip',
+) {
+  const { isProfileRunning } = await import('./processes.ts');
   let finished: number | undefined;
   for (const profile of profiles) {
     assertDedicatedDirectory(profile.path, false);
     if (!lstatSync(profile.path, { throwIfNoEntry: false })) continue;
     if (finished !== undefined) await setTimeout(Math.max(0, 30_000 - (Date.now() - finished)));
-    assertDedicatedDirectory(profile.path, false);
-    if (!lstatSync(profile.path, { throwIfNoEntry: false })) continue;
-    assertIdentity(profile);
-    const inspection = await inspect(profile);
-    if (inspection.reason !== 'profile_in_use') finished = Date.now();
-    if (!['logged_in', 'logged_out', 'unknown'].includes(inspection.status) ||
-        !['無料', 'plus', '不明'].includes(inspection.state)) throw new Error('Invalid profile inspection.');
-    if (/http_(403|429)|access_cooldown|access_blocked/.test(inspection.reason)) {
-      throw new Error('Access rejected or cooling down. Remaining profiles were not contacted. ' + inspection.reason);
+    const release = contention === 'wait' ? await waitForPathLock(profile.path) : await tryAcquirePathLock(profile.path);
+    let outcome: T;
+    try {
+      if (contention === 'skip' && !lstatSync(profile.path, { throwIfNoEntry: false })) continue;
+      if (release) assertIdentity(profile);
+      const inspection = !release || isProfileRunning(profile) ? profileInUse : await inspect(profile);
+      if (inspection.reason !== 'profile_in_use') finished = Date.now();
+      if (!['logged_in', 'logged_out', 'unknown'].includes(inspection.status) ||
+          !['無料', 'plus', '不明'].includes(inspection.state)) throw new Error('Invalid profile inspection.');
+      if (/http_(403|429)|access_cooldown|access_blocked/.test(inspection.reason)) {
+        throw new Error('Access rejected or cooling down. Remaining profiles were not contacted. ' + inspection.reason);
+      }
+      outcome = await apply(profile, inspection);
+    } finally {
+      await release?.();
     }
-    yield { profile, inspection };
+    yield outcome;
   }
 }

@@ -52,19 +52,10 @@ function fixture() {
       const accounts = JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}');
       const email = accounts[page.browser + '/' + page.name] || page.name + '@example.test';
       await options.onAccount?.(email, prompts);
-      globalThis.fixtureVisits = (globalThis.fixtureVisits || 0) + 1;
-      const holdVisit = Number(process.env.FIXTURE_HOLD_VISIT || '1');
-      if (process.env.FIXTURE_HOLD_FILE && (!process.env.FIXTURE_HOLD_PROFILE || process.env.FIXTURE_HOLD_PROFILE === page.name) &&
-          globalThis.fixtureVisits === holdVisit) {
+      if (process.env.FIXTURE_HOLD_FILE) {
         const { existsSync, writeFileSync } = await import('node:fs');
-        if (process.env.FIXTURE_SIGNAL_FILE) writeFileSync(process.env.FIXTURE_SIGNAL_FILE, page.name);
+        if (existsSync(process.env.FIXTURE_HOLD_FILE)) writeFileSync(process.env.FIXTURE_SIGNAL_FILE, page.name);
         while (existsSync(process.env.FIXTURE_HOLD_FILE)) await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      if (process.env.FIXTURE_HOLD2_FILE && (!process.env.FIXTURE_HOLD_PROFILE || process.env.FIXTURE_HOLD_PROFILE === page.name) &&
-          globalThis.fixtureVisits === holdVisit + 1) {
-        const { existsSync, writeFileSync } = await import('node:fs');
-        if (process.env.FIXTURE_SIGNAL2_FILE) writeFileSync(process.env.FIXTURE_SIGNAL2_FILE, page.name);
-        while (existsSync(process.env.FIXTURE_HOLD2_FILE)) await new Promise(resolve => setTimeout(resolve, 25));
       }
       if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) {
         options.onEvent?.('sending', prompts[0]);
@@ -275,7 +266,7 @@ test('verified accounts are deduplicated across browsers, including cloned profi
   } finally { f.dispose(); }
 });
 
-test('concurrent sends partition profiles, deduplicate shared accounts across processes, and skip concurrently removed profiles', async () => {
+test('overlapping sends partition accounts even when one command finishes before the other reaches them', async () => {
   const f = fixture();
   const waitFor = async (path: string) => {
     const deadline = Date.now() + 10_000;
@@ -297,42 +288,25 @@ test('concurrent sends partition profiles, deduplicate shared accounts across pr
     });
     const holdA = join(f.directory, 'hold-a');
     const sigA = join(f.directory, 'sig-a');
-    const holdA2 = join(f.directory, 'hold-a2');
-    const sigA2 = join(f.directory, 'sig-a2');
-    const holdB = join(f.directory, 'hold-b');
-    const sigB = join(f.directory, 'sig-b');
-    const holdB2 = join(f.directory, 'hold-b2');
-    const sigB2 = join(f.directory, 'sig-b2');
     writeFileSync(holdA, '1');
-    writeFileSync(holdA2, '1');
-    writeFileSync(holdB, '1');
-    writeFileSync(holdB2, '1');
-
     const first = f.start(['send', '--seed', 'first'], {
-      FIXTURE_ACCOUNTS: accounts, FIXTURE_HOLD_FILE: holdA, FIXTURE_HOLD2_FILE: holdA2,
-      FIXTURE_HOLD_PROFILE: freeA.name, FIXTURE_SIGNAL_FILE: sigA, FIXTURE_SIGNAL2_FILE: sigA2,
+      FIXTURE_ACCOUNTS: accounts, FIXTURE_HOLD_FILE: holdA, FIXTURE_SIGNAL_FILE: sigA,
     });
     await waitFor(sigA);
 
-    const explicitLocked = f.run(['send', '--profile', freeA.name, '--seed', 'explicit'], { FIXTURE_ACCOUNTS: accounts });
-    assert.equal(explicitLocked.status, 1, explicitLocked.stdout + explicitLocked.stderr);
-
-    const second = f.start(['send', '--seed', 'second'], {
-      FIXTURE_ACCOUNTS: accounts, FIXTURE_HOLD_FILE: holdB, FIXTURE_HOLD2_FILE: holdB2,
-      FIXTURE_HOLD_PROFILE: freeB.name, FIXTURE_SIGNAL_FILE: sigB, FIXTURE_SIGNAL2_FILE: sigB2,
-    });
-    await waitFor(sigB);
-
+    const explicitLocked = f.run(['send', '--profile', freeA.name], { FIXTURE_ACCOUNTS: accounts });
+    const explicitDuplicate = f.run(['send', '--profile', dupEdge.name], { FIXTURE_ACCOUNTS: accounts });
     rmSync(removed.path, { recursive: true, force: true });
-    rmSync(holdA);
-    rmSync(holdB);
-    await Promise.all([waitFor(sigA2), waitFor(sigB2)]);
-    rmSync(holdA2);
-    rmSync(holdB2);
 
-    const [firstResult, secondResult] = await Promise.all([first.done, second.done]);
+    // B finishes and releases both locks while the first command is still on A.
+    const secondResult = f.run(['send', '--seed', 'second'], { FIXTURE_ACCOUNTS: accounts });
+    rmSync(holdA);
+    const firstResult = await first.done;
     assert.equal(firstResult.status, 0, firstResult.stdout + firstResult.stderr);
     assert.equal(secondResult.status, 0, secondResult.stdout + secondResult.stderr);
+    assert.equal(explicitLocked.status, 1, explicitLocked.stdout + explicitLocked.stderr);
+    assert.equal(explicitDuplicate.status, 1, explicitDuplicate.stdout + explicitDuplicate.stderr);
+    assert.match(explicitDuplicate.stderr, /duplicate-account/);
 
     const records = readdirSync(f.logs).flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
@@ -341,14 +315,17 @@ test('concurrent sends partition profiles, deduplicate shared accounts across pr
     assert.equal(sent.filter(record => record.profile === freeA.name).length, 25);
     assert.equal(sent.filter(record => record.profile === freeB.name).length, 25);
     assert.equal(sent.some(record => record.profile === dupEdge.name), false);
-    assert.ok(records.some(record => record.event === 'profile-skipped' && record.profile === dupEdge.name &&
-      record.reason === 'duplicate-account'));
+    for (const profile of [freeB, dupEdge]) {
+      assert.ok(records.some(record => record.event === 'profile-skipped' && record.profile === profile.name &&
+        record.reason === 'duplicate-account'));
+    }
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.profile === removed.name &&
       record.reason === 'missing'));
 
     releaseExplicit = await acquirePathLock(freeA.path);
     const partial = f.run(['send', '--seed', 'third'], { FIXTURE_ACCOUNTS: accounts });
     assert.equal(partial.status, 0, partial.stdout + partial.stderr);
+    assert.match(partial.stderr, /b-free: session 5\/5/, 'a later, independent batch may send again');
   } finally {
     await releaseExplicit?.();
     f.dispose();

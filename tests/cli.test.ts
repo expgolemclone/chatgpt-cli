@@ -199,7 +199,6 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
   const trace = join(temporary, 'trace.jsonl');
   const preload = join(temporary, 'preload.mjs');
   const imageUrl = new URL('../src/image.ts', import.meta.url).href;
-  const mainUrl = new URL('../src/main.ts', import.meta.url).href;
   const waitFor = async (path: string) => {
     const deadline = Date.now() + 10_000;
     while (!existsSync(path)) {
@@ -226,13 +225,6 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
       return JSON.parse(process.env.IN_USE || '[]').includes(profile.name);
     }
   `;
-  const inspectFixture = `
-    import { appendFileSync } from 'node:fs';
-    export async function inspectProfile(profile) {
-      appendFileSync(process.env.TRACE, JSON.stringify({ event: 'check', name: profile.name }) + '\\n');
-      return { status: 'logged_in', email_address: profile.name + '@example.test', state: 'plus', reason: 'native_profile_confirmed' };
-    }
-  `;
   const chatFixture = `
     import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
     export class ProfileNotReadyError extends Error {}
@@ -251,14 +243,12 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     const sources = ${JSON.stringify({
       'fixture:browser': browserFixture,
       'fixture:processes': processesFixture,
-      'fixture:inspect': inspectFixture,
       'fixture:chat': chatFixture,
     })};
     registerHooks({
       resolve(specifier, context, next) {
         if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') return { url: 'fixture:browser', shortCircuit: true };
         if (specifier === './browser/processes.ts') return { url: 'fixture:processes', shortCircuit: true };
-        if (specifier === './browser/inspect.ts' && context.parentURL === ${JSON.stringify(mainUrl)}) return { url: 'fixture:inspect', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(imageUrl)}) return { url: 'fixture:chat', shortCircuit: true };
         return next(specifier, context);
       },
@@ -269,7 +259,7 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
   `);
   const start = (args: string[], extra: Record<string, string> = {}) => {
     const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, cli, ...args], {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000,
       env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...extra },
     });
     let stdout = '';
@@ -280,7 +270,7 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     child.stderr.on('data', chunk => { stderr += chunk; });
     const done = new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       child.once('error', reject);
-      child.once('exit', status => resolve({ status, stdout, stderr }));
+      child.once('close', status => resolve({ status, stdout, stderr }));
     });
     return { child, done };
   };
@@ -321,17 +311,22 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     assert.doesNotMatch(openAll.stdout, /busy|plus-a|plus-b/);
     assert.match(openAll.stdout, /未ログイン-001/);
 
+    rmSync(holdB);
+    const resB = await imgB.done;
+    const crossProfile = await start(['image', brief, outA, '--profile', plusB.name], { IMAGE_OUT: outA }).done;
+
     const checkRunning = start(['profiles', 'check', '--profile', plusA.name], { IN_USE: JSON.stringify([plusA.name]) });
     const openQueued = start(['open', '--profile', busy.name]);
 
     rmSync(holdA);
-    rmSync(holdB);
     await releaseLocked();
     releaseLocked = undefined;
 
-    const [resA, resB, resA2, resDup, resOpenQueued, resCheckRunning] = await Promise.all([
-      imgA.done, imgB.done, imgAQueued.done, imgADupOut.done, openQueued.done, checkRunning.done,
+    const [resA, resA2, resDup, resOpenQueued, resCheckRunning] = await Promise.all([
+      imgA.done, imgAQueued.done, imgADupOut.done, openQueued.done, checkRunning.done,
     ]);
+    assert.equal(crossProfile.status, 1, crossProfile.stdout + crossProfile.stderr);
+    assert.match(crossProfile.stderr, /Not sent: .*output path/);
     assert.equal(resA.status, 0, resA.stderr);
     assert.equal(resB.status, 0, resB.stderr);
     assert.equal(resA2.status, 0, resA2.stderr);
@@ -348,6 +343,8 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     assert.ok(endA !== -1 && startA2 > endA, 'same-profile image commands must run serially');
     assert.equal(events.filter(event => event.event === 'launch' && event.name === plusA.name).length, 2,
       'duplicate output path fails before launching the browser');
+    assert.equal(events.filter(event => event.event === 'launch' && event.name === plusB.name).length, 1,
+      'an output path reserved by another profile fails before launching the browser');
   } finally {
     await releaseLocked?.();
     rmSync(temporary, { recursive: true, force: true });

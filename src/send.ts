@@ -18,6 +18,7 @@ const pacingJitterMs = 15_000;
 class DuplicateAccountError extends Error {}
 
 export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {
+  const startedAt = Date.now();
   const base = dirname(root);
   const selectedProfiles = listAllProfiles(base, profileName);
   if (!selectedProfiles.length) throw new Error(profileName === undefined
@@ -48,7 +49,6 @@ export async function send(root: string, profileName?: string, seed: string = ra
     appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...details }) + '\n', 'utf8');
   };
   log('started', { command: 'send', seed, profiles: batches.length, logFile });
-  const owners = new Map<string, string>();
   const accountLocks = new Map<string, () => Promise<void>>();
   const profileLocks = new Set<() => Promise<void>>();
   const batchUsed = new Set<string>();
@@ -77,7 +77,6 @@ export async function send(root: string, profileName?: string, seed: string = ra
       for (const batch of [...batches]) {
         const { profile } = batch;
         const details = { browser: profile.browser, profile: profile.name, profileId: profile.id, session: session + 1 };
-        const owner = `${profile.browser}/${profile.id}`;
         let sentInSession = false;
         try {
           if (!batch.releaseProfile) {
@@ -128,22 +127,28 @@ export async function send(root: string, profileName?: string, seed: string = ra
               ...(expectedEmail && { expectedEmail }),
               onAccount: async (email, pending) => {
                 const id = accountKey(email);
-                if (owners.has(id) && owners.get(id) !== owner) throw new DuplicateAccountError('Account already selected in another profile.');
-                if (batch.accountId && batch.accountId !== id) throw new Error('Account changed between visits.');
-                if (!batch.accountId) {
-                  const releaseAccount = await tryAcquirePathLock(join(base, '.send-account', id));
-                  if (!releaseAccount) throw new DuplicateAccountError('Account already selected in another profile.');
-                  accountLocks.set(id, releaseAccount);
-                  owners.set(id, owner);
-                  batch.accountId = id;
-                  batch.email = email;
-                  const latestHistory = readSendHistory(logs);
-                  const [generated] = generateBatches([id], seed, sessionCount * roundsPerSession,
-                    new Map([[id, promptHistoryForAccount(latestHistory, email)]]), batchUsed);
-                  batch.sessions = Array.from({ length: sessionCount }, (_, index) =>
-                    generated!.slice(index * roundsPerSession, (index + 1) * roundsPerSession));
-                  pending.splice(0, pending.length, ...batch.sessions[session]!);
+                if (batch.accountId === id) return;
+                if (batch.accountId) throw new Error('Account changed between visits.');
+                if (accountLocks.has(id)) throw new DuplicateAccountError();
+
+                const releaseAccount = await tryAcquirePathLock(join(base, '.send-account', id));
+                if (releaseAccount) accountLocks.set(id, releaseAccount);
+                const latestHistory = releaseAccount && readSendHistory(logs, startedAt);
+                if (!latestHistory || latestHistory.overlappingAccounts.has(id)) {
+                  if (releaseAccount) {
+                    accountLocks.delete(id);
+                    await releaseAccount();
+                  }
+                  if (profileName !== undefined) failed = true;
+                  throw new DuplicateAccountError();
                 }
+                batch.accountId = id;
+                batch.email = email;
+                const [generated] = generateBatches([id], seed, sessionCount * roundsPerSession,
+                  new Map([[id, promptHistoryForAccount(latestHistory, email)]]), batchUsed);
+                batch.sessions = Array.from({ length: sessionCount }, (_, index) =>
+                  generated!.slice(index * roundsPerSession, (index + 1) * roundsPerSession));
+                pending.splice(0, pending.length, ...batch.sessions[session]!);
               },
               beforeSend: () => pace(lastSend, minSendGapMs),
               onEvent: (event, prompt) => {
