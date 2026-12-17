@@ -3,27 +3,25 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Profile } from '../browser/profiles.ts';
 import { readRegularFile } from './files.ts';
-type PlanObservation = { time: number; nonFree: boolean };
+type ProfileObservation = {
+  time: number;
+  name: string | undefined;
+  result: 'free' | 'non-free-account' | 'account-mismatch';
+};
 export interface SendHistory {
   promptsById: Map<string, Map<string, number>>;
   promptsByLegacyName: Map<string, Map<string, number>>;
   promptsByAccount: Map<string, Map<string, number>>;
   overlappingAccounts: Set<string>;
   promptsByName: Map<string, Map<string, number>>;
-  planById: Map<string, PlanObservation>;
+  latestById: Map<string, ProfileObservation>;
 }
 
 export const accountKey = (email: string): string => createHash('sha256').update(email.toLowerCase()).digest('hex');
 
-const newerPlan = (current: PlanObservation | undefined, next: PlanObservation): PlanObservation => {
-  if (!current) return next;
-  if (current.time !== next.time) return next.time > current.time ? next : current;
-  return next.nonFree ? next : current;
-};
-
 export function profilePlanHint(history: SendHistory, profile: Profile): 'non-free' | 'free' | 'unknown' {
-  const latest = history.planById.get(profile.id);
-  return latest === undefined ? 'unknown' : latest.nonFree ? 'non-free' : 'free';
+  const result = history.latestById.get(profile.id)?.result;
+  return result === 'non-free-account' ? 'non-free' : result === 'free' ? 'free' : 'unknown';
 }
 
 export function promptHistoryFor(history: SendHistory, profile: Profile): Map<string, number> {
@@ -47,7 +45,7 @@ export function promptHistoryForAccount(history: SendHistory, email: string): Ma
 export function readSendHistory(directory: string, since = Infinity): SendHistory {
   const history: SendHistory = {
     promptsById: new Map(), promptsByLegacyName: new Map(), promptsByAccount: new Map(), promptsByName: new Map(),
-    planById: new Map(), overlappingAccounts: new Set(),
+    latestById: new Map(), overlappingAccounts: new Set(),
   };
   const entry = lstatSync(directory, { throwIfNoEntry: false });
   if (!entry) return history;
@@ -65,13 +63,26 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
       const parsedTime = 'time' in record && typeof record.time === 'string' ? Date.parse(record.time) : Number.NaN;
       // Account locks last until the run finishes, even after its final submission.
       if ((record.event === 'sending' || record.event === 'finished') && parsedTime >= since) overlaps = true;
-      if (record.event === 'sending') {
-        if (!('promptId' in record) || typeof record.promptId !== 'string' || !record.promptId ||
-            !Number.isFinite(parsedTime)) {
-          throw new Error(`Invalid sending event in prompt log: ${name}`);
+      let result: ProfileObservation['result'];
+      if (record.event === 'sending') result = 'free';
+      else if (record.event === 'profile-skipped' && 'reason' in record &&
+          (record.reason === 'non-free-account' || record.reason === 'account-mismatch')) result = record.reason;
+      else continue;
+
+      const id = 'profileId' in record ? record.profileId : undefined;
+      if (!Number.isFinite(parsedTime) || (id !== undefined && (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)))) {
+        throw new Error(`Invalid ${record.event === 'sending' ? 'sending' : 'profile'} event in prompt log: ${name}`);
+      }
+      const profileName = 'profile' in record && typeof record.profile === 'string' && record.profile
+        ? record.profile.toLowerCase() : undefined;
+      if (id !== undefined) {
+        const latest = history.latestById.get(id);
+        if (!latest || parsedTime > latest.time || (parsedTime === latest.time && result !== 'free')) {
+          history.latestById.set(id, { time: parsedTime, name: profileName, result });
         }
-        const id = 'profileId' in record ? record.profileId : undefined;
-        if (id !== undefined && (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id))) {
+      }
+      if (record.event === 'sending') {
+        if (!('promptId' in record) || typeof record.promptId !== 'string' || !record.promptId) {
           throw new Error(`Invalid sending event in prompt log: ${name}`);
         }
         const account = 'accountId' in record ? record.accountId : undefined;
@@ -84,31 +95,17 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
           prompts.set(record.promptId, Math.max(prompts.get(record.promptId) ?? -Infinity, parsedTime));
           history.promptsByAccount.set(account, prompts);
         }
-        const legacyName = 'profile' in record && typeof record.profile === 'string' && record.profile
-          ? record.profile.toLowerCase() : undefined;
-        if (legacyName && (account === undefined || account === accountKey(legacyName))) {
-          const prompts = history.promptsByName.get(legacyName) ?? new Map<string, number>();
+        if (profileName && (account === undefined || account === accountKey(profileName))) {
+          const prompts = history.promptsByName.get(profileName) ?? new Map<string, number>();
           prompts.set(record.promptId, Math.max(prompts.get(record.promptId) ?? -Infinity, parsedTime));
-          history.promptsByName.set(legacyName, prompts);
+          history.promptsByName.set(profileName, prompts);
         }
-        const key = id ?? legacyName;
+        const key = id ?? profileName;
         if (key) {
           const histories = id === undefined ? history.promptsByLegacyName : history.promptsById;
           const prompts = histories.get(key) ?? new Map<string, number>();
           prompts.set(record.promptId, Math.max(prompts.get(record.promptId) ?? -Infinity, parsedTime));
           histories.set(key, prompts);
-        }
-        if (typeof id === 'string') {
-          history.planById.set(id, newerPlan(history.planById.get(id), { time: parsedTime, nonFree: false }));
-        }
-      } else if (record.event === 'profile-skipped' && 'reason' in record && record.reason === 'non-free-account') {
-        if (!Number.isFinite(parsedTime)) throw new Error(`Invalid profile event in prompt log: ${name}`);
-        const id = 'profileId' in record ? record.profileId : undefined;
-        if (id !== undefined && (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id))) {
-          throw new Error(`Invalid profile event in prompt log: ${name}`);
-        }
-        if (typeof id === 'string') {
-          history.planById.set(id, newerPlan(history.planById.get(id), { time: parsedTime, nonFree: true }));
         }
       }
     }

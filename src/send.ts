@@ -5,6 +5,7 @@ import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, LoginRequiredError, NonFreeAccountError, runChat } from './chat.ts';
 import { AccessBlockedError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
+import { checkAccessCooldown, deferAccess } from './browser/inspect.ts';
 import { assertDedicatedDirectory, listProfiles, removeProfile } from './browser/profiles.ts';
 import { generateBatches } from './prompts/generate.ts';
 import { accountKey, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
@@ -15,6 +16,7 @@ const roundsPerSession = 5;
 const minVisitGapMs = 30_000;
 const minSendGapMs = 30_000;
 const pacingJitterMs = 15_000;
+const ineligibleProfileTtlMs = 24 * 60 * 60_000;
 class DuplicateAccountError extends Error {}
 
 export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {
@@ -23,11 +25,23 @@ export async function send(root: string, profileName?: string, seed: string = ra
   const selectedProfiles = listProfiles(root, profileName);
   if (!selectedProfiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
   const logs = join(base, 'logs');
-  if (!dryRun) await assertStandardUser();
+  if (!dryRun) {
+    await assertStandardUser();
+    checkAccessCooldown(root);
+  }
   const history = readSendHistory(logs);
-  const promptBatches = generateBatches(selectedProfiles.map(profile => profile.id), seed,
-    sessionCount * roundsPerSession, new Map(selectedProfiles.map(profile => [profile.id, promptHistoryFor(history, profile)])));
-  const batches = selectedProfiles.map((profile, index) => ({
+  // History can defer a visit, never authorize a submission. Only live observations renew the deferral.
+  const deferred: { profile: string; profileId: string; reason: string }[] = [];
+  const profiles = selectedProfiles.filter(profile => {
+    const latest = history.latestById.get(profile.id);
+    if (profileName !== undefined || !latest || latest.name !== profile.name.toLowerCase() ||
+        latest.result === 'free' || startedAt - latest.time >= ineligibleProfileTtlMs) return true;
+    deferred.push({ profile: profile.name, profileId: profile.id, reason: latest.result });
+    return false;
+  });
+  const promptBatches = generateBatches(profiles.map(profile => profile.id), seed,
+    sessionCount * roundsPerSession, new Map(profiles.map(profile => [profile.id, promptHistoryFor(history, profile)])));
+  const batches = profiles.map((profile, index) => ({
     profile,
     accountId: undefined as string | undefined,
     email: undefined as string | undefined,
@@ -37,6 +51,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
   }));
   if (dryRun) {
     console.log(JSON.stringify({ seed, profiles: batches.map(({ profile, sessions }) => ({ name: profile.name, sessions })),
+      ...(deferred.length && { deferred: deferred.map(({ profile, reason }) => ({ name: profile, reason })) }),
       accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts' }, null, 2));
     return;
   }
@@ -46,7 +61,11 @@ export async function send(root: string, profileName?: string, seed: string = ra
   const log = (event: string, details: Record<string, unknown> = {}) => {
     appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...details }) + '\n', 'utf8');
   };
-  log('started', { command: 'send', seed, profiles: batches.length, logFile });
+  log('started', { command: 'send', seed, profiles: selectedProfiles.length, logFile });
+  for (const entry of deferred) {
+    log('profile-deferred', entry);
+    console.error(`${entry.profile}: not reopened after recent ${entry.reason}.`);
+  }
   const accountLocks = new Map<string, () => Promise<void>>();
   const profileLocks = new Set<() => Promise<void>>();
   const batchUsed = new Set<string>();
@@ -76,6 +95,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
         const { profile } = batch;
         const details = { profile: profile.name, profileId: profile.id, session: session + 1 };
         let sentInSession = false;
+        let blockedUntil: string | undefined;
         try {
           if (!batch.releaseProfile) {
             const release = await tryAcquirePathLock(profile.path);
@@ -107,6 +127,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
             continue;
           }
           await pace(lastVisitEnd, minVisitGapMs);
+          checkAccessCooldown(root);
           if (isProfileRunning(profile)) {
             await dropBatch(batch);
             failed = true;
@@ -151,6 +172,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
               beforeSend: () => pace(lastSend, minSendGapMs),
               onEvent: (event, prompt) => {
                 if (event === 'sending') {
+                  checkAccessCooldown(root);
                   sentInSession = true;
                   lastSend = Date.now();
                 }
@@ -159,6 +181,9 @@ export async function send(root: string, profileName?: string, seed: string = ra
               },
               onChallenge: event => log('challenge', { ...details, ...event }),
             });
+          } catch (error) {
+            if (error instanceof AccessBlockedError) blockedUntil = deferAccess(root, error.retryAt);
+            throw error;
           } finally {
             await browser.close();
             lastVisitEnd = Date.now();
@@ -204,8 +229,8 @@ export async function send(root: string, profileName?: string, seed: string = ra
           }
           failed = true;
           log('profile-failed', { ...details, error: String(error) });
-          const reason = error instanceof AccessBlockedError
-            ? 'Access blocked; stopping further submissions in every profile.'
+          const reason = blockedUntil
+            ? `Access blocked; stopping all sends until ${blockedUntil}. Check ChatGPT manually.`
             : 'The session failed; review its result before sending again.';
           log('batch-stopped', { ...details, reason });
           const next = error instanceof LoginRequiredError

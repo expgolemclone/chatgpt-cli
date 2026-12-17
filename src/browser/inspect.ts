@@ -47,24 +47,37 @@ export function classifyProfile(account: Account, loginVisible: boolean, expecte
   return result('logged_out', 'login_surface_without_authenticated_identity');
 }
 
-function writeAccessState(path: string, nextAllowed: number): void {
-  replaceRegularFile(join(path, '.gpt-usage-access.json'),
-    JSON.stringify({ next_allowed_at: new Date(nextAllowed).toISOString() }));
+function nextAccessTime(path: string): number {
+  assertProfileDirectory(path, true);
+  const document = readRegularFile(join(path, '.gpt-usage-access.json'));
+  if (document === undefined) return 0;
+  let next: unknown;
+  try { next = (JSON.parse(document) as { next_allowed_at?: unknown }).next_allowed_at; }
+  catch { throw new InspectionError('access_state_invalid'); }
+  if (typeof next !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(next) || !Number.isFinite(Date.parse(next))) {
+    throw new InspectionError('access_state_invalid');
+  }
+  return Date.parse(next);
+}
+
+function writeAccessState(path: string, nextAllowed: number): string {
+  const until = new Date(nextAllowed).toISOString();
+  replaceRegularFile(join(path, '.gpt-usage-access.json'), JSON.stringify({ next_allowed_at: until }));
+  return until;
+}
+
+export function checkAccessCooldown(path: string, now = Date.now()): void {
+  const next = nextAccessTime(path);
+  if (now < next) throw new InspectionError('access_cooldown_until_' + new Date(next).toISOString());
 }
 
 export function claimAccess(path: string, now = Date.now()): void {
-  assertProfileDirectory(path, true);
-  const document = readRegularFile(join(path, '.gpt-usage-access.json'));
-  if (document !== undefined) {
-    let next: unknown;
-    try { next = (JSON.parse(document) as { next_allowed_at?: unknown }).next_allowed_at; }
-    catch { throw new InspectionError('access_state_invalid'); }
-    if (typeof next !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(next) || !Number.isFinite(Date.parse(next))) {
-      throw new InspectionError('access_state_invalid');
-    }
-    if (now < Date.parse(next)) throw new InspectionError('access_cooldown_until_' + next);
-  }
+  checkAccessCooldown(path, now);
   writeAccessState(path, now + 5 * 60_000);
+}
+
+export function deferAccess(path: string, retryAt = 0): string {
+  return writeAccessState(path, Math.max(nextAccessTime(path), Date.now() + 30 * 60_000, retryAt));
 }
 
 /** Classify the current page only after navigation, access, and login signals settle. */
@@ -141,7 +154,7 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
     return result('unknown', `browser_launch:${reason}`);
   }
   const inspection = await observeProfile(profile, options, emailPattern.test(profile.name) ? profile.name : undefined);
-  if (/http_(403|429)|access_blocked/.test(inspection.reason)) writeAccessState(profile.path, Date.now() + 30 * 60_000);
+  if (/http_(403|429)|access_blocked/.test(inspection.reason)) deferAccess(profile.path);
   return inspection;
 }
 

@@ -289,7 +289,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
   } catch (error) {
     options.signal?.throwIfAborted();
     if (error instanceof AccessBlockedError) throw error;
-    if (account.block) throw new AccessBlockedError(`HTTP ${account.block.status} ${account.block.path}`, { cause: error });
+    if (account.block) throw new AccessBlockedError(account.block, { cause: error });
     if (account.challengeLimit) throw account.challengeLimit;
     if (account.challenges?.size) {
       throw new CloudflareChallengeError(`Cloudflare challenge prevented ${stage}. Stopping the batch.`, { cause: error });

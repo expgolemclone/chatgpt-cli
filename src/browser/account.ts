@@ -1,7 +1,14 @@
 import { setTimeout } from 'node:timers/promises';
 import type { Page, Request, Response } from 'playwright';
 
-export class AccessBlockedError extends Error {}
+interface HttpBlock { status: number; path: string; retryAt?: number }
+export class AccessBlockedError extends Error {
+  readonly retryAt: number | undefined;
+  constructor(reason: string | HttpBlock, options?: ErrorOptions) {
+    super(typeof reason === 'string' ? reason : `HTTP ${reason.status} ${reason.path}`, options);
+    if (typeof reason !== 'string') this.retryAt = reason.retryAt;
+  }
+}
 export class CloudflareChallengeError extends AccessBlockedError {}
 const loginName = /^(?:Log in(?: or sign up)?|Log back in|Sign in(?: again)?|ログイン(?:または新規登録)?|再度?ログイン|サインイン)$/i;
 const chatgptOrigin = 'https://chatgpt.com';
@@ -79,7 +86,7 @@ export interface Account {
   navigationStatus?: number;
   challenges?: Map<string, ChallengeResponse>;
   challengeLimit?: CloudflareChallengeError;
-  block?: { status: number; path: string };
+  block?: HttpBlock;
 }
 
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -112,26 +119,48 @@ export function parsePlan(value: unknown): Pick<Plan, 'personal' | 'sending'> {
 export function observeAccount(page: Page, origin: string, onChallenge?: AccessOptions['onChallenge']): { account: Account; dispose: () => void } {
   const account: Account = {};
   let identityRevision = 0;
-  let planRevision = 0;
+  const pendingPlans: Request[] = [];
+  let planIdentityRevision = 0;
+  let overlappingPlan: Plan | undefined;
   let consecutiveChallenges = 0;
   const identityPath = '/backend-api/me';
   const planPath = '/backend-api/accounts/check/';
   let latestIdentityRequest: Request | undefined;
-  let latestPlanRequest: Request | undefined;
   const onRequest = (request: Request) => {
     const target = new URL(request.url());
     if (target.origin !== origin) return;
     if (target.pathname.startsWith(planPath)) {
-      latestPlanRequest = request;
-      planRevision++;
+      const previous = pendingPlans.at(-1);
+      if (previous && (planIdentityRevision !== identityRevision || previous.url() !== request.url() ||
+          previous.method() !== 'GET' || request.method() !== 'GET' ||
+          previous.headers()['chatgpt-account-id'] !== request.headers()['chatgpt-account-id'])) {
+        pendingPlans.length = 0;
+      }
+      planIdentityRevision = identityRevision;
+      pendingPlans.push(request);
+      overlappingPlan = undefined;
       delete account.plan;
     }
     if (target.pathname === identityPath) {
+      // The initial identity lookup can run alongside the initial plan checks.
+      if (latestIdentityRequest) identityRevision++;
       latestIdentityRequest = request;
-      identityRevision++;
       // An identity request without a response is not evidence of being signed out.
       account.identity = { status: null, settled: false, validJson: false, email: null };
     }
+  };
+  const onRequestFailed = (request: Request) => {
+    const index = pendingPlans.indexOf(request);
+    if (index < 0) return;
+    // The app can cancel a duplicate GET when its concurrent check wins. Never
+    // reuse a plan that was already available before the refresh started.
+    if (request.failure()?.errorText !== 'net::ERR_ABORTED' || planIdentityRevision !== identityRevision) {
+      pendingPlans.splice(0, index + 1);
+      overlappingPlan = undefined;
+      return;
+    }
+    pendingPlans.splice(index, 1);
+    if (!pendingPlans.length && overlappingPlan) account.plan = overlappingPlan;
   };
   const onResponse = (response: Response) => {
     const target = new URL(response.url());
@@ -147,14 +176,17 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
     const status = response.status();
     if (mainDocument) {
       account.navigationStatus = status;
-      latestIdentityRequest = latestPlanRequest = undefined;
+      latestIdentityRequest = undefined;
       identityRevision++;
-      planRevision++;
+      pendingPlans.length = 0;
+      overlappingPlan = undefined;
       delete account.identity;
       delete account.plan;
     }
     if (mainDocument || identityRequest || planRequest || chatRequest) {
-      if (response.headers()['cf-mitigated'] === 'challenge') {
+      const headers = response.headers();
+      const challenged = headers['cf-mitigated'] === 'challenge';
+      if (challenged) {
         const request: ChallengeResponse['request'] = mainDocument ? 'document' : identityRequest ? 'identity'
           : planRequest ? 'plan' : target.pathname.startsWith('/backend-api/f/conversation') ? 'conversation' : 'sentinel';
         const challenge = { request, status };
@@ -163,38 +195,46 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
           account.challengeLimit ??= new CloudflareChallengeError('Cloudflare challenge detected 5 consecutive times. Stopping the batch.');
         }
         onChallenge?.({ phase: 'response', response: challenge });
-      } else {
-        if (status === 403 || status === 429) account.block = { status, path: target.pathname };
-        if (response.ok()) {
-          if (mainDocument) account.challenges?.clear();
-          else account.challenges?.delete(target.pathname);
-          if (!account.challenges?.size) consecutiveChallenges = 0;
-        }
+      } else if (response.ok()) {
+        if (mainDocument) account.challenges?.clear();
+        else account.challenges?.delete(target.pathname);
+        if (!account.challenges?.size) consecutiveChallenges = 0;
+      }
+      if ((status === 403 || status === 429) && (!challenged || headers['retry-after'])) {
+        const retry = headers['retry-after']?.trim() ?? '';
+        const until = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+        const retryAt = Math.max(account.block?.retryAt ?? 0, new Date(until).getTime() || 0);
+        account.block = { status, path: target.pathname, retryAt };
       }
     }
     if (identityRequest && request === latestIdentityRequest) {
-      const revision = ++identityRevision;
+      const revision = identityRevision;
       const identity: Identity = { status, settled: status !== 200, validJson: false, email: null };
       account.identity = identity;
       if (status === 200) void response.json().then((value: unknown) => {
         if (identityRevision === revision) Object.assign(identity, parseIdentity(value));
       }).catch(() => {}).finally(() => { identity.settled = true; });
     }
-    if (planRequest && request === latestPlanRequest) {
-      const revision = ++planRevision;
+    if (planRequest) {
+      const index = pendingPlans.indexOf(request);
+      if (index < 0) return;
+      // A response supersedes all older requests, even if its body is invalid.
+      pendingPlans.splice(0, index + 1);
       const plan: Plan = { status, settled: status !== 200, personal: '不明', sending: 'unknown' };
-      account.plan = plan;
+      if (pendingPlans.length) overlappingPlan = plan;
+      else account.plan = plan;
       if (status === 200) void response.json().then((value: unknown) => {
-        if (planRevision === revision) Object.assign(plan, parsePlan(value));
+        Object.assign(plan, parsePlan(value));
       }).catch(() => {}).finally(() => { plan.settled = true; });
     }
   };
   page.on('request', onRequest);
+  page.on('requestfailed', onRequestFailed);
   page.on('response', onResponse);
   return { account, dispose: () => {
     identityRevision++;
-    planRevision++;
     page.off('request', onRequest);
+    page.off('requestfailed', onRequestFailed);
     page.off('response', onResponse);
   } };
 }
@@ -206,7 +246,7 @@ export async function assertAccess(page: Page, account: Account, options: Access
   for (;;) {
     options.signal?.throwIfAborted();
     if (page.isClosed()) throw new Error('Automation tab was closed. No retry will be attempted.');
-    if (account.block) throw new AccessBlockedError(`HTTP ${account.block.status} ${account.block.path}`);
+    if (account.block) throw new AccessBlockedError(account.block);
     if (account.challengeLimit) throw account.challengeLimit;
     let snapshot: { indicators: ChallengeIndicator[]; responses: ChallengeResponse[] } | undefined;
     try {

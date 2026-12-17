@@ -10,7 +10,7 @@ const accountPath = '/backend-api/accounts/check/refresh';
 const body = (plan: string) => ({ accounts: { default: { account: { plan_type: plan } } } });
 const prompt = { id: 'fixture', text: 'fixture message' };
 
-function fixture() {
+function fixture(overlapAtStartup = false) {
   const emitter = new EventEmitter();
   const frame = {};
   const state: { text: string; sent: number; planRequests: number; composerReads: number; turns: number;
@@ -34,13 +34,18 @@ function fixture() {
   };
   const form = { filter() { return this; }, getByRole() { return neutral; } };
   const turns = { async count() { state.onTurnsCount?.(); return state.turns; } };
-  function start(path: string): Request {
+  function start(path: string, workspace = 'personal'): Request {
     if (path.startsWith('/backend-api/accounts/check/')) state.planRequests++;
     const request = {
       url: () => origin + path, isNavigationRequest: () => false, method: () => 'GET',
+      headers: () => ({ 'chatgpt-account-id': workspace }),
     } as unknown as Request;
     emitter.emit('request', request);
     return request;
+  }
+  function fail(request: Request, errorText = 'net::ERR_ABORTED'): void {
+    request.failure = () => ({ errorText });
+    emitter.emit('requestfailed', request);
   }
   function respond(request: Request, status: number, data: unknown, headers: Record<string, string> = {}): void {
     const response = {
@@ -62,15 +67,19 @@ function fixture() {
     locator: (selector: string) => selector === 'form' ? form
       : selector === '[data-talvt-turn-state]' ? turns : neutral,
     goto: async () => {
-      respond(start('/backend-api/me'), 200, { email: 'fixture@example.test' });
-      respond(start(accountPath), 200, body('free'));
+      const identity = start('/backend-api/me');
+      const initial = start(accountPath);
+      const duplicate = overlapAtStartup && start(accountPath);
+      respond(identity, 200, { email: 'fixture@example.test' });
+      respond(initial, 200, body('free'));
+      if (duplicate) fail(duplicate);
       await Promise.resolve();
     },
     waitForResponse: async () => ({ ok: () => true, status: () => 200 }),
     evaluate: async () => true,
     evaluateHandle: async () => { state.snapshots++; return { dispose: async () => { state.disposed++; } }; },
   }) as unknown as Page;
-  return { page, state, start, respond };
+  return { page, state, start, respond, fail };
 }
 
 const options = { url: origin + '/', pollMs: 1, readyTimeoutMs: 100, answerTimeoutMs: 100 };
@@ -112,6 +121,54 @@ test('an in-flight native plan refresh resolves before a single submission', asy
   assert.equal(f.state.sent, 1);
   assert.equal(f.state.planRequests, 2, 'The runner must not initiate another plan request.');
   assert.deepEqual(events, ['sending', 'sent', 'completed']);
+});
+
+test('an aborted duplicate waits for the overlapping native check, even during body parsing', async () => {
+  for (const abortAt of ['before-response', 'during-body', 'after-body'] as const) {
+    const f = fixture(true);
+    let aborted = false;
+    let parsed = false;
+    await runChat(f.page, [prompt], {
+      ...options,
+      beforeSend: async () => {
+        const first = f.start(accountPath);
+        const duplicate = f.start(accountPath);
+        const abort = () => { aborted = true; f.fail(duplicate); };
+        if (abortAt === 'before-response') abort();
+        f.respond(first, 200, new Promise(resolve => setTimeout(() => {
+          parsed = true;
+          resolve(body('free'));
+        }, 10)));
+        if (abortAt === 'during-body') abort();
+        if (abortAt === 'after-body') setTimeout(abort, 20);
+      },
+      onEvent: event => {
+        if (event === 'sending') assert.ok(aborted && parsed, abortAt);
+      },
+    });
+    assert.equal(f.state.sent, 1);
+    assert.equal(f.state.planRequests, 4);
+  }
+});
+
+test('an aborted or failed check cannot revive stale, unrelated, or superseded Free evidence', async () => {
+  for (const mode of ['stale', 'other-url', 'other-workspace', 'identity-refresh', 'network-error', 'paid', 'invalid'] as const) {
+    const f = fixture();
+    await assert.rejects(runChat(f.page, [prompt], {
+      ...options,
+      beforeSend: async () => {
+        const first = f.start(accountPath);
+        if (mode === 'stale') f.respond(first, 200, body('free'));
+        const latest = f.start(mode === 'other-url' ? accountPath + '?different=1' : accountPath,
+          mode === 'other-workspace' ? 'work' : 'personal');
+        if (mode !== 'stale') f.respond(first, 200, body(mode === 'paid' ? 'plus' : 'free'));
+        if (mode === 'identity-refresh') f.respond(f.start('/backend-api/me'), 200, { email: 'fixture@example.test' });
+        if (mode === 'invalid') f.respond(latest, 200, {});
+        f.fail(latest, mode === 'network-error' ? 'net::ERR_FAILED' : 'net::ERR_ABORTED');
+      },
+    }), mode === 'paid' ? NonFreeAccountError : ProfileNotReadyError, mode);
+    assert.equal(f.state.sent, 0, mode);
+  }
 });
 
 test('a pending refresh never authorizes paid, unauthorized, invalid, or absent plan evidence', async () => {
@@ -196,14 +253,19 @@ test('a turn snapshot taken during a plan refresh is replaced before submission'
   assert.equal(f.state.disposed, 2);
 });
 
-test('a late access block while collecting prior turns prevents submission', async () => {
+test('a late access block prevents submission and preserves the server retry time', async () => {
+  const until = new Date(Date.now() + 2 * 60 * 60_000).toUTCString();
   for (const status of [403, 429]) {
     const f = fixture();
+    const start = Date.now();
     f.state.onTurnsCount = () => {
       delete f.state.onTurnsCount;
-      f.respond(f.start('/backend-api/sentinel/test'), status, {});
+      f.respond(f.start('/backend-api/sentinel/test'), status, {}, status === 403
+        ? { 'cf-mitigated': 'challenge', 'retry-after': until } : { 'retry-after': '7200' });
     };
-    await assert.rejects(runChat(f.page, [prompt], options), AccessBlockedError);
+    await assert.rejects(runChat(f.page, [prompt], options), (error: unknown) =>
+      error instanceof AccessBlockedError && (status === 403 ? error.retryAt === Date.parse(until)
+        : (error.retryAt ?? 0) >= start + 7_200_000));
     assert.equal(f.state.sent, 0, String(status));
   }
 });

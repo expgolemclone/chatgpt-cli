@@ -42,10 +42,13 @@ function fixture() {
     }
   `;
   const chat = `
+    import { CloudflareChallengeError } from ${JSON.stringify(new URL('../src/browser/account.ts', import.meta.url).href)};
     export class AccountMismatchError extends Error {}
     export class LoginRequiredError extends Error {}
     export class NonFreeAccountError extends Error {}
     export async function runChat(page, prompts, options) {
+      if (process.env.FIXTURE_BLOCKED === page.name) throw new CloudflareChallengeError('Cloudflare challenge timed out');
+      if (process.env.FIXTURE_MISMATCH === page.name) throw new AccountMismatchError('account changed');
       if (process.env.FIXTURE_PAID === page.name) throw new NonFreeAccountError('paid');
       if (process.env.FIXTURE_LOGOUT === page.name) throw new LoginRequiredError('signed out');
       if (process.env.FIXTURE_UNCERTAIN === page.name) throw new Error('sign-in uncertain');
@@ -110,12 +113,12 @@ function fixture() {
   return { directory, root, logs, trace, run, start, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
-test('cached paid profiles are checked, and confirmed signed-out profiles are deleted', () => {
+test('expired non-free observations are checked again, and confirmed signed-out profiles are deleted', () => {
   const f = fixture();
   try {
     const paid = createNamedProfile(f.root, 'paid');
     mkdirSync(f.logs, { recursive: true });
-    const oldLog = JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped',
+    const oldLog = JSON.stringify({ time: new Date(Date.now() - 24 * 60 * 60_000).toISOString(), event: 'profile-skipped',
       profile: paid.name, profileId: paid.id, reason: 'non-free-account' }) + '\n';
     writeFileSync(join(f.logs, 'old.jsonl'), oldLog);
     const preview = f.run(['send', '--dry-run', '--seed', 'fixture']);
@@ -137,20 +140,48 @@ test('cached paid profiles are checked, and confirmed signed-out profiles are de
   } finally { f.dispose(); }
 });
 
-test('paid profiles are visited once per run and never receive messages', () => {
+test('collection runs avoid repeated visits to recently confirmed ineligible profiles without authorizing sends from history', () => {
   const f = fixture();
   try {
     const paid = createNamedProfile(f.root, 'paid');
-    for (let run = 0; run < 2; run++) {
-      const result = f.run(['send'], { FIXTURE_PAID: paid.name });
-      assert.equal(result.status, 0, result.stdout + result.stderr);
-      assert.match(result.stderr, /skipped because the account is not Free/);
-      assert.equal(existsSync(paid.path), true);
-    }
-    assert.equal(f.traces().filter(event => event.event === 'launch').length, 2);
+    const mismatch = createNamedProfile(f.root, 'mismatch');
+    const settings = { FIXTURE_PAID: paid.name, FIXTURE_MISMATCH: mismatch.name };
+    const first = f.run(['send'], settings);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
+    assert.match(first.stderr, /skipped because the account is not Free/);
+    assert.match(first.stderr, /account-mismatch/);
+    const preview = f.run(['send', '--dry-run']);
+    assert.deepEqual(JSON.parse(preview.stdout).profiles, []);
+    const repeated = f.run(['send']);
+    assert.equal(repeated.status, 0, repeated.stderr);
+    assert.deepEqual(f.traces().filter(e => e.event === 'launch').map(e => e.profile), [mismatch.name, paid.name]);
+    const explicit = f.run(['send', '--profile', paid.name], settings);
+    assert.equal(explicit.status, 0, explicit.stderr);
+    assert.match(explicit.stderr, /skipped because the account is not Free/);
+    assert.equal(f.traces().filter(e => e.event === 'launch').length, 3);
+    assert.equal(existsSync(paid.path), true);
     const records = readdirSync(f.logs).flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
     assert.equal(records.some(record => record.event === 'sending'), false);
+  } finally { f.dispose(); }
+});
+
+test('an access rejection prevents further browser visits across send processes but not previews', () => {
+  const f = fixture();
+  try {
+    const blocked = createNamedProfile(f.root, 'a-blocked');
+    const next = createNamedProfile(f.root, 'b-next');
+    const first = f.run(['send'], { FIXTURE_BLOCKED: blocked.name });
+    assert.equal(first.status, 1);
+    assert.match(first.stderr, /Cloudflare challenge timed out/);
+    assert.equal(f.run(['send', '--dry-run']).status, 0);
+    for (const args of [['send'], ['send', '--profile', next.name]]) {
+      const repeated = f.run(args);
+      assert.equal(repeated.status, 1);
+      assert.match(repeated.stderr, /until/i);
+    }
+    assert.deepEqual(f.traces().map(e => e.event), ['launch', 'close']);
+    assert.ok(existsSync(blocked.path));
   } finally { f.dispose(); }
 });
 

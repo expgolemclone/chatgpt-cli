@@ -198,9 +198,11 @@ const commands: Record<string, Command> = {
       'Start with --dry-run. Close dedicated Edge profile windows before sending.',
       'It visits Free profiles in 5 loops, with 5 rounds per visit and at least 30 seconds (plus jitter) between profile visits and submissions.',
       'Confirmed signed-out profiles are deleted, including their browser data. In-use and uncertain profiles are kept.',
-      'Non-free profiles are checked for sign-in but never sent messages. Any paid workspace makes a profile non-free for send.',
+      'Any paid workspace makes a profile ineligible. Free status is always verified before sending.',
+      'Collection runs defer non-free and mismatched profiles for 24 hours. An explicit --profile NAME checks live before sending.',
       'Uses a non-elevated terminal. Checks challenges without interacting with verification controls.',
       'Stops on five consecutive Cloudflare challenge responses or other unresolved access or session failures.',
+      'Access blocks pause all sends for at least 30 minutes, longer if requested by the server.',
     ].join('\n'),
     async run(root, { profile: name, seed, 'dry-run': dryRun }) {
       const { send } = await import('./send.ts');
