@@ -7,14 +7,16 @@ import { BusinessAccountError, ProfileNotReadyError, runChat } from '../src/chat
 
 const origin = 'https://chatgpt.com';
 const accountPath = '/backend-api/accounts/check/refresh';
-const body = (plan: string) => ({ accounts: { default: { account: { plan_type: plan } } } });
+const body = (plan: string) => ({
+  accounts: { default: { account: { structure: 'personal', is_deactivated: false, plan_type: plan } } },
+});
 const prompt = { id: 'fixture', text: 'fixture message' };
 
 function fixture(overlapAtStartup = false) {
   const emitter = new EventEmitter();
   const frame = {};
   const state: { text: string; sent: number; planRequests: number; composerReads: number; turns: number;
-    snapshots: number; disposed: number; onComposerRead?: () => void; onTurnsCount?: () => void } = {
+    snapshots: number; disposed: number; onEditable?: () => void; onComposerRead?: () => void; onTurnsCount?: () => void } = {
       text: '', sent: 0, planRequests: 0, composerReads: 0, turns: 0, snapshots: 0, disposed: 0,
     };
   const neutral = {
@@ -23,7 +25,7 @@ function fixture(overlapAtStartup = false) {
   };
   const composer = {
     filter() { return this; }, first() { return this; },
-    async isVisible() { return true; }, async isEditable() { return true; },
+    async isVisible() { return true; }, async isEditable() { state.onEditable?.(); return true; },
     async fill(value: string) { state.text = value; },
     async evaluate() { state.composerReads++; state.onComposerRead?.(); return state.text; },
   };
@@ -92,20 +94,30 @@ test('a different account cannot receive a profile batch', async () => {
 
 test('verified identity selects prompts before filling, and a duplicate can stop before submission', async () => {
   const blocked = fixture();
-  await assert.rejects(runChat(blocked.page, [prompt], { ...options, onAccount: email => {
+  await assert.rejects(runChat(blocked.page, email => {
     assert.equal(email, 'fixture@example.test');
     throw new Error('duplicate');
-  } }), /duplicate/);
+  }, options), /duplicate/);
   assert.equal(blocked.state.sent, 0);
   assert.equal(blocked.state.text, '');
 
   const selected = fixture();
-  let chosen = prompt;
-  await runChat(selected.page, { nextTurn: index => index === 0 ? chosen : null }, { ...options, onAccount: () => {
-    chosen = { id: 'selected', text: 'account-specific message' };
+  selected.state.onEditable = () => {
+    delete selected.state.onEditable;
+    const pending = selected.start(accountPath);
+    setTimeout(() => selected.respond(pending, 200, body('plus')), 10);
+  };
+  const sent: string[] = [];
+  await runChat(selected.page, async (email, plan) => {
+    assert.equal(email, 'fixture@example.test');
+    assert.equal(plan, 'plus');
+    assert.equal(selected.state.text, '');
+    return [prompt, { id: 'selected', text: 'account-specific message' }];
+  }, { ...options, onEvent: (event, current, round) => {
+    if (event === 'sending') sent.push(`${round}:${current.id}:${selected.state.text}`);
   } });
-  assert.equal(selected.state.sent, 1);
-  assert.equal(selected.state.text, 'account-specific message');
+  assert.equal(selected.state.sent, 2);
+  assert.deepEqual(sent, ['1:fixture:fixture message', '2:selected:account-specific message']);
 });
 
 test('an in-flight native plan refresh resolves before a single submission for both Free and Plus', async () => {

@@ -1,8 +1,7 @@
 import { basename } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { JSHandle, Locator, Page, Response } from 'playwright';
-import type { Prompt } from './prompts/engine.ts';
-import type { ReplySnapshot } from './prompts/reply.ts';
+import type { Prompt } from './prompts/generate.ts';
 import { AccessBlockedError, CloudflareChallengeError, assertAccess, isLoginSurface, observeAccount,
   type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
 import { classifyProfile, inspectPage } from './browser/inspect.ts';
@@ -15,16 +14,13 @@ export class BusinessAccountError extends Error {
   constructor(message: string, email?: string) { super(message); this.email = email; }
 }
 
-export interface ChatSession {
-  nextTurn(turnIndex: number, lastReply?: ReplySnapshot): Prompt | null | Promise<Prompt | null>;
-}
+type SelectPrompts = (email: string, personalPlan: Plan['personal']) => Prompt[] | Promise<Prompt[]>;
 
 export interface ChatOptions extends AccessOptions {
   url?: string;
   readyTimeoutMs?: number;
   answerTimeoutMs?: number;
   expectedEmail?: string;
-  onAccount?: (email: string, personalPlan: Plan['personal']) => void | Promise<void>;
   beforeSend?: () => Promise<void>;
   onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt, round: number) => void;
 }
@@ -63,32 +59,6 @@ function hasCompletedReply(
   }, { prior, submitted });
 }
 
-async function readReply(page: Page): Promise<ReplySnapshot> {
-  return page.evaluate(() => {
-    const turn = Array.from(document.querySelectorAll('[data-talvt-turn-state]')).at(-1);
-    if (!turn) return { text: '', codeBlocks: [], hasImage: false };
-    const hasImage = turn.querySelector('[data-testid="generated-image-gallery"]') !== null;
-    const heading = turn.querySelector<HTMLElement>('[data-conversation-role="assistant"]');
-    const container = heading?.parentElement ?? turn.querySelector<HTMLElement>('[data-turn-activity-window]');
-    if (!container) return { text: '', codeBlocks: [], hasImage };
-    const codeBlocks = Array.from(container.querySelectorAll('pre')).map(pre => {
-      const code = pre.querySelector('code');
-      const target = code ?? pre;
-      const langClass = Array.from(target.classList).find(name => name.startsWith('language-'));
-      return {
-        language: langClass ? langClass.slice('language-'.length) : '',
-        code: (target.textContent ?? '').trim(),
-      };
-    }).filter(block => block.code.length > 0);
-    const parts = Array.from(container.children)
-      .filter(child => child !== heading)
-      .map(child => (child instanceof HTMLElement ? child.innerText : child.textContent ?? '').trim())
-      .filter(Boolean);
-    const text = parts.join('\n').trim();
-    return { text, codeBlocks, hasImage };
-  });
-}
-
 interface ImageTurn {
   prompt: Prompt;
   expectedEmail?: string;
@@ -96,15 +66,9 @@ interface ImageTurn {
   save: (turn: Locator) => Promise<void>;
 }
 
-/** Free batches and single Plus images share one guarded submission and acknowledgement path. */
-export async function runChat(page: Page, request: Prompt[] | ChatSession | ImageTurn, options: ChatOptions = {}): Promise<void> {
-  const image = !Array.isArray(request) && 'save' in request ? request : undefined;
-  const session = !Array.isArray(request) && 'nextTurn' in request ? request : undefined;
-  const nextPrompt = async (index: number, lastReply?: ReplySnapshot): Promise<Prompt | null> => {
-    if (image) return index === 0 ? image.prompt : null;
-    if (session) return session.nextTurn(index, lastReply);
-    return (request as Prompt[])[index] ?? null;
-  };
+/** Select the entire text session once, after the browser confirms the account. */
+export async function runChat(page: Page, request: Prompt[] | SelectPrompts | ImageTurn, options: ChatOptions = {}): Promise<void> {
+  const image = 'save' in request ? request : undefined;
   const url = options.url ?? 'https://chatgpt.com/';
   const origin = new URL(url).origin;
   const pollMs = options.pollMs ?? 500;
@@ -170,22 +134,17 @@ export async function runChat(page: Page, request: Prompt[] | ChatSession | Imag
     const composer = page.getByRole('textbox', {
       name: /ChatGPT に聞く|Ask anything|Ask ChatGPT|Message ChatGPT/i,
     }).filter({ visible: true }).first();
-    let lastReply: ReplySnapshot | undefined;
-    for (let index = 0; ; index++) {
-      let prompt: Prompt | null = null;
-      if (index > 0) {
-        prompt = await nextPrompt(index, lastReply);
-        if (!prompt) break;
-      }
+    const waitForComposer = async () => {
       stage = 'readiness';
       const readiness = { signedIn: false, planConfirmed: false, composerVisible: false, composerEditable: false, generating: false };
       try {
         await waitUntil(async () => {
-          readiness.signedIn = Boolean(account.identity?.email);
-          readiness.planConfirmed = hasRequiredPlan();
           readiness.composerVisible = await composer.isVisible();
           readiness.composerEditable = readiness.composerVisible && await composer.isEditable();
           readiness.generating = await stopped.isVisible();
+          // DOM reads can overlap a native refresh. Select prompts only from a settled account.
+          readiness.signedIn = Boolean(account.identity?.email);
+          readiness.planConfirmed = hasRequiredPlan();
           return readiness.signedIn && readiness.planConfirmed && readiness.composerEditable && !readiness.generating;
         }, readyTimeoutMs, 'Signed-in composer');
       } catch (error) {
@@ -204,12 +163,12 @@ export async function runChat(page: Page, request: Prompt[] | ChatSession | Imag
         }
         throw error;
       }
-      if (index === 0) {
-        if (!image) await options.onAccount?.(account.identity!.email!, account.plan?.personal ?? '不明');
-        prompt = await nextPrompt(0, undefined);
-        if (!prompt) break;
-      }
-      const currentPrompt = prompt!;
+    };
+    await waitForComposer();
+    const prompts = typeof request === 'function' ? await request(account.identity!.email!, account.plan!.personal)
+      : Array.isArray(request) ? request : [request.prompt];
+    for (const [index, currentPrompt] of prompts.entries()) {
+      if (index > 0) await waitForComposer();
       stage = 'submission';
       const references = image?.references ?? [];
       const names = references.map(file => basename(file));
@@ -311,7 +270,6 @@ export async function runChat(page: Page, request: Prompt[] | ChatSession | Imag
         options.onEvent?.('sent', currentPrompt, index + 1);
         await waitUntil(async () => !(await stopped.isVisible()) && hasCompletedReply(page, priorTurns, image ? filledText : null),
           answerTimeoutMs, 'Assistant answer');
-        if (!image) lastReply = await readReply(page);
       } finally {
         await priorTurns?.dispose().catch(() => {});
       }

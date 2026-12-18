@@ -192,11 +192,11 @@ const commands: Record<string, Command> = {
     },
   },
   send: {
-    description: 'Send reply-driven prompt sessions to signed-in Free and Plus profiles.',
+    description: 'Send fictional enterprise case studies to signed-in Free and Plus profiles.',
     options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed },
     notes: [
       'Start with --dry-run. Close dedicated Edge profile windows before sending.',
-      'It visits Free and Plus profiles across 4-6 reply-driven sessions (2-5 rounds each), using live Wikipedia concepts and cross-profile meme relays, with at least 30 seconds (plus jitter) between visits and submissions.',
+      'Each profile gets 5 sessions of 5 questions on engineering, data systems, Codex, API costs, and ChatGPT Business. Visits and submissions are spaced by at least 30 seconds plus jitter.',
       'Confirmed signed-out profiles are deleted, including their browser data. In-use and uncertain profiles are kept.',
       'Any Business workspace makes a profile ineligible. Plan eligibility is always verified before sending.',
       'Collection runs defer Business and mismatched profiles for 24 hours. An explicit --profile NAME checks live before sending.',
