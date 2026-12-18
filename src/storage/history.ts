@@ -14,10 +14,13 @@ export interface SendHistory {
   promptsByLegacyName: Map<string, Map<string, number>>;
   promptsByAccount: Map<string, Map<string, number>>;
   overlappingAccounts: Set<string>;
+  usageLimitedUntil: Map<string, number>;
   promptsByName: Map<string, Map<string, number>>;
   latestById: Map<string, ProfileObservation>;
 }
 
+const isProfileId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id);
+const isAccountId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id);
 export const accountKey = (email: string): string => createHash('sha256').update(email.toLowerCase()).digest('hex');
 
 export function profilePlanHint(history: SendHistory, profile: Profile): 'plus' | 'free' | 'unknown' {
@@ -46,7 +49,7 @@ export function promptHistoryForAccount(history: SendHistory, email: string): Ma
 export function readSendHistory(directory: string, since = Infinity): SendHistory {
   const history: SendHistory = {
     promptsById: new Map(), promptsByLegacyName: new Map(), promptsByAccount: new Map(), promptsByName: new Map(),
-    latestById: new Map(), overlappingAccounts: new Set(),
+    latestById: new Map(), overlappingAccounts: new Set(), usageLimitedUntil: new Map(),
   };
   const entry = lstatSync(directory, { throwIfNoEntry: false });
   if (!entry) return history;
@@ -64,6 +67,19 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
       const parsedTime = 'time' in record && typeof record.time === 'string' ? Date.parse(record.time) : Number.NaN;
       // Account locks last until the run finishes, even after its final submission.
       if ((record.event === 'sending' || record.event === 'finished') && parsedTime >= since) overlaps = true;
+      if (record.event === 'profile-failed' && 'usageLimitedUntil' in record) {
+        const until = typeof record.usageLimitedUntil === 'string' ? Date.parse(record.usageLimitedUntil) : NaN;
+        const profile = 'profileId' in record ? record.profileId : undefined;
+        const account = 'accountId' in record ? record.accountId : undefined;
+        if (!Number.isFinite(until) || !isProfileId(profile) || (account !== undefined && !isAccountId(account))) {
+          throw new Error(`Invalid usage limit in prompt log: ${name}`);
+        }
+        // Profile IDs and verified account hashes have distinct lengths. Either one can defer a send.
+        for (const id of [profile, account]) {
+          if (id) history.usageLimitedUntil.set(id, Math.max(until, history.usageLimitedUntil.get(id) ?? 0));
+        }
+        continue;
+      }
       let result: ProfileObservation['result'];
       let observedPlan: ProfileObservation['plan'];
       if (record.event === 'sending') {
@@ -75,7 +91,7 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
       } else continue;
 
       const id = 'profileId' in record ? record.profileId : undefined;
-      if (!Number.isFinite(parsedTime) || (id !== undefined && (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)))) {
+      if (!Number.isFinite(parsedTime) || (id !== undefined && !isProfileId(id))) {
         throw new Error(`Invalid ${record.event === 'sending' ? 'sending' : 'profile'} event in prompt log: ${name}`);
       }
       const profileName = 'profile' in record && typeof record.profile === 'string' && record.profile
@@ -91,7 +107,7 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
           throw new Error(`Invalid sending event in prompt log: ${name}`);
         }
         const account = 'accountId' in record ? record.accountId : undefined;
-        if (account !== undefined && (typeof account !== 'string' || !/^[0-9a-f]{64}$/.test(account))) {
+        if (account !== undefined && !isAccountId(account)) {
           throw new Error(`Invalid sending event in prompt log: ${name}`);
         }
         if (typeof account === 'string') {

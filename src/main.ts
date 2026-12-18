@@ -202,8 +202,10 @@ const commands: Record<string, Command> = {
       'Free profiles with a Business workspace are skipped. The current account and plan are checked before sending.',
       'Collection runs defer Business and mismatched profiles for 24 hours. An explicit --profile NAME checks live before sending.',
       'Uses a non-elevated terminal. Notifies you if Edge needs manual verification. Does not interact with verification controls.',
-      'Stops on five consecutive Cloudflare challenge responses or other unresolved access or session failures.',
-      'Access blocks pause all sends for at least 30 minutes, longer if requested by the server.',
+      'Profile failures are not retried. Other profiles continue. Any failure results in exit code 1 after the summary.',
+      'A usage limit pauses only that account for 30 minutes, including explicit --profile sends.',
+      'HTTP 403/429 and request throttling stop all sends. Cloudflare verification stops all sends if unresolved or challenged five times in a row.',
+      'Shared access blocks last at least 30 minutes, longer if requested by the server.',
     ].join('\n'),
     async run(root, { profile: name, seed, 'dry-run': dryRun }) {
       const { send } = await import('./send.ts');

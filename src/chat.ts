@@ -2,7 +2,7 @@ import { basename } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { JSHandle, Locator, Page, Response } from 'playwright';
 import type { Prompt } from './prompts/generate.ts';
-import { AccessBlockedError, CloudflareChallengeError, assertAccess, isLoginSurface, observeAccount,
+import { AccessBlockedError, AccountUsageLimitError, CloudflareChallengeError, assertAccess, isLoginSurface, observeAccount,
   type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
 import { classifyProfile, inspectPage } from './browser/inspect.ts';
 import { isInstant, selectInstant } from './browser/instant.ts';
@@ -352,9 +352,9 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
     }
   } catch (error) {
     options.signal?.throwIfAborted();
-    if (error instanceof AccessBlockedError) throw error;
     if (account.block) throw new AccessBlockedError(account.block, { cause: error });
     if (account.challengeLimit) throw account.challengeLimit;
+    if (error instanceof AccessBlockedError && !(error instanceof AccountUsageLimitError)) throw error;
     if (account.challenges?.size) {
       throw new CloudflareChallengeError(`Cloudflare challenge prevented ${stage}. Stopping the batch.`, { cause: error });
     }

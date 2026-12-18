@@ -76,8 +76,10 @@ export function claimAccess(path: string, now = Date.now()): void {
   writeAccessState(path, now + 5 * 60_000);
 }
 
+export const accessCooldownMs = 30 * 60_000;
+
 export function deferAccess(path: string, retryAt = 0): string {
-  return writeAccessState(path, Math.max(nextAccessTime(path), Date.now() + 30 * 60_000, retryAt));
+  return writeAccessState(path, Math.max(nextAccessTime(path), Date.now() + accessCooldownMs, retryAt));
 }
 
 /** Classify the current page only after navigation, access, and login signals settle. */

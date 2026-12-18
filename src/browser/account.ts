@@ -9,6 +9,13 @@ export class AccessBlockedError extends Error {
     if (typeof reason !== 'string') this.retryAt = reason.retryAt;
   }
 }
+export class AccountUsageLimitError extends AccessBlockedError {
+  readonly email: string | undefined;
+  constructor(email?: string) {
+    super('Account usage limit detected.');
+    this.email = email;
+  }
+}
 export class CloudflareChallengeError extends AccessBlockedError {}
 const loginName = /^(?:Log in(?: or sign up)?|Log back in|Sign in(?: again)?|ログイン(?:または新規登録)?|再度?ログイン|サインイン)$/i;
 const chatgptOrigin = 'https://chatgpt.com';
@@ -18,10 +25,11 @@ const authLoginPath = /^\/(?:log-in(?:-[a-z-]+)?|login|u\/login(?:\/|$)|authoriz
 const loginHeading = /^(?:Log in(?: or sign up)?|Sign in|Welcome back|Choose an account|ログイン(?:または新規登録)?|サインイン|おかえりなさい|アカウントを選択)$/i;
 const authContinueName = /^(?:Continue(?: with .+)?|.+ で続ける|続ける)$/i;
 export const emailPattern = /^[^@\s]+@[^@\s]+$/;
-const blockedText = /you(?:(?:'|’)?ve| have) (?:reached|hit).{0,80}(?:limit|maximum)|too many requests|usage limit|利用制限に達|上限に達|リクエストが多すぎ/i;
+const usageLimitText = /you(?:(?:'|’)?ve| have) (?:reached|hit).{0,80}(?:limit|maximum)|usage limit|利用制限に達|上限に達/i;
+const throttleText = /too many requests|\brate[ -]?limit(?:s|ed|ing)?\b|リクエストが多すぎ|レート制限/i;
 const challengeText = /verify (?:that )?you are human|verifying (?:that )?you are human|checking your browser|performing security verification|人間であることを確認|セキュリティ検証を実行|ブラウザを確認|接続のセキュリティを確認/i;
 const challengeTitle = /^(?:just a moment\.{0,3}|attention required!?(?:\s*\|.*)?|しばらくお待ちください(?:\.{0,3}|\u2026)?|ご注意ください(?:[!\uFF01]?(?:\s*\|.*)?)?)$/i;
-const accessText = new RegExp(`${blockedText.source}|${challengeText.source}`, 'i');
+const accessText = new RegExp(`${throttleText.source}|${usageLimitText.source}|${challengeText.source}`, 'i');
 // The collapsed model list contains a static, screen-reader-only usage-limit description.
 const nonNoticeContent = '[data-talvt-turn-state], [data-message-author-role], [data-user-message-bubble], [role="textbox"], nav, aside, ' +
   '[role="menu"] [aria-hidden="true"] [data-model-picker-list] > span.sr-only[id]:not([role]):not([aria-live])';
@@ -269,7 +277,7 @@ export async function assertAccess(page: Page, account: Account, options: Access
           return Array.from(element.childNodes).filter(node => node.nodeType === Node.TEXT_NODE)
             .map(node => node.textContent).join(' ');
         }), nonNoticeContent);
-      if (notices.some(text => blockedText.test(text))) throw new AccessBlockedError('Usage limit detected. Stopping the batch.');
+      if (notices.some(text => throttleText.test(text))) throw new AccessBlockedError('Request rate limited. Stopping the batch.');
       const indicators: ChallengeIndicator[] = [];
       const responses = [...(account.challenges?.values() ?? [])];
       if (responses.length) indicators.push('response');
@@ -286,6 +294,11 @@ export async function assertAccess(page: Page, account: Account, options: Access
             if (!frame.isDetached()) throw error;
           }
         }
+      }
+      // An unresolved challenge or HTTP rejection takes precedence over a quota notice.
+      if (!indicators.length && notices.some(text => usageLimitText.test(text))) {
+        if (account.block || account.challengeLimit || account.challenges?.size) continue;
+        throw new AccountUsageLimitError(account.identity?.settled ? account.identity.email ?? undefined : undefined);
       }
       snapshot = { indicators, responses };
     } catch (error) {

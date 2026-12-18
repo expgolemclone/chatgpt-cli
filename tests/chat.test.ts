@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { test } from 'node:test';
 import type { Page } from 'playwright';
-import { AccessBlockedError, assertAccess, type ChallengeEvent } from '../src/browser/account.ts';
+import { AccessBlockedError, AccountUsageLimitError, assertAccess, type ChallengeEvent } from '../src/browser/account.ts';
 import { launchProfile } from '../src/browser/chromium.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 import { LoginRequiredError, runChat } from '../src/chat.ts';
@@ -86,7 +86,16 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
       </div></div></div>`);
       assert.equal(await assertAccess(page, {}), 0);
       await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div role="alert">利用上限に達しました</div>'));
-      await assert.rejects(assertAccess(page, {}), AccessBlockedError);
+      await assert.rejects(assertAccess(page, {}), AccountUsageLimitError);
+      await page.setContent('<div role="alert">You have reached your usage limit</div>');
+      const identity = { status: 200, settled: true, validJson: true, email: 'user@example.test' };
+      await assert.rejects(assertAccess(page, { identity }), (error: unknown) =>
+        error instanceof AccountUsageLimitError && error.email === identity.email);
+      await assert.rejects(assertAccess(page, { challenges: new Map([['/', { request: 'document', status: 403 }]]) },
+        { challengeTimeoutMs: 0 }), /Cloudflare challenge/);
+      await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div role="alert">Too many requests</div>'));
+      await assert.rejects(assertAccess(page, {}), (error: unknown) =>
+        error instanceof AccessBlockedError && !(error instanceof AccountUsageLimitError));
     } finally { await browser.close(); }
   } finally { rmSync(directory, { recursive: true, force: true, maxRetries: 5 }); }
 });
