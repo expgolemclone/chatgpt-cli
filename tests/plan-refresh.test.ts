@@ -8,7 +8,7 @@ import { BusinessAccountError, ProfileNotReadyError, runChat } from '../src/chat
 const origin = 'https://chatgpt.com';
 const accountPath = '/backend-api/accounts/check/refresh';
 const body = (plan: string) => ({
-  accounts: { default: { account: { structure: 'personal', is_deactivated: false, plan_type: plan } } },
+  accounts: { default: { account: { account_id: 'personal', structure: 'personal', is_deactivated: false, plan_type: plan } } },
 });
 const prompt = { id: 'fixture', text: 'fixture message' };
 
@@ -16,26 +16,47 @@ function fixture(overlapAtStartup = false) {
   const emitter = new EventEmitter();
   const frame = {};
   const state: { text: string; sent: number; planRequests: number; composerReads: number; turns: number;
-    snapshots: number; disposed: number; onEditable?: () => void; onComposerRead?: () => void; onTurnsCount?: () => void } = {
-      text: '', sent: 0, planRequests: 0, composerReads: 0, turns: 0, snapshots: 0, disposed: 0,
+    snapshots: number; disposed: number; instant: boolean; badge: string;
+    onEditable?: () => void; onComposerRead?: () => void; onTurnsCount?: () => void } = {
+      text: '', sent: 0, planRequests: 0, composerReads: 0, turns: 0, snapshots: 0, disposed: 0, instant: true, badge: 'Plus',
     };
   const neutral = {
     or() { return this; }, filter() { return this; }, first() { return this; },
-    async isVisible() { return false; }, async evaluateAll() { return []; },
+    async isVisible() { return false; }, async count() { return 0; }, async evaluateAll() { return []; },
   };
   const composer = {
     filter() { return this; }, first() { return this; },
     async isVisible() { return true; }, async isEditable() { state.onEditable?.(); return true; },
     async fill(value: string) { state.text = value; },
-    async evaluate() { state.composerReads++; state.onComposerRead?.(); return state.text; },
+    async evaluate() {
+      if (state.text) { state.composerReads++; state.onComposerRead?.(); }
+      return state.text;
+    },
   };
   const send = {
     filter() { return this; }, first() { return this; },
     async isVisible() { return true; }, async isEnabled() { return true; },
-    async click() { state.sent++; },
+    async click() { state.sent++; state.text = ''; },
   };
-  const form = { filter() { return this; }, getByRole() { return neutral; } };
-  const turns = { async count() { state.onTurnsCount?.(); return state.turns; } };
+  const instant = { ...neutral, async isVisible() { return true; }, async innerText() { return state.instant ? '即時' : '高'; } };
+  const profile = {
+    ...neutral,
+    locator() { return this; },
+    getByText(name: string | RegExp) {
+      return { async isVisible() { return typeof name === 'string' ? name === state.badge : name.test(state.badge); } };
+    },
+  };
+  const form = {
+    filter() { return this; },
+    getByRole(_role: string, { name }: { name: RegExp }) {
+      return name.test('Send') ? send : name.test('ChatGPT モデルを選択') ? instant : neutral;
+    },
+  };
+  const turns = {
+    filter() { return this; },
+    async count() { state.onTurnsCount?.(); return state.turns; },
+    async evaluateAll() { return true; },
+  };
   function start(path: string, workspace = 'personal'): Request {
     if (path.startsWith('/backend-api/accounts/check/')) state.planRequests++;
     const request = {
@@ -65,7 +86,7 @@ function fixture(overlapAtStartup = false) {
     getByText: () => neutral,
     getByTestId: () => neutral,
     getByRole: (role: string, options?: { name?: RegExp }) => role === 'textbox' ? composer
-      : role === 'button' && options?.name?.source.includes('Send prompt') ? send : neutral,
+      : role === 'button' && options?.name?.test('Open profile menu') ? profile : neutral,
     locator: (selector: string) => selector === 'form' ? form
       : selector === '[data-talvt-turn-state]' ? turns : neutral,
     goto: async () => {
@@ -78,7 +99,6 @@ function fixture(overlapAtStartup = false) {
       await Promise.resolve();
     },
     waitForResponse: async () => ({ ok: () => true, status: () => 200 }),
-    evaluate: async () => true,
     evaluateHandle: async () => { state.snapshots++; return { dispose: async () => { state.disposed++; } }; },
   }) as unknown as Page;
   return { page, state, start, respond, fail };
@@ -127,6 +147,7 @@ test('an in-flight native plan refresh resolves before a single submission for b
     await runChat(f.page, [prompt], {
       ...options,
       beforeSend: async () => {
+        assert.equal(f.state.text, '', 'Pacing must not leave a filled draft in the browser.');
         const pending = f.start(accountPath);
         setTimeout(() => f.respond(pending, 200, body(planType)), 20);
       },
@@ -136,6 +157,47 @@ test('an in-flight native plan refresh resolves before a single submission for b
     assert.equal(f.state.planRequests, 2, 'The runner must not initiate another plan request.');
     assert.deepEqual(events, ['sending', 'sent', 'completed']);
   }
+});
+
+test('mixed membership only submits while the active workspace and effort are still personal Plus and Instant', async () => {
+  const mixed = { accounts: {
+    ...body('plus').accounts,
+    work: { account: { account_id: 'work', structure: 'workspace', is_deactivated: false, plan_type: 'team' } },
+  } };
+  for (const change of ['none', 'workspace', 'badge', 'effort', 'plan'] as const) {
+    const f = fixture();
+    f.state.onTurnsCount = () => {
+      if (!f.state.text) return;
+      delete f.state.onTurnsCount;
+      if (change === 'workspace') f.respond(f.start(accountPath, 'work'), 200, mixed);
+      if (change === 'badge') f.state.badge = 'Business';
+      if (change === 'effort') f.state.instant = false;
+      if (change === 'plan') f.respond(f.start(accountPath), 200, body('free'));
+    };
+    const run = runChat(f.page, [prompt], {
+      ...options,
+      beforeSend: async () => f.respond(f.start(accountPath), 200, mixed),
+    });
+    if (change === 'none') await run;
+    else await assert.rejects(run, change === 'effort' || change === 'plan' ? ProfileNotReadyError : BusinessAccountError, change);
+    assert.equal(f.state.sent, change === 'none' ? 1 : 0, change);
+  }
+});
+
+test('a Plus follow-up cannot be filled into a different conversation while pacing', async () => {
+  const f = fixture();
+  await assert.rejects(runChat(f.page, [prompt, prompt], {
+    ...options,
+    beforeSend: async () => {
+      if (f.state.sent) f.page.url = () => origin + '/c/other';
+      else f.respond(f.start(accountPath), 200, body('plus'));
+    },
+    onEvent: event => {
+      if (event === 'sent') f.page.url = () => origin + '/c/first';
+    },
+  }), ProfileNotReadyError);
+  assert.equal(f.state.sent, 1);
+  assert.equal(f.state.text, '');
 });
 
 test('an aborted duplicate waits for the overlapping native check, even during body parsing', async () => {

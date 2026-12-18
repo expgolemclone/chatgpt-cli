@@ -22,7 +22,9 @@ const blockedText = /you(?:(?:'|’)?ve| have) (?:reached|hit).{0,80}(?:limit|ma
 const challengeText = /verify (?:that )?you are human|verifying (?:that )?you are human|checking your browser|performing security verification|人間であることを確認|セキュリティ検証を実行|ブラウザを確認|接続のセキュリティを確認/i;
 const challengeTitle = /^(?:just a moment\.{0,3}|attention required!?(?:\s*\|.*)?|しばらくお待ちください(?:\.{0,3}|\u2026)?|ご注意ください(?:[!\uFF01]?(?:\s*\|.*)?)?)$/i;
 const accessText = new RegExp(`${blockedText.source}|${challengeText.source}`, 'i');
-const conversationContent = '[data-talvt-turn-state], [data-message-author-role], [data-user-message-bubble], [role="textbox"], nav, aside';
+// The collapsed model list contains a static, screen-reader-only usage-limit description.
+const nonNoticeContent = '[data-talvt-turn-state], [data-message-author-role], [data-user-message-bubble], [role="textbox"], nav, aside, ' +
+  '[role="menu"] [aria-hidden="true"] [data-model-picker-list] > span.sr-only[id]:not([role]):not([aria-live])';
 
 export function isAllowedOrigin(url: string, origin: string): boolean {
   let target: URL;
@@ -70,7 +72,7 @@ export interface AccessOptions {
   challengeTimeoutMs?: number;
   pollMs?: number;
   signal?: AbortSignal;
-  onChallenge?: (event: ChallengeEvent) => void;
+  onChallenge?: (event: ChallengeEvent) => void | Promise<void>;
 }
 
 export interface Identity {
@@ -79,7 +81,7 @@ export interface Identity {
 export interface Plan {
   status: number; settled: boolean;
   personal: '無料' | 'plus' | '不明';
-  sending: 'unknown' | 'eligible' | 'business';
+  sending: 'unknown' | 'eligible' | 'confirm-plus' | 'business';
 }
 export interface Account {
   identity?: Identity; plan?: Plan;
@@ -101,22 +103,26 @@ const isBusinessAccount = (account: Record<string, unknown>): boolean =>
   account.structure === 'workspace' ||
   (typeof account.plan_type === 'string' && /^(?:team|business|enterprise)$/i.test(account.plan_type));
 
-export function parsePlan(value: unknown): Pick<Plan, 'personal' | 'sending'> {
+export function parsePlan(value: unknown, selectedId?: string): Pick<Plan, 'personal' | 'sending'> {
   const result: Pick<Plan, 'personal' | 'sending'> = { personal: '不明', sending: 'unknown' };
   if (!record(value) || !record(value.accounts)) return result;
   const accounts = Object.values(value.accounts)
     .map(entry => record(entry) && record(entry.account) ? entry.account : {})
     .filter(account => account.is_deactivated !== true);
-  if (accounts.some(isBusinessAccount)) {
-    result.sending = 'business';
-  } else if (accounts.length > 0 && accounts.every(account => typeof account.plan_type === 'string' && account.plan_type.length > 0)) {
-    result.sending = 'eligible';
-  }
+  const business = accounts.some(isBusinessAccount);
+  if (business) result.sending = 'business';
   const entry = value.accounts.default;
-  if (record(entry) && record(entry.account) && entry.account.structure === 'personal' &&
-      entry.account.is_deactivated === false) {
-    result.personal = entry.account.plan_type === 'free' ? '無料' : entry.account.plan_type === 'plus' ? 'plus' : '不明';
+  if (!record(entry) || !record(entry.account) || entry.account.structure !== 'personal' ||
+      entry.account.is_deactivated !== false) return result;
+  const personal = entry.account;
+  result.personal = personal.plan_type === 'free' ? '無料' : personal.plan_type === 'plus' ? 'plus' : '不明';
+  // A personal subscription does not imply that the composer is in that workspace.
+  if (selectedId && selectedId !== personal.account_id) return result;
+  if (result.personal === '不明' || !accounts.every(account => typeof account.plan_type === 'string' && account.plan_type)) {
+    return result;
   }
+  if (!business) result.sending = 'eligible';
+  else if (result.personal === 'plus' && selectedId) result.sending = 'confirm-plus';
   return result;
 }
 
@@ -229,7 +235,7 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
       if (pendingPlans.length) overlappingPlan = plan;
       else account.plan = plan;
       if (status === 200) void response.json().then((value: unknown) => {
-        Object.assign(plan, parsePlan(value));
+        Object.assign(plan, parsePlan(value, request.headers()['chatgpt-account-id']));
       }).catch(() => {}).finally(() => { plan.settled = true; });
     }
   };
@@ -262,7 +268,7 @@ export async function assertAccess(page: Page, account: Account, options: Access
           // The body itself may contain a warning as a direct text node alongside the conversation.
           return Array.from(element.childNodes).filter(node => node.nodeType === Node.TEXT_NODE)
             .map(node => node.textContent).join(' ');
-        }), conversationContent);
+        }), nonNoticeContent);
       if (notices.some(text => blockedText.test(text))) throw new AccessBlockedError('Usage limit detected. Stopping the batch.');
       const indicators: ChallengeIndicator[] = [];
       const responses = [...(account.challenges?.values() ?? [])];
@@ -291,13 +297,13 @@ export async function assertAccess(page: Page, account: Account, options: Access
     if (snapshot) {
       if (!snapshot.indicators.length) {
         const elapsedMs = waitingSince === undefined ? 0 : Date.now() - waitingSince;
-        if (lastSnapshot !== undefined) options.onChallenge?.({ phase: 'cleared', ...snapshot, elapsedMs });
+        if (lastSnapshot !== undefined) await options.onChallenge?.({ phase: 'cleared', ...snapshot, elapsedMs });
         return elapsedMs;
       }
       waitingSince ??= Date.now();
       const signature = JSON.stringify(snapshot);
       if (signature !== lastSnapshot) {
-        options.onChallenge?.({ phase: 'waiting', ...snapshot, elapsedMs: Date.now() - waitingSince });
+        await options.onChallenge?.({ phase: 'waiting', ...snapshot, elapsedMs: Date.now() - waitingSince });
         lastSnapshot = signature;
       }
     }
@@ -305,7 +311,7 @@ export async function assertAccess(page: Page, account: Account, options: Access
     const remaining = waitingSince + timeout - Date.now();
     if (remaining <= 0) {
       if (!snapshot) throw new Error('Page navigation did not settle. No retry will be attempted.');
-      options.onChallenge?.({ phase: 'timed-out', ...snapshot, elapsedMs: Date.now() - waitingSince });
+      await options.onChallenge?.({ phase: 'timed-out', ...snapshot, elapsedMs: Date.now() - waitingSince });
       throw new CloudflareChallengeError('Cloudflare challenge timed out. Stopping the batch.');
     }
     await setTimeout(Math.min(options.pollMs ?? 500, remaining), undefined, options.signal ? { signal: options.signal } : {});

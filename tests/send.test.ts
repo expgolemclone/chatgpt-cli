@@ -57,20 +57,23 @@ function fixture() {
       const accounts = JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}');
       const plans = JSON.parse(process.env.FIXTURE_PLANS || '{}');
       const email = accounts[page.name] || page.name + '@example.test';
-      const prompts = await selectPrompts(email, plans[page.name] || '無料');
+      const plan = plans[page.name] || '無料';
+      let prompts = await selectPrompts(email, plan);
       if (process.env.FIXTURE_HOLD_FILE) {
         const { existsSync, writeFileSync } = await import('node:fs');
         if (existsSync(process.env.FIXTURE_HOLD_FILE)) writeFileSync(process.env.FIXTURE_SIGNAL_FILE, page.name);
         while (existsSync(process.env.FIXTURE_HOLD_FILE)) await new Promise(resolve => setTimeout(resolve, 25));
       }
-      for (const [turn, prompt] of prompts.entries()) {
-        if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) {
-          options.onEvent?.('sending', prompt, turn + 1);
-          throw new LoginRequiredError('signed out');
+      let sessions = 0;
+      while (prompts) {
+        for (const [turn, prompt] of prompts.entries()) {
+          options.onEvent?.('sending', prompt, turn + 1, plan);
+          if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) throw new LoginRequiredError('signed out');
+          options.onEvent?.('sent', prompt, turn + 1, plan);
+          options.onEvent?.('completed', prompt, turn + 1, plan);
         }
-        options.onEvent?.('sending', prompt, turn + 1);
-        options.onEvent?.('sent', prompt, turn + 1);
-        options.onEvent?.('completed', prompt, turn + 1);
+        if (++sessions === Number(process.env.FIXTURE_CHAT_LIMIT)) return;
+        prompts = plan === 'plus' && await options.nextSession();
       }
     }
   `;
@@ -122,7 +125,7 @@ test('expired business observations are checked again, and confirmed signed-out 
     const business = createNamedProfile(f.root, 'business');
     mkdirSync(f.logs, { recursive: true });
     const oldLog = JSON.stringify({ time: new Date(Date.now() - 24 * 60 * 60_000).toISOString(), event: 'profile-skipped',
-      profile: business.name, profileId: business.id, reason: 'business-account' }) + '\n';
+      profile: business.name, profileId: business.id, reason: 'business-workspace' }) + '\n';
     writeFileSync(join(f.logs, 'old.jsonl'), oldLog);
     const preview = f.run(['send', '--dry-run', '--seed', 'fixture']);
     assert.equal(preview.status, 0, preview.stderr);
@@ -151,7 +154,7 @@ test('collection runs avoid repeated visits to recently confirmed Business profi
     const settings = { FIXTURE_BUSINESS: business.name, FIXTURE_MISMATCH: mismatch.name };
     const first = f.run(['send'], settings);
     assert.equal(first.status, 0, first.stdout + first.stderr);
-    assert.match(first.stderr, /skipped because the account has a Business workspace/);
+    assert.match(first.stderr, /skipped because a Business workspace is present/);
     assert.match(first.stderr, /account-mismatch/);
     const preview = f.run(['send', '--dry-run']);
     assert.deepEqual(JSON.parse(preview.stdout).profiles, []);
@@ -160,7 +163,7 @@ test('collection runs avoid repeated visits to recently confirmed Business profi
     assert.deepEqual(f.traces().filter(e => e.event === 'launch').map(e => e.profile), [business.name, mismatch.name]);
     const explicit = f.run(['send', '--profile', business.name], settings);
     assert.equal(explicit.status, 0, explicit.stderr);
-    assert.match(explicit.stderr, /skipped because the account has a Business workspace/);
+    assert.match(explicit.stderr, /skipped because a Business workspace is present/);
     assert.equal(f.traces().filter(e => e.event === 'launch').length, 3);
     assert.equal(existsSync(business.path), true);
     const records = readdirSync(f.logs).flatMap(name =>
@@ -245,22 +248,23 @@ test('a mixed collection skips business and busy profiles, sends to Plus, and se
     releaseLocked = await acquirePathLock(locked.path);
     mkdirSync(f.logs, { recursive: true });
     writeFileSync(join(f.logs, 'old.jsonl'), JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped',
-      profile: business.name, reason: 'business-account' }));
+      profile: business.name, reason: 'business-workspace' }));
     const result = f.run(['send', '--seed', 'fixture'], {
       FIXTURE_BUSINESS: business.name, FIXTURE_IN_USE: JSON.stringify([inUse.name]),
       FIXTURE_ACCOUNTS: JSON.stringify({ [plus.name]: 'same@example.test', [duplicate.name]: 'same@example.test' }),
-      FIXTURE_PLANS: JSON.stringify({ [plus.name]: 'plus', [duplicate.name]: 'plus' }),
+      FIXTURE_PLANS: JSON.stringify({ [plus.name]: 'plus', [duplicate.name]: 'plus' }), FIXTURE_CHAT_LIMIT: '2',
     });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stderr, /close the dedicated browser/);
     const expected = generateSessions(accountKey('same@example.test'), 'fixture');
     const traces = f.traces();
-    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === plus.name).length, expected.length);
+    // After the duplicate drops out, the new-chat control is available for just two sessions per visit.
+    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === plus.name).length, 3);
     assert.equal(traces.filter(event => event.event === 'launch' && event.profile === business.name).length, 1);
     assert.equal(traces.filter(event => event.event === 'launch' && event.profile === locked.name).length, 0);
     const records = readdirSync(f.logs).filter(name => name !== 'old.jsonl').flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
-    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'business-account' &&
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'business-workspace' &&
       record.profileId === business.id));
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'in-use' &&
       record.profileId === inUse.id));
@@ -271,7 +275,7 @@ test('a mixed collection skips business and busy profiles, sends to Plus, and se
     const sent = records.filter(record => record.event === 'sending');
     assert.deepEqual(sent.map(record => [record.session, record.round, record.promptId]),
       expected.flatMap((session, s) => session.map((prompt, r) => [s + 1, r + 1, prompt.id])));
-    assert.ok(sent.every(record => record.profileId === plus.id && record.plan === 'plus'));
+    assert.ok(sent.every(record => record.profileId === plus.id && record.plan === 'plus' && record.reasoning === 'instant'));
   } finally {
     await releaseLocked?.();
     f.dispose();

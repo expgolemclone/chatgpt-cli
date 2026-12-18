@@ -53,9 +53,9 @@ export async function send(root: string, profileName?: string, seed: string = ra
   }
   const batches = profiles.map(profile => ({
     profile,
+    details: { profile: profile.name, profileId: profile.id, session: 1 },
     accountId: undefined as string | undefined,
     email: undefined as string | undefined,
-    plan: undefined as 'free' | 'plus' | undefined,
     releaseProfile: undefined as (() => Promise<void>) | undefined,
     sessions: [] as Prompt[][],
   }));
@@ -93,11 +93,10 @@ export async function send(root: string, profileName?: string, seed: string = ra
     await releaseBatchProfile(batch);
   };
   try {
-    sending: for (let session = 0; session < sessionCount && batches.length; session++) {
+    sending: while (batches.length) {
       for (const batch of [...batches]) {
-        const { profile } = batch;
-        const details = { profile: profile.name, profileId: profile.id, session: session + 1 };
-        let sentInSession = false;
+        const { profile, details } = batch;
+        let sentInVisit = false;
         let blockedUntil: string | undefined;
         try {
           if (!batch.releaseProfile) {
@@ -138,15 +137,18 @@ export async function send(root: string, profileName?: string, seed: string = ra
             console.error(`${profile.name}: close the dedicated browser before sending.`);
             continue;
           }
-          log('session-started', details);
-          console.error(`${profile.name}: session ${session + 1}/${sessionCount}.`);
+          const startSession = () => {
+            log('session-started', details);
+            console.error(`${profile.name}: session ${details.session}/${sessionCount}.`);
+          };
+          startSession();
           const browser = await launchProfile(profile);
           try {
             const { page } = browser;
             const expectedEmail = batch.email ?? (emailPattern.test(profile.name) ? profile.name : undefined);
-            await runChat(page, async (email, personalPlan) => {
+            await runChat(page, async email => {
               const id = accountKey(email);
-              if (batch.accountId === id) return batch.sessions[session]!;
+              if (batch.accountId === id) return batch.sessions[details.session - 1]!;
               if (batch.accountId) throw new Error('Account changed between visits.');
               if (accountLocks.has(id)) throw new DuplicateAccountError();
 
@@ -163,28 +165,40 @@ export async function send(root: string, profileName?: string, seed: string = ra
               }
               batch.accountId = id;
               batch.email = email;
-              batch.plan = personalPlan === 'plus' ? 'plus' : personalPlan === '無料' ? 'free' : undefined;
               batch.sessions = generateSessions(id, seed, promptHistoryForAccount(latestHistory, email), usedCases);
-              return batch.sessions[session]!;
+              return batch.sessions[details.session - 1]!;
             }, {
               ...(expectedEmail && { expectedEmail }),
               beforeSend: () => pace(lastSend, minSendGapMs),
-              onEvent: (event, prompt, round) => {
+              // Only consecutive visits can share Edge without changing round-robin order.
+              nextSession: async () => {
+                if (batches.length !== 1 || details.session === sessionCount) return;
+                log('session-completed', details);
+                await pace(Date.now(), minVisitGapMs);
+                checkAccessCooldown(root);
+                details.session++;
+                startSession();
+                return batch.sessions[details.session - 1]!;
+              },
+              onEvent: (event, prompt, round, personalPlan) => {
                 if (event === 'sending') {
                   checkAccessCooldown(root);
-                  sentInSession = true;
+                  sentInVisit = true;
                   lastSend = Date.now();
                 }
                 log(event, {
                   ...details,
                   ...(batch.accountId && { accountId: batch.accountId }),
-                  ...(batch.plan && { plan: batch.plan }),
+                  ...(personalPlan === 'plus' ? { plan: 'plus', reasoning: 'instant' } : { plan: 'free' }),
                   round,
                   promptId: prompt.id,
                   url: page.url(),
                 });
               },
-              onChallenge: event => log('challenge', { ...details, ...event }),
+              onChallenge: event => {
+                log('challenge', { ...details, ...event });
+                return browser.onChallenge(event);
+              },
             });
           } catch (error) {
             if (error instanceof AccessBlockedError) blockedUntil = deferAccess(root, error.retryAt);
@@ -194,9 +208,11 @@ export async function send(root: string, profileName?: string, seed: string = ra
             lastVisitEnd = Date.now();
           }
           log('session-completed', details);
-          if (session === sessionCount - 1) {
+          if (details.session === sessionCount) {
             log('profile-completed', details);
-            await releaseBatchProfile(batch);
+            await dropBatch(batch);
+          } else {
+            details.session++;
           }
         } catch (caught) {
           let error: unknown = caught;
@@ -209,8 +225,8 @@ export async function send(root: string, profileName?: string, seed: string = ra
           }
           if (error instanceof BusinessAccountError) {
             await dropBatch(batch);
-            log('profile-skipped', { ...details, ...(error.email && { accountId: accountKey(error.email) }), reason: 'business-account' });
-            console.error(`${profile.name}: skipped because the account has a Business workspace.`);
+            log('profile-skipped', { ...details, ...(error.email && { accountId: accountKey(error.email) }), reason: 'business-workspace' });
+            console.error(`${profile.name}: skipped because a Business workspace is present and personal Plus is not active.`);
             continue;
           }
           if (error instanceof LoginRequiredError) {
@@ -224,7 +240,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
             } catch (deletionError) {
               error = deletionError;
             }
-            if (deleted && !sentInSession) {
+            if (deleted && !sentInVisit) {
               await dropBatch(batch);
               if (profileName !== undefined) failed = true;
               continue;

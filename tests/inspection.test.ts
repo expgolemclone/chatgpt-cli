@@ -9,7 +9,7 @@ import { createProfile, listProfiles } from '../src/browser/profiles.ts';
 const identity = { status: 200, settled: true, validJson: true, email: 'a@example.test' } as const;
 const plan = { status: 200, settled: true, personal: 'plus', sending: 'eligible' } as const;
 
-test('native metadata keeps personal ledger plans separate from business-only sending exclusion', () => {
+test('sending distinguishes the selected personal Plus workspace from Business membership', () => {
   assert.deepEqual(parseIdentity({ email: 'a@example.test', accessToken: 'SECRET' }), { validJson: true, email: 'a@example.test' });
   for (const value of [null, [], 'invalid', { email: '' }, { email: 'invalid' }]) assert.equal(parseIdentity(value).email, null);
   for (const [type, structure, active, personal] of [
@@ -26,10 +26,14 @@ test('native metadata keeps personal ledger plans separate from business-only se
     default: { account: { structure: 'personal', is_deactivated: false, plan_type: 'free' } },
     work: { account: { structure: 'workspace', is_deactivated: false, plan_type: 'team' } },
   } }), { personal: '無料', sending: 'business' });
-  assert.deepEqual(parsePlan({ accounts: {
-    default: { account: { structure: 'personal', is_deactivated: false, plan_type: 'plus' } },
-    work: { account: { plan_type: 'business' } },
-  } }), { personal: 'plus', sending: 'business' });
+  const mixed = { accounts: {
+    default: { account: { account_id: 'home', structure: 'personal', is_deactivated: false, plan_type: 'plus' } },
+    work: { account: { account_id: 'work', structure: 'workspace', is_deactivated: false, plan_type: 'team' } },
+  } };
+  assert.deepEqual(parsePlan(mixed, 'home'), { personal: 'plus', sending: 'confirm-plus' });
+  for (const id of ['work', 'other', undefined]) {
+    assert.deepEqual(parsePlan(mixed, id), { personal: 'plus', sending: 'business' });
+  }
   assert.deepEqual(parsePlan({ accounts: {
     default: { account: { structure: 'personal', is_deactivated: false, plan_type: 'free' } },
     oldWork: { account: { structure: 'workspace', is_deactivated: true, plan_type: 'team' } },

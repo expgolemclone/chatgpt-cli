@@ -10,7 +10,7 @@ const challengeLimit = (error: unknown) => error instanceof CloudflareChallengeE
 function observedPage() {
   const frame = {};
   const locator = {
-    or() { return this; }, filter() { return this; }, first() { return this; },
+    or() { return this; }, filter() { return this; }, first() { return this; }, getByRole() { return this; },
     async evaluateAll() { return []; },
   };
   const emitter = new EventEmitter();
@@ -19,7 +19,7 @@ function observedPage() {
     getByText: () => locator, getByRole: () => locator, getByTestId: () => locator, locator: () => locator,
   }) as unknown as Page;
   const events: ChallengeEvent[] = [];
-  const observation = observeAccount(page, 'https://chatgpt.com', event => events.push(event));
+  const observation = observeAccount(page, 'https://chatgpt.com', event => { events.push(event); });
   const respond = (path = '/', status = 403, challenge = true) => emitter.emit('response', {
     url: () => new URL(path, 'https://chatgpt.com').href,
     request: () => ({ isNavigationRequest: () => path.startsWith('/') && new URL(path, 'https://chatgpt.com').pathname === '/' }),

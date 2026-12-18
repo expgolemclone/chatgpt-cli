@@ -6,7 +6,7 @@ import { readRegularFile } from './files.ts';
 type ProfileObservation = {
   time: number;
   name: string | undefined;
-  result: 'eligible' | 'business-account' | 'account-mismatch';
+  result: 'eligible' | 'business-workspace' | 'account-mismatch';
   plan?: 'free' | 'plus';
 };
 export interface SendHistory {
@@ -70,7 +70,7 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
         result = 'eligible';
         if ('plan' in record && (record.plan === 'free' || record.plan === 'plus')) observedPlan = record.plan;
       } else if (record.event === 'profile-skipped' && 'reason' in record &&
-          (record.reason === 'business-account' || record.reason === 'account-mismatch')) {
+          (record.reason === 'business-workspace' || record.reason === 'account-mismatch')) {
         result = record.reason;
       } else continue;
 

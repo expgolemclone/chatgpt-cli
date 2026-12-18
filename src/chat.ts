@@ -5,6 +5,7 @@ import type { Prompt } from './prompts/generate.ts';
 import { AccessBlockedError, CloudflareChallengeError, assertAccess, isLoginSurface, observeAccount,
   type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
 import { classifyProfile, inspectPage } from './browser/inspect.ts';
+import { isInstant, selectInstant } from './browser/instant.ts';
 
 export class ProfileNotReadyError extends Error {}
 export class LoginRequiredError extends ProfileNotReadyError {}
@@ -22,7 +23,8 @@ export interface ChatOptions extends AccessOptions {
   answerTimeoutMs?: number;
   expectedEmail?: string;
   beforeSend?: () => Promise<void>;
-  onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt, round: number) => void;
+  nextSession?: () => Promise<Prompt[] | undefined>;
+  onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt, round: number, plan: Plan['personal']) => void;
 }
 
 const stopName = /^(Stop generating|Stop streaming|生成を停止する|生成を停止|停止)$/i;
@@ -34,12 +36,11 @@ async function composerText(composer: Locator): Promise<string> {
 }
 
 function hasCompletedReply(
-  page: Page,
+  turns: Locator,
   prior: JSHandle<Set<Element>> | null,
   submitted: string | null,
 ): Promise<boolean> {
-  return page.evaluate(({ prior, submitted }) => {
-    const elements = Array.from(document.querySelectorAll('[data-talvt-turn-state]'));
+  return turns.evaluateAll((elements, { prior, submitted }) => {
     const turn = elements.at(-1);
     if (!turn || (prior ? prior.has(turn) : submitted !== null && elements.length !== 1)
         || turn.getAttribute('data-talvt-turn-state') !== 'complete') return false;
@@ -90,7 +91,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
       if (!email) return false;
       if (expectedEmail && email !== expectedEmail) throw new AccountMismatchError('Account changed; check the selected profile.');
       if (account.plan?.settled && account.plan.sending === 'business') throw businessAccount();
-      if (!account.plan?.settled || account.plan.sending !== 'eligible') return false;
+      if (!account.plan?.settled || account.plan.sending === 'unknown') return false;
       expectedEmail = email;
       return true;
     }
@@ -102,8 +103,19 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
     expectedEmail = email; // Pin even an explicitly selected profile with a non-email directory name.
     return true;
   };
-  const stopped = page.getByTestId('stop-button').or(page.getByRole('button', { name: stopName })).first();
-  const turns = page.locator('[data-talvt-turn-state]');
+  const workspaceReady = async () => {
+    if (!hasRequiredPlan()) return false;
+    const { identity, plan } = account;
+    if (image || plan?.sending !== 'confirm-plus') return true;
+    const profile = page.getByRole('button', { name: /^(?:プロフィールメニューを開く|Open profile menu)$/i })
+      .filter({ visible: true }).locator('..');
+    if (await profile.getByText(/^(?:Business|Team|Enterprise)$/i).isVisible()) throw businessAccount();
+    return await profile.getByText('Plus', { exact: true }).isVisible() &&
+      account.identity === identity && account.plan === plan;
+  };
+  const stopped = page.getByTestId('stop-button').or(page.getByRole('button', { name: stopName })).filter({ visible: true }).first();
+  // New chat keeps the previous conversation mounted in a hidden history pane.
+  const turns = page.locator('[data-talvt-turn-state]').filter({ visible: true });
   const guard = async () => {
     options.signal?.throwIfAborted();
     const pausedMs = await assertAccess(page, account, accessOptions);
@@ -113,7 +125,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
       if (inspection.status === 'logged_out') throw new LoginRequiredError('Login required; manual login is needed.');
       if (inspection.status !== 'logged_in') throw new ProfileNotReadyError(`Cannot confirm sign-in: ${inspection.reason}.`);
     }
-    if (image && new URL(page.url()).origin !== origin) throw new ProfileNotReadyError('Chat origin changed; check the selected profile.');
+    if (new URL(page.url()).origin !== origin) throw new ProfileNotReadyError('Chat origin changed; check the selected profile.');
     if (!image && account.identity?.settled && account.identity.email && account.plan?.settled &&
         account.plan.sending === 'business') throw businessAccount();
     return pausedMs;
@@ -122,7 +134,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
     let deadline = Date.now() + timeout;
     do {
       deadline += await guard();
-      if (await condition()) return deadline;
+      if (await condition()) return;
       await setTimeout(pollMs, undefined, cancellation);
     } while (Date.now() < deadline);
     throw new Error(`${label} timed out. No automatic resend will be attempted.`);
@@ -134,6 +146,9 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
     const composer = page.getByRole('textbox', {
       name: /ChatGPT に聞く|Ask anything|Ask ChatGPT|Message ChatGPT/i,
     }).filter({ visible: true }).first();
+    const form = page.locator('form').filter({ has: composer });
+    const attachments = form.getByRole('button', { name: /^(?:Remove .+|.+ を削除する)$/i });
+    const hasDraft = async () => Boolean((await composerText(composer)).trim() || await attachments.count());
     const waitForComposer = async () => {
       stage = 'readiness';
       const readiness = { signedIn: false, planConfirmed: false, composerVisible: false, composerEditable: false, generating: false };
@@ -144,7 +159,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
           readiness.generating = await stopped.isVisible();
           // DOM reads can overlap a native refresh. Select prompts only from a settled account.
           readiness.signedIn = Boolean(account.identity?.email);
-          readiness.planConfirmed = hasRequiredPlan();
+          readiness.planConfirmed = await workspaceReady();
           return readiness.signedIn && readiness.planConfirmed && readiness.composerEditable && !readiness.generating;
         }, readyTimeoutMs, 'Signed-in composer');
       } catch (error) {
@@ -164,16 +179,39 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         throw error;
       }
     };
-    await waitForComposer();
-    const prompts = typeof request === 'function' ? await request(account.identity!.email!, account.plan!.personal)
-      : Array.isArray(request) ? request : [request.prompt];
-    for (const [index, currentPrompt] of prompts.entries()) {
-      if (index > 0) await waitForComposer();
+    let lastChatPath = '/';
+    const rounds = async function* () {
+      if (typeof request !== 'function') {
+        yield* (Array.isArray(request) ? request : [request.prompt]).entries();
+        return;
+      }
+      await waitForComposer();
+      yield* (await request(account.identity!.email!, account.plan!.personal)).entries();
+      const newChat = page.locator('nav button[data-initial-home-action="new-chat"]').filter({ visible: true });
+      while (options.nextSession && account.plan?.personal === 'plus' && await newChat.isVisible()) {
+        const next = await options.nextSession();
+        if (!next) return;
+        await waitForComposer();
+        if (account.plan?.personal !== 'plus' || await hasDraft() || new URL(page.url()).pathname !== lastChatPath) {
+          throw new ProfileNotReadyError('The Plus chat changed before starting a new conversation.');
+        }
+        await newChat.click(actionOptions);
+        await waitUntil(async () => new URL(page.url()).pathname === '/' && await turns.count() === 0,
+          readyTimeoutMs, 'Empty new chat');
+        yield* next.entries();
+      }
+    };
+    for await (const [index, currentPrompt] of rounds()) {
+      // Pace before editing. Identity, workspace and the composer can all change while waiting.
+      await options.beforeSend?.();
+      await waitForComposer();
       stage = 'submission';
+      const personalPlan = account.plan!.personal;
+      const useInstant = !image && personalPlan === 'plus';
+      const newChat = Boolean(image) || (useInstant && index === 0);
+      const chatChanged = () => (useInstant || image) && new URL(page.url()).pathname !== (newChat ? '/' : lastChatPath);
       const references = image?.references ?? [];
       const names = references.map(file => basename(file));
-      const form = page.locator('form').filter({ has: composer });
-      const attachments = form.getByRole('button', { name: /^(?:Remove .+|.+ を削除する)$/i });
       const readyAttachments = async () => await attachments.count() === names.length &&
         (!names.length || await form.locator('img[alt]').evaluateAll((nodes, expected) => {
           const loaded = nodes.filter((node): node is HTMLImageElement =>
@@ -183,8 +221,16 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
             img.alt === name || img.alt.replace(/ ?\(\d+\)(?=\.[^.]+$)/, '') === name));
           return matched.every(matches => matches.length === 1) && new Set(matched.flat()).size === expected.length;
         }, names));
-      if (image && (await turns.count() !== 0 || new URL(page.url()).pathname !== '/' || (await composerText(composer)).trim() || await attachments.count())) {
-        throw new ProfileNotReadyError('Expected an empty new chat; leave any existing draft untouched.');
+      if (await hasDraft() || chatChanged() || (newChat && await turns.count() !== 0)) {
+        throw new ProfileNotReadyError('Expected an empty composer in the same chat; leave any existing draft untouched.');
+      }
+      if (useInstant) {
+        try {
+          await selectInstant(page, form, actionOptions);
+        } catch (error) {
+          await guard();
+          throw new ProfileNotReadyError('Could not select Instant for personal Plus; no message will be sent.', { cause: error });
+        }
       }
       if (references.length) {
         try {
@@ -200,53 +246,65 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
           throw new ProfileNotReadyError('Could not confirm all reference images in the composer.', { cause: error });
         }
       }
+      if (!image) {
+        await guard();
+        if (useInstant && (await hasDraft() || chatChanged())) {
+          throw new ProfileNotReadyError('Composer changed while selecting Instant; no message will be sent.');
+        }
+        if (!await workspaceReady() || account.plan?.personal !== personalPlan) {
+          throw new ProfileNotReadyError('Account or workspace changed before filling; no message will be sent.');
+        }
+      }
       await composer.fill(currentPrompt.text, actionOptions);
       // The rich-text editor normalizes paragraphs/blank lines during fill. Compare its
       // post-fill state, not the original plain text, to detect later manual edits.
       const filledText = await composerText(composer);
       if (!filledText.trim()) throw new ProfileNotReadyError('Composer is empty after filling.');
-      const send = page.getByRole('button', { name: /^(Send|Send message|Send prompt|送信)$/i })
-        .filter({ visible: true }).first();
+      const send = form.getByRole('button', { name: /^(Send|Send message|Send prompt|送信)$/i })
+        .filter({ visible: true });
       await waitUntil(async () => await send.isVisible() && await send.isEnabled(), readyTimeoutMs, 'Send control');
-      await options.beforeSend?.();
-      let priorTurns: JSHandle<Set<Element>> | null = null;
+      let priorTurns = null as JSHandle<Set<Element>> | null;
       try {
         try {
-          let deadline = Date.now() + readyTimeoutMs;
-          for (;;) {
-            deadline = await waitUntil(async () => {
-              if (account.identity && !account.identity.settled) return false;
-              if (!account.identity?.email) {
-                throw new ProfileNotReadyError('Native login identity is no longer confirmed; no message will be sent.');
-              }
-              if (!hasRequiredPlan()) {
-                if (account.plan?.settled) throw new ProfileNotReadyError('Required account plan is no longer confirmed; no message will be sent.');
-                return false;
-              }
-              if ((await composerText(composer)).replaceAll('\r\n', '\n') !== filledText.replaceAll('\r\n', '\n')) {
-                throw new ProfileNotReadyError('Composer changed before sending; no message will be sent.');
-              }
-              if (image && (new URL(page.url()).pathname !== '/' || await turns.count() !== 0 ||
-                  !await readyAttachments() || !await send.isEnabled())) {
-                throw new ProfileNotReadyError('Chat or attachments changed before submission.');
-              }
-              // The native identity or plan can refresh during any of the reads above.
-              return Boolean(account.identity?.email) && hasRequiredPlan();
-            }, Math.max(0, deadline - Date.now()), 'Required account plan');
+          await waitUntil(async () => {
+            const { identity, plan } = account;
+            if (identity && !identity.settled) return false;
+            if (!identity?.email) {
+              throw new ProfileNotReadyError('Native login identity is no longer confirmed; no message will be sent.');
+            }
+            if (!hasRequiredPlan()) {
+              if (plan?.settled) throw new ProfileNotReadyError('Required account plan is no longer confirmed; no message will be sent.');
+              return false;
+            }
+            if (plan?.personal !== personalPlan) {
+              throw new ProfileNotReadyError('Personal plan changed before sending; no message will be sent.');
+            }
+            if ((await composerText(composer)).replaceAll('\r\n', '\n') !== filledText.replaceAll('\r\n', '\n')) {
+              throw new ProfileNotReadyError('Composer changed before sending; no message will be sent.');
+            }
+            const count = await turns.count();
+            if (chatChanged() || (newChat && count !== 0) || !await readyAttachments() || !await send.isEnabled()) {
+              throw new ProfileNotReadyError('Chat or attachments changed before submission.');
+            }
             await priorTurns?.dispose();
-            priorTurns = await turns.count() > 0
+            priorTurns = count > 0
               ? await page.evaluateHandle(() => new Set(Array.from(document.querySelectorAll('[data-talvt-turn-state]'))))
               : null;
-            if (!account.block && !account.challengeLimit && !account.challenges?.size &&
-                account.identity?.email && hasRequiredPlan()) break;
-          }
+            if (!await workspaceReady()) return false;
+            if (useInstant && !await isInstant(form)) {
+              throw new ProfileNotReadyError('Instant is no longer selected; no message will be sent.');
+            }
+            // Repeat the whole preflight if a native refresh overlapped any DOM read.
+            return !account.block && !account.challengeLimit && !account.challenges?.size &&
+              account.identity === identity && account.plan === plan;
+          }, readyTimeoutMs, 'Required account plan');
         } catch (error) {
           if (error instanceof Error && error.message.startsWith('Required account plan timed out')) {
             throw new ProfileNotReadyError('Required account plan is no longer confirmed; no message will be sent.', { cause: error });
           }
           throw error;
         }
-        options.onEvent?.('sending', currentPrompt, index + 1);
+        options.onEvent?.('sending', currentPrompt, index + 1, personalPlan);
         let acknowledgement: Response;
         try {
           // UI updates are optimistic. Confirm server acceptance separately from answer completion.
@@ -267,8 +325,8 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
           throw new Error(`Submission rejected: HTTP ${acknowledgement.status()}. No automatic resend will be attempted.`);
         }
         stage = 'answer';
-        options.onEvent?.('sent', currentPrompt, index + 1);
-        await waitUntil(async () => !(await stopped.isVisible()) && hasCompletedReply(page, priorTurns, image ? filledText : null),
+        options.onEvent?.('sent', currentPrompt, index + 1, personalPlan);
+        await waitUntil(async () => !(await stopped.isVisible()) && hasCompletedReply(turns, priorTurns, image ? filledText : null),
           answerTimeoutMs, 'Assistant answer');
       } finally {
         await priorTurns?.dispose().catch(() => {});
@@ -283,13 +341,14 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         await page.goto(origin + saved.pathname, { waitUntil: 'domcontentloaded', ...actionOptions });
         await waitUntil(async () => {
           if (new URL(page.url()).pathname !== saved.pathname) throw new ProfileNotReadyError('Saved conversation changed.');
-          return hasRequiredPlan() && !(await stopped.isVisible()) && hasCompletedReply(page, null, filledText);
+          return hasRequiredPlan() && !(await stopped.isVisible()) && hasCompletedReply(turns, null, filledText);
         }, readyTimeoutMs, 'Saved image reply');
         await guard();
         if (!hasRequiredPlan()) throw new ProfileNotReadyError('Account can no longer be confirmed.');
         await image.save(turns.last());
       }
-      options.onEvent?.('completed', currentPrompt, index + 1);
+      lastChatPath = new URL(page.url()).pathname;
+      options.onEvent?.('completed', currentPrompt, index + 1, personalPlan);
     }
   } catch (error) {
     options.signal?.throwIfAborted();

@@ -1,9 +1,10 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { isAbsolute, join } from 'node:path';
 import { unlinkSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import type { Browser, Page } from 'playwright';
+import type { ChallengeEvent } from './account.ts';
 import { assertIdentity, type Profile } from './profiles.ts';
 import { readRegularFile } from '../storage/files.ts';
 
@@ -63,8 +64,28 @@ async function waitForExit(process: ChildProcess, milliseconds: number): Promise
   return !running(process);
 }
 
+// The //send shortcut runs without a console. Keep Edge minimized until the user chooses to open it.
+function showVerificationNotice(): () => void {
+  const notice = execFile('mise.exe', ['exec', '--', 'pwsh', '-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName System.Windows.Forms
+    $icon = [Windows.Forms.NotifyIcon]::new()
+    try {
+      $icon.Icon = [Drawing.SystemIcons]::Information
+      $icon.Visible = $true
+      $icon.ShowBalloonTip(15000, 'chatgpt-cli', '専用 Edge で Cloudflare の本人確認をしてください. 確認後に処理を続けます.', 'Info')
+      [void][Console]::ReadLine()
+    } finally { $icon.Dispose() }
+  `], { windowsHide: true }, error => {
+    if (error) console.error('Could not display the verification notice.');
+  });
+  return () => notice.stdin?.end();
+}
+
 /** Directly start the installed browser, then attach only to its owned CDP listener. */
-export async function launchProfile(profile: Profile, artifactsDir?: string): Promise<{ page: Page; close: () => Promise<void> }> {
+export async function launchProfile(profile: Profile, artifactsDir?: string): Promise<{
+  page: Page; close: () => Promise<void>; onChallenge: (event: ChallengeEvent) => Promise<void>;
+}> {
   await assertStandardUser();
   assertIdentity(profile);
   const marker = join(profile.path, 'DevToolsActivePort');
@@ -76,7 +97,9 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
   const process = await startBrowser(profile,
     ['--no-startup-window', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0'], false);
   let browser: Browser | undefined;
+  let dismissNotice: (() => void) | undefined;
   const close = async () => {
+    dismissNotice?.();
     try {
       if (browser?.isConnected()) {
         const session = await browser.newBrowserCDPSession();
@@ -125,20 +148,29 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
         const context = browser.contexts()[0]!;
         // Create the window minimized instead of letting Edge take focus before CDP connects.
         const session = await browser.newBrowserCDPSession();
-        try {
-          const [page, { targetId }] = await Promise.all([
-            context.waitForEvent('page', { timeout: 15_000 }),
-            session.send('Target.createTarget', {
-              url: 'about:blank', newWindow: true, background: true, windowState: 'minimized',
-            }),
-          ]);
-          const { bounds } = await session.send('Browser.getWindowForTarget', { targetId });
-          if (bounds.windowState !== 'minimized') throw new Error('Edge did not start minimized.');
-          if (page.url() !== 'about:blank' || context.pages().length !== 1) {
-            throw new Error('Edge did not open a single blank tab.');
+        const [page, { targetId }] = await Promise.all([
+          context.waitForEvent('page', { timeout: 15_000 }),
+          session.send('Target.createTarget', {
+            url: 'about:blank', newWindow: true, background: true, windowState: 'minimized',
+          }),
+        ]);
+        const { bounds, windowId } = await session.send('Browser.getWindowForTarget', { targetId });
+        if (bounds.windowState !== 'minimized') throw new Error('Edge did not start minimized.');
+        if (page.url() !== 'about:blank' || context.pages().length !== 1) {
+          throw new Error('Edge did not open a single blank tab.');
+        }
+        const onChallenge = async (event: ChallengeEvent) => {
+          if (event.phase === 'waiting' && event.indicators.includes('iframe') && !dismissNotice) {
+            console.error(`${profile.name}: complete verification in the dedicated Edge window.`);
+            dismissNotice = showVerificationNotice();
           }
-          return { page, close };
-        } finally { await session.detach(); }
+          if (event.phase === 'cleared' && dismissNotice) {
+            dismissNotice();
+            dismissNotice = undefined;
+            await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+          }
+        };
+        return { page, close, onChallenge };
       }
       await setTimeout(100);
     }

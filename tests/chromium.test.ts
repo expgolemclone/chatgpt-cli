@@ -57,6 +57,35 @@ test('reopening a dedicated Edge profile starts with one fresh tab', async () =>
   } finally { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
 });
 
+test('verification prompts once per interactive challenge and ends the notice on recovery or close', async t => {
+  const directory = mkdtempSync('C:/dev/tmp/chatgpt-verification-');
+  const notices: string[] = [];
+  try {
+    const browser = await launchProfile(createProfile(directory));
+    try {
+      t.mock.method(childProcess, 'execFile', () => {
+        notices.push('show');
+        return { stdin: { end: () => notices.push('dismiss') } };
+      });
+      syncBuiltinESMExports();
+      const waiting = { phase: 'waiting' as const, responses: [], elapsedMs: 0 };
+      await browser.onChallenge({ ...waiting, indicators: ['response', 'title'] });
+      assert.deepEqual(notices, []);
+      await browser.onChallenge({ ...waiting, indicators: ['response', 'title', 'iframe'] });
+      await browser.onChallenge({ ...waiting, indicators: ['iframe'] });
+      assert.deepEqual(notices, ['show']);
+      await browser.onChallenge({ ...waiting, phase: 'cleared', indicators: [] });
+      assert.deepEqual(notices, ['show', 'dismiss']);
+      await browser.onChallenge({ ...waiting, indicators: ['iframe'] });
+    } finally { await browser.close(); }
+    assert.deepEqual(notices, ['show', 'dismiss', 'show', 'dismiss']);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 for (const exits of [true, false]) {
   test(`owned Edge process cleanup tolerates taskkill errors only after exit: exits=${exits}`, async t => {
     const temporary = mkdtempSync('C:/dev/tmp/gpt-browser-cleanup-');
