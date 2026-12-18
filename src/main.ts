@@ -192,14 +192,14 @@ const commands: Record<string, Command> = {
     },
   },
   send: {
-    description: 'Send scheduled prompt batches to signed-in Free profiles.',
+    description: 'Send reply-driven prompt sessions to signed-in Free and Plus profiles.',
     options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed },
     notes: [
       'Start with --dry-run. Close dedicated Edge profile windows before sending.',
-      'It visits Free profiles in 5 loops, with 5 rounds per visit and at least 30 seconds (plus jitter) between profile visits and submissions.',
+      'It visits Free and Plus profiles across 4-6 reply-driven sessions (2-5 rounds each), using live Wikipedia concepts and cross-profile meme relays, with at least 30 seconds (plus jitter) between visits and submissions.',
       'Confirmed signed-out profiles are deleted, including their browser data. In-use and uncertain profiles are kept.',
-      'Any paid workspace makes a profile ineligible. Free status is always verified before sending.',
-      'Collection runs defer non-free and mismatched profiles for 24 hours. An explicit --profile NAME checks live before sending.',
+      'Any Business workspace makes a profile ineligible. Plan eligibility is always verified before sending.',
+      'Collection runs defer Business and mismatched profiles for 24 hours. An explicit --profile NAME checks live before sending.',
       'Uses a non-elevated terminal. Checks challenges without interacting with verification controls.',
       'Stops on five consecutive Cloudflare challenge responses or other unresolved access or session failures.',
       'Access blocks pause all sends for at least 30 minutes, longer if requested by the server.',

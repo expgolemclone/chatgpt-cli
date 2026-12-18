@@ -6,18 +6,46 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { assertDedicatedDirectory, createProfile, listProfiles } from '../src/browser/profiles.ts';
 import { acquirePathLock } from '../src/storage/lock.ts';
-import { generateBatches, type Prompt } from '../src/prompts/generate.ts';
+import { createProfilePlan, type SessionPreview } from '../src/prompts/engine.ts';
+import type { WorldSeed } from '../src/prompts/entropy.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
+const sendUrl = new URL('../src/send.ts', import.meta.url).href;
+const entropyUrl = new URL('../src/prompts/entropy.ts', import.meta.url).href;
 
 test('the standalone CLI discovers dedicated Edge profiles and validates each command before side effects', async t => {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-cli-test-');
   const localAppData = join(temporary, 'localappdata');
   const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
+  const wikiFixture: WorldSeed[] = Array.from({ length: 12 }, (_, index) => ({
+    id: `wiki-ja-${index + 1}`,
+    lang: 'ja',
+    title: `検証概念${index + 1}`,
+    summary: `検証概念${index + 1}は固有の物理特性と異常構造を持つ対象である。`,
+  }));
+  const preload = join(temporary, 'wiki-preload.mjs');
+  writeFileSync(preload, `
+    import { registerHooks } from 'node:module';
+    const source = \`
+      export { appendMeme, createMeme, maxMemeGeneration, readMemes } from ${JSON.stringify(entropyUrl)};
+      export async function fetchWikiSeeds(count) { return ${JSON.stringify(wikiFixture)}.slice(0, count); }
+    \`;
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === './prompts/entropy.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) {
+          return { url: 'fixture:entropy', shortCircuit: true };
+        }
+        return next(specifier, context);
+      },
+      load(url, context, next) {
+        return url === 'fixture:entropy' ? { format: 'module', source, shortCircuit: true } : next(url, context);
+      },
+    });
+  `);
   const env = { ...process.env, LOCALAPPDATA: localAppData, PATH: dirname(process.execPath) };
-  const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
+  const run = (...args: string[]) => spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, cli, ...args], {
     encoding: 'utf8', timeout: 10_000, env,
   });
   try {
@@ -45,14 +73,30 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       assert.equal(run('profiles').stdout.trimEnd(), names.join('\n'));
       const result = run('send', '--dry-run', '--seed', 'test-seed');
       assert.equal(result.status, 0, result.stderr);
-      const prompts = generateBatches(ids, 'test-seed', 25);
+      const batchUsed = new Set<string>();
+      const expectedSeeds = wikiFixture.slice(0, 8);
+      const expectedProfiles = ids.map((id, index) => {
+        const plan = createProfilePlan({
+          identity: id, seed: 'test-seed', worldSeeds: expectedSeeds, memePool: [], batchUsedSources: batchUsed,
+        });
+        return {
+          name: names[index]!,
+          persona: {
+            voice: plan.persona.voice,
+            lens: plan.persona.lens,
+            maxImages: plan.persona.maxImages,
+            sessionTurns: plan.persona.sessionTurns,
+          },
+          sessions: plan.sessions.map(session => session.preview()),
+        };
+      });
       assert.deepEqual(JSON.parse(result.stdout), {
         seed: 'test-seed',
-        profiles: names.map((name, index) => ({
-          name,
-          sessions: Array.from({ length: 5 }, (_, session) => prompts[index]!.slice(session * 5, (session + 1) * 5)),
-        })),
-        accounts: 'unverified', prompts: 'examples; actual prompts depend on verified accounts',
+        worldSeeds: expectedSeeds.map(({ id, lang, title }) => ({ id, lang, title })),
+        memePoolCount: 0,
+        profiles: expectedProfiles,
+        accounts: 'unverified',
+        prompts: 'opening previews; follow-up turns adapt live to each ChatGPT reply',
       });
       const single = run('send', '--dry-run', '--profile', 'FREE ONE');
       assert.equal(single.status, 0, single.stderr);
@@ -61,11 +105,15 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
         assert.match(run('send', '--dry-run', '--profile', name).stderr, /No profile named/);
       }
       assert.equal(existsSync(logs), false);
+      assert.equal(existsSync(join(localAppData, 'chatgpt-cli', 'memes.jsonl')), false);
       for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
     });
 
     await t.test('preview uses attempted history without modifying logs', () => {
-      const attempted = generateBatches(ids, 'history', 25)[0]![0]!.id;
+      const expectedSeeds = wikiFixture.slice(0, 8);
+      const initialPlan = createProfilePlan({ identity: ids[0]!, seed: 'history', worldSeeds: expectedSeeds, memePool: [] });
+      const attempted = initialPlan.sessions[0]!.preview().opening.id;
+      const attemptedSource = initialPlan.sessions[0]!.preview().source.id;
       const time = new Date().toISOString();
       const contents = [
         JSON.stringify({ event: 'sending', time, promptId: attempted, profile: profiles[0]!.name, profileId: profiles[0]!.id }),
@@ -76,10 +124,8 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       writeFileSync(log, contents);
       const result = run('send', '--dry-run', '--seed', 'history');
       assert.equal(result.status, 0, result.stderr);
-      const batches: Prompt[][][] = JSON.parse(result.stdout).profiles.map((profile: { sessions: Prompt[][] }) => profile.sessions);
-      assert.deepEqual(batches.map(sessions => sessions.flat()),
-        generateBatches(ids, 'history', 25, new Map([[ids[0]!, new Map([[attempted, Date.parse(time)]])]])));
-      assert.equal(new Set(batches.flat(2).map(prompt => prompt.id)).size, 50);
+      const previewProfiles: { sessions: SessionPreview[] }[] = JSON.parse(result.stdout).profiles;
+      assert.equal(previewProfiles[0]!.sessions.some(session => session.source.id === attemptedSource), false);
       assert.deepEqual(readdirSync(logs), ['old.jsonl']);
       assert.equal(readFileSync(log, 'utf8'), contents);
       rmSync(logs, { recursive: true });

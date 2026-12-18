@@ -15,7 +15,7 @@ export async function openPlusProfile(root: string): Promise<Profile> {
   const history = readSendHistory(join(dirname(root), 'logs'));
   const rank = (profile: Profile) => {
     const hint = profilePlanHint(history, profile);
-    return hint === 'non-free' ? 0 : hint === 'unknown' ? 1 : 2;
+    return hint === 'plus' ? 0 : hint === 'unknown' ? 1 : 2;
   };
   const profiles = [...listed].sort((a, b) => rank(a) - rank(b));
   let inUse = false;

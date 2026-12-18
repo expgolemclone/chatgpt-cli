@@ -1,17 +1,22 @@
 import { basename } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { JSHandle, Locator, Page, Response } from 'playwright';
-import type { Prompt } from './prompts/generate.ts';
+import type { Prompt } from './prompts/engine.ts';
+import type { ReplySnapshot } from './prompts/reply.ts';
 import { AccessBlockedError, CloudflareChallengeError, assertAccess, isLoginSurface, observeAccount,
-  type AccessOptions, type ChallengeEvent } from './browser/account.ts';
+  type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
 import { classifyProfile, inspectPage } from './browser/inspect.ts';
 
 export class ProfileNotReadyError extends Error {}
 export class LoginRequiredError extends ProfileNotReadyError {}
 export class AccountMismatchError extends ProfileNotReadyError {}
-export class NonFreeAccountError extends Error {
+export class BusinessAccountError extends Error {
   readonly email: string | undefined;
   constructor(message: string, email?: string) { super(message); this.email = email; }
+}
+
+export interface ChatSession {
+  nextTurn(turnIndex: number, lastReply?: ReplySnapshot): Prompt | null | Promise<Prompt | null>;
 }
 
 export interface ChatOptions extends AccessOptions {
@@ -19,9 +24,9 @@ export interface ChatOptions extends AccessOptions {
   readyTimeoutMs?: number;
   answerTimeoutMs?: number;
   expectedEmail?: string;
-  onAccount?: (email: string, prompts: Prompt[]) => void | Promise<void>;
+  onAccount?: (email: string, personalPlan: Plan['personal']) => void | Promise<void>;
   beforeSend?: () => Promise<void>;
-  onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt) => void;
+  onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt, round: number) => void;
 }
 
 const stopName = /^(Stop generating|Stop streaming|生成を停止する|生成を停止|停止)$/i;
@@ -58,6 +63,32 @@ function hasCompletedReply(
   }, { prior, submitted });
 }
 
+async function readReply(page: Page): Promise<ReplySnapshot> {
+  return page.evaluate(() => {
+    const turn = Array.from(document.querySelectorAll('[data-talvt-turn-state]')).at(-1);
+    if (!turn) return { text: '', codeBlocks: [], hasImage: false };
+    const hasImage = turn.querySelector('[data-testid="generated-image-gallery"]') !== null;
+    const heading = turn.querySelector<HTMLElement>('[data-conversation-role="assistant"]');
+    const container = heading?.parentElement ?? turn.querySelector<HTMLElement>('[data-turn-activity-window]');
+    if (!container) return { text: '', codeBlocks: [], hasImage };
+    const codeBlocks = Array.from(container.querySelectorAll('pre')).map(pre => {
+      const code = pre.querySelector('code');
+      const target = code ?? pre;
+      const langClass = Array.from(target.classList).find(name => name.startsWith('language-'));
+      return {
+        language: langClass ? langClass.slice('language-'.length) : '',
+        code: (target.textContent ?? '').trim(),
+      };
+    }).filter(block => block.code.length > 0);
+    const parts = Array.from(container.children)
+      .filter(child => child !== heading)
+      .map(child => (child instanceof HTMLElement ? child.innerText : child.textContent ?? '').trim())
+      .filter(Boolean);
+    const text = parts.join('\n').trim();
+    return { text, codeBlocks, hasImage };
+  });
+}
+
 interface ImageTurn {
   prompt: Prompt;
   expectedEmail?: string;
@@ -66,9 +97,14 @@ interface ImageTurn {
 }
 
 /** Free batches and single Plus images share one guarded submission and acknowledgement path. */
-export async function runChat(page: Page, request: Prompt[] | ImageTurn, options: ChatOptions = {}): Promise<void> {
-  const image = Array.isArray(request) ? undefined : request;
-  const prompts = Array.isArray(request) ? request : [request.prompt];
+export async function runChat(page: Page, request: Prompt[] | ChatSession | ImageTurn, options: ChatOptions = {}): Promise<void> {
+  const image = !Array.isArray(request) && 'save' in request ? request : undefined;
+  const session = !Array.isArray(request) && 'nextTurn' in request ? request : undefined;
+  const nextPrompt = async (index: number, lastReply?: ReplySnapshot): Promise<Prompt | null> => {
+    if (image) return index === 0 ? image.prompt : null;
+    if (session) return session.nextTurn(index, lastReply);
+    return (request as Prompt[])[index] ?? null;
+  };
   const url = options.url ?? 'https://chatgpt.com/';
   const origin = new URL(url).origin;
   const pollMs = options.pollMs ?? 500;
@@ -81,7 +117,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
   const accessOptions = { ...options, onChallenge };
   const { account, dispose } = observeAccount(page, origin, onChallenge);
   let expectedEmail = (image?.expectedEmail ?? options.expectedEmail)?.toLowerCase();
-  const nonFree = () => new NonFreeAccountError('Non-free account detected; this profile will be skipped.',
+  const businessAccount = () => new BusinessAccountError('Business account detected; this profile will be skipped.',
     account.identity?.settled ? account.identity.email ?? undefined : undefined);
   const hasRequiredPlan = () => {
     if (!image) {
@@ -89,8 +125,8 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
       const email = account.identity.email?.toLowerCase();
       if (!email) return false;
       if (expectedEmail && email !== expectedEmail) throw new AccountMismatchError('Account changed; check the selected profile.');
-      if (account.plan?.settled && account.plan.sending === 'non-free') throw nonFree();
-      if (!account.plan?.settled || account.plan.sending !== 'free') return false;
+      if (account.plan?.settled && account.plan.sending === 'business') throw businessAccount();
+      if (!account.plan?.settled || account.plan.sending !== 'eligible') return false;
       expectedEmail = email;
       return true;
     }
@@ -115,7 +151,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
     }
     if (image && new URL(page.url()).origin !== origin) throw new ProfileNotReadyError('Chat origin changed; check the selected profile.');
     if (!image && account.identity?.settled && account.identity.email && account.plan?.settled &&
-        account.plan.sending === 'non-free') throw nonFree();
+        account.plan.sending === 'business') throw businessAccount();
     return pausedMs;
   };
   const waitUntil = async (condition: () => Promise<boolean>, timeout: number, label: string) => {
@@ -134,7 +170,13 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
     const composer = page.getByRole('textbox', {
       name: /ChatGPT に聞く|Ask anything|Ask ChatGPT|Message ChatGPT/i,
     }).filter({ visible: true }).first();
-    for (let index = 0; index < prompts.length; index++) {
+    let lastReply: ReplySnapshot | undefined;
+    for (let index = 0; ; index++) {
+      let prompt: Prompt | null = null;
+      if (index > 0) {
+        prompt = await nextPrompt(index, lastReply);
+        if (!prompt) break;
+      }
       stage = 'readiness';
       const readiness = { signedIn: false, planConfirmed: false, composerVisible: false, composerEditable: false, generating: false };
       try {
@@ -162,8 +204,12 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
         }
         throw error;
       }
-      if (index === 0 && !image) await options.onAccount?.(account.identity!.email!, prompts);
-      const prompt = prompts[index]!;
+      if (index === 0) {
+        if (!image) await options.onAccount?.(account.identity!.email!, account.plan?.personal ?? '不明');
+        prompt = await nextPrompt(0, undefined);
+        if (!prompt) break;
+      }
+      const currentPrompt = prompt!;
       stage = 'submission';
       const references = image?.references ?? [];
       const names = references.map(file => basename(file));
@@ -195,7 +241,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
           throw new ProfileNotReadyError('Could not confirm all reference images in the composer.', { cause: error });
         }
       }
-      await composer.fill(prompt.text, actionOptions);
+      await composer.fill(currentPrompt.text, actionOptions);
       // The rich-text editor normalizes paragraphs/blank lines during fill. Compare its
       // post-fill state, not the original plain text, to detect later manual edits.
       const filledText = await composerText(composer);
@@ -241,7 +287,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
           }
           throw error;
         }
-        options.onEvent?.('sending', prompt);
+        options.onEvent?.('sending', currentPrompt, index + 1);
         let acknowledgement: Response;
         try {
           // UI updates are optimistic. Confirm server acceptance separately from answer completion.
@@ -262,9 +308,10 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
           throw new Error(`Submission rejected: HTTP ${acknowledgement.status()}. No automatic resend will be attempted.`);
         }
         stage = 'answer';
-        options.onEvent?.('sent', prompt);
+        options.onEvent?.('sent', currentPrompt, index + 1);
         await waitUntil(async () => !(await stopped.isVisible()) && hasCompletedReply(page, priorTurns, image ? filledText : null),
           answerTimeoutMs, 'Assistant answer');
+        if (!image) lastReply = await readReply(page);
       } finally {
         await priorTurns?.dispose().catch(() => {});
       }
@@ -284,7 +331,7 @@ export async function runChat(page: Page, request: Prompt[] | ImageTurn, options
         if (!hasRequiredPlan()) throw new ProfileNotReadyError('Account can no longer be confirmed.');
         await image.save(turns.last());
       }
-      options.onEvent?.('completed', prompt);
+      options.onEvent?.('completed', currentPrompt, index + 1);
     }
   } catch (error) {
     options.signal?.throwIfAborted();

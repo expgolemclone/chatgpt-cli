@@ -4,11 +4,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { derivePersona } from '../src/prompts/personas.ts';
+import { accountKey } from '../src/storage/history.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 import { acquirePathLock } from '../src/storage/lock.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 const sendUrl = new URL('../src/send.ts', import.meta.url).href;
+const entropyUrl = new URL('../src/prompts/entropy.ts', import.meta.url).href;
 
 function fixture() {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-send-');
@@ -45,30 +48,50 @@ function fixture() {
     import { CloudflareChallengeError } from ${JSON.stringify(new URL('../src/browser/account.ts', import.meta.url).href)};
     export class AccountMismatchError extends Error {}
     export class LoginRequiredError extends Error {}
-    export class NonFreeAccountError extends Error {}
-    export async function runChat(page, prompts, options) {
+    export class BusinessAccountError extends Error {}
+    export async function runChat(page, session, options) {
       if (process.env.FIXTURE_BLOCKED === page.name) throw new CloudflareChallengeError('Cloudflare challenge timed out');
       if (process.env.FIXTURE_MISMATCH === page.name) throw new AccountMismatchError('account changed');
-      if (process.env.FIXTURE_PAID === page.name) throw new NonFreeAccountError('paid');
+      if (process.env.FIXTURE_BUSINESS === page.name) throw new BusinessAccountError('business');
       if (process.env.FIXTURE_LOGOUT === page.name) throw new LoginRequiredError('signed out');
       if (process.env.FIXTURE_UNCERTAIN === page.name) throw new Error('sign-in uncertain');
       const accounts = JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}');
+      const plans = JSON.parse(process.env.FIXTURE_PLANS || '{}');
       const email = accounts[page.name] || page.name + '@example.test';
-      await options.onAccount?.(email, prompts);
+      await options.onAccount?.(email, plans[page.name] || '無料');
       if (process.env.FIXTURE_HOLD_FILE) {
         const { existsSync, writeFileSync } = await import('node:fs');
         if (existsSync(process.env.FIXTURE_HOLD_FILE)) writeFileSync(process.env.FIXTURE_SIGNAL_FILE, page.name);
         while (existsSync(process.env.FIXTURE_HOLD_FILE)) await new Promise(resolve => setTimeout(resolve, 25));
       }
-      if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) {
-        options.onEvent?.('sending', prompts[0]);
-        throw new LoginRequiredError('signed out');
+      let lastReply;
+      for (let turn = 0; ; turn++) {
+        const prompt = await session.nextTurn(turn, lastReply);
+        if (!prompt) break;
+        if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) {
+          options.onEvent?.('sending', prompt, turn + 1);
+          throw new LoginRequiredError('signed out');
+        }
+        options.onEvent?.('sending', prompt, turn + 1);
+        options.onEvent?.('sent', prompt, turn + 1);
+        lastReply = {
+          text: '1. 境界条件で静かに崩れます。一長一短の設計です。\\n\`\`\`ts\\nfunction strangeGate(x: number) { return x === 0 ? 1 : x; }\\n\`\`\`',
+          codeBlocks: [{ language: 'ts', code: 'function strangeGate(x: number) { return x === 0 ? 1 : x; }' }],
+          hasImage: Boolean(prompt.isImage),
+        };
+        options.onEvent?.('completed', prompt, turn + 1);
       }
-      for (const prompt of prompts) {
-        options.onEvent?.('sending', prompt);
-        options.onEvent?.('sent', prompt);
-        options.onEvent?.('completed', prompt);
-      }
+    }
+  `;
+  const entropy = `
+    export { appendMeme, createMeme, maxMemeGeneration, readMemes } from ${JSON.stringify(entropyUrl)};
+    export async function fetchWikiSeeds(count) {
+      return Array.from({ length: count }, (_, i) => ({
+        id: 'wiki-ja-' + (i + 1),
+        lang: 'ja',
+        title: '架空概念' + (i + 1),
+        summary: '検証用の異物概念' + (i + 1) + 'の説明文であり、境界条件と物理構造の特徴を持つ。',
+      }));
     }
   `;
   const pacing = 'export async function setTimeout() {}';
@@ -79,11 +102,12 @@ function fixture() {
         if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') return { url: 'fixture:edge', shortCircuit: true };
         if (specifier === './browser/processes.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:chat', shortCircuit: true };
+        if (specifier === './prompts/entropy.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:entropy', shortCircuit: true };
         if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:pacing', shortCircuit: true };
         return next(specifier, context);
       },
       load(url, context, next) {
-        const sources = ${JSON.stringify({ 'fixture:edge': edge, 'fixture:processes': processes, 'fixture:chat': chat, 'fixture:pacing': pacing })};
+        const sources = ${JSON.stringify({ 'fixture:edge': edge, 'fixture:processes': processes, 'fixture:chat': chat, 'fixture:entropy': entropy, 'fixture:pacing': pacing })};
         return Object.hasOwn(sources, url) ? { format: 'module', source: sources[url], shortCircuit: true } : next(url, context);
       },
     });
@@ -113,24 +137,24 @@ function fixture() {
   return { directory, root, logs, trace, run, start, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
-test('expired non-free observations are checked again, and confirmed signed-out profiles are deleted', () => {
+test('expired business observations are checked again, and confirmed signed-out profiles are deleted', () => {
   const f = fixture();
   try {
-    const paid = createNamedProfile(f.root, 'paid');
+    const business = createNamedProfile(f.root, 'business');
     mkdirSync(f.logs, { recursive: true });
     const oldLog = JSON.stringify({ time: new Date(Date.now() - 24 * 60 * 60_000).toISOString(), event: 'profile-skipped',
-      profile: paid.name, profileId: paid.id, reason: 'non-free-account' }) + '\n';
+      profile: business.name, profileId: business.id, reason: 'business-account' }) + '\n';
     writeFileSync(join(f.logs, 'old.jsonl'), oldLog);
     const preview = f.run(['send', '--dry-run', '--seed', 'fixture']);
     assert.equal(preview.status, 0, preview.stderr);
-    assert.deepEqual(JSON.parse(preview.stdout).profiles.map((profile: { name: string }) => profile.name), [paid.name]);
-    assert.equal(existsSync(paid.path), true);
+    assert.deepEqual(JSON.parse(preview.stdout).profiles.map((profile: { name: string }) => profile.name), [business.name]);
+    assert.equal(existsSync(business.path), true);
     assert.deepEqual(f.traces(), []);
 
-    const result = f.run(['send'], { FIXTURE_LOGOUT: paid.name });
+    const result = f.run(['send'], { FIXTURE_LOGOUT: business.name });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stderr, /deleted the signed-out browser profile/);
-    assert.equal(existsSync(paid.path), false);
+    assert.equal(existsSync(business.path), false);
     assert.deepEqual(f.traces().map(event => event.event), ['launch', 'close']);
     const records = readdirSync(f.logs).filter(name => name !== 'old.jsonl').flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
@@ -140,26 +164,26 @@ test('expired non-free observations are checked again, and confirmed signed-out 
   } finally { f.dispose(); }
 });
 
-test('collection runs avoid repeated visits to recently confirmed ineligible profiles without authorizing sends from history', () => {
+test('collection runs avoid repeated visits to recently confirmed Business profiles without authorizing sends from history', () => {
   const f = fixture();
   try {
-    const paid = createNamedProfile(f.root, 'paid');
+    const business = createNamedProfile(f.root, 'business');
     const mismatch = createNamedProfile(f.root, 'mismatch');
-    const settings = { FIXTURE_PAID: paid.name, FIXTURE_MISMATCH: mismatch.name };
+    const settings = { FIXTURE_BUSINESS: business.name, FIXTURE_MISMATCH: mismatch.name };
     const first = f.run(['send'], settings);
     assert.equal(first.status, 0, first.stdout + first.stderr);
-    assert.match(first.stderr, /skipped because the account is not Free/);
+    assert.match(first.stderr, /skipped because the account has a Business workspace/);
     assert.match(first.stderr, /account-mismatch/);
     const preview = f.run(['send', '--dry-run']);
     assert.deepEqual(JSON.parse(preview.stdout).profiles, []);
     const repeated = f.run(['send']);
     assert.equal(repeated.status, 0, repeated.stderr);
-    assert.deepEqual(f.traces().filter(e => e.event === 'launch').map(e => e.profile), [mismatch.name, paid.name]);
-    const explicit = f.run(['send', '--profile', paid.name], settings);
+    assert.deepEqual(f.traces().filter(e => e.event === 'launch').map(e => e.profile), [business.name, mismatch.name]);
+    const explicit = f.run(['send', '--profile', business.name], settings);
     assert.equal(explicit.status, 0, explicit.stderr);
-    assert.match(explicit.stderr, /skipped because the account is not Free/);
+    assert.match(explicit.stderr, /skipped because the account has a Business workspace/);
     assert.equal(f.traces().filter(e => e.event === 'launch').length, 3);
-    assert.equal(existsSync(paid.path), true);
+    assert.equal(existsSync(business.path), true);
     const records = readdirSync(f.logs).flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
     assert.equal(records.some(record => record.event === 'sending'), false);
@@ -230,33 +254,37 @@ test('a confirmed logout after a submission deletes the profile and stops furthe
   } finally { f.dispose(); }
 });
 
-test('a mixed collection skips paid and busy profiles and sends only once per verified account', async () => {
+test('a mixed collection skips business and busy profiles, sends to Plus, and sends only once per verified account', async () => {
   const f = fixture();
   let releaseLocked: (() => Promise<void>) | undefined;
   try {
-    const paid = createNamedProfile(f.root, 'paid');
-    const free = createNamedProfile(f.root, 'free');
-    const duplicate = createNamedProfile(f.root, 'free-copy');
+    const business = createNamedProfile(f.root, 'business');
+    const plus = createNamedProfile(f.root, 'plus');
+    const duplicate = createNamedProfile(f.root, 'plus-copy');
     const inUse = createNamedProfile(f.root, 'open');
     const locked = createNamedProfile(f.root, 'locked');
     releaseLocked = await acquirePathLock(locked.path);
     mkdirSync(f.logs, { recursive: true });
     writeFileSync(join(f.logs, 'old.jsonl'), JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped',
-      profile: paid.name, reason: 'non-free-account' }));
+      profile: business.name, reason: 'business-account' }));
     const result = f.run(['send', '--seed', 'fixture'], {
-      FIXTURE_PAID: paid.name, FIXTURE_IN_USE: JSON.stringify([inUse.name]),
-      FIXTURE_ACCOUNTS: JSON.stringify({ [free.name]: 'same@example.test', [duplicate.name]: 'same@example.test' }),
+      FIXTURE_BUSINESS: business.name, FIXTURE_IN_USE: JSON.stringify([inUse.name]),
+      FIXTURE_ACCOUNTS: JSON.stringify({ [plus.name]: 'same@example.test', [duplicate.name]: 'same@example.test' }),
+      FIXTURE_PLANS: JSON.stringify({ [plus.name]: 'plus', [duplicate.name]: 'plus' }),
     });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stderr, /close the dedicated browser/);
+    const expectedPersona = derivePersona(accountKey('same@example.test'));
+    const expectedTurns = expectedPersona.sessionTurns.reduce((sum, n) => sum + n, 0);
     const traces = f.traces();
-    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === free.name).length, 5);
-    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === paid.name).length, 1);
+    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === plus.name).length,
+      expectedPersona.sessionTurns.length);
+    assert.equal(traces.filter(event => event.event === 'launch' && event.profile === business.name).length, 1);
     assert.equal(traces.filter(event => event.event === 'launch' && event.profile === locked.name).length, 0);
     const records = readdirSync(f.logs).filter(name => name !== 'old.jsonl').flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
-    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'non-free-account' &&
-      record.profileId === paid.id));
+    assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'business-account' &&
+      record.profileId === business.id));
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'in-use' &&
       record.profileId === inUse.id));
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'in-use' &&
@@ -264,8 +292,10 @@ test('a mixed collection skips paid and busy profiles and sends only once per ve
     assert.ok(records.some(record => record.event === 'profile-skipped' && record.reason === 'duplicate-account' &&
       record.profileId === duplicate.id));
     const sent = records.filter(record => record.event === 'sending');
-    assert.equal(sent.length, 25);
-    assert.ok(sent.every(record => record.profileId === free.id));
+    assert.equal(sent.length, expectedTurns);
+    assert.ok(sent.every(record => record.profileId === plus.id && record.plan === 'plus'));
+    assert.ok(records.some(record => record.event === 'meme-stored'));
+    assert.equal(existsSync(join(f.directory, 'localappdata', 'chatgpt-cli', 'memes.jsonl')), true);
   } finally {
     await releaseLocked?.();
     f.dispose();
@@ -314,12 +344,16 @@ test('overlapping sends partition accounts even when one command finishes before
     assert.equal(explicitDuplicate.status, 1, explicitDuplicate.stdout + explicitDuplicate.stderr);
     assert.match(explicitDuplicate.stderr, /duplicate-account/);
 
+    const personaA = derivePersona(accountKey('same@example.test'));
+    const personaB = derivePersona(accountKey('other@example.test'));
+    const turnsA = personaA.sessionTurns.reduce((sum, n) => sum + n, 0);
+    const turnsB = personaB.sessionTurns.reduce((sum, n) => sum + n, 0);
     const records = readdirSync(f.logs).flatMap(name =>
       readFileSync(join(f.logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
     const sent = records.filter(record => record.event === 'sending');
-    assert.equal(sent.length, 50);
-    assert.equal(sent.filter(record => record.profile === freeA.name).length, 25);
-    assert.equal(sent.filter(record => record.profile === freeB.name).length, 25);
+    assert.equal(sent.length, turnsA + turnsB);
+    assert.equal(sent.filter(record => record.profile === freeA.name).length, turnsA);
+    assert.equal(sent.filter(record => record.profile === freeB.name).length, turnsB);
     assert.equal(sent.some(record => record.profile === duplicate.name), false);
     for (const profile of [freeB, duplicate]) {
       assert.ok(records.some(record => record.event === 'profile-skipped' && record.profile === profile.name &&
@@ -331,7 +365,8 @@ test('overlapping sends partition accounts even when one command finishes before
     releaseExplicit = await acquirePathLock(freeA.path);
     const partial = f.run(['send', '--seed', 'third'], { FIXTURE_ACCOUNTS: accounts });
     assert.equal(partial.status, 0, partial.stdout + partial.stderr);
-    assert.match(partial.stderr, /b-free: session 5\/5/, 'a later, independent batch may send again');
+    assert.match(partial.stderr, new RegExp(`b-free: session ${personaB.sessionTurns.length}/${personaB.sessionTurns.length}`),
+      'a later, independent batch may send again');
   } finally {
     await releaseExplicit?.();
     f.dispose();

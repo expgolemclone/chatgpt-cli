@@ -105,7 +105,7 @@ test('Plus opening checks actual plans and leaves in-use profiles alone', () => 
   } finally { f.dispose(); }
 });
 
-test('Plus opening skips locked profiles without pacing and prioritizes previously non-free profiles while verifying live', async () => {
+test('Plus opening skips locked profiles without pacing and prioritizes previously Plus profiles while verifying live', async () => {
   const f = fixture();
   let releaseBusy: (() => Promise<void>) | undefined;
   try {
@@ -116,11 +116,11 @@ test('Plus opening skips locked profiles without pacing and prioritizes previous
     const plus = createNamedProfile(f.root, 'd-plus');
     mkdirSync(f.logs, { recursive: true });
     writeFileSync(join(f.logs, 'history.jsonl'), [
-      JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'profile-skipped', profile: recycled.name, reason: 'non-free-account' }),
-      JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'sending', profile: free.name, profileId: free.id, promptId: 'p1' }),
-      JSON.stringify({ time: '2026-01-01T00:00:01Z', event: 'profile-skipped', profile: locked.name, profileId: locked.id, reason: 'non-free-account' }),
-      JSON.stringify({ time: '2026-01-01T00:00:02Z', event: 'profile-skipped', profile: plus.name, profileId: plus.id, reason: 'non-free-account' }),
-      JSON.stringify({ time: '2026-01-01T00:00:03Z', event: 'profile-skipped', profile: downgraded.name, profileId: downgraded.id, reason: 'non-free-account' }),
+      JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'sending', profile: recycled.name, plan: 'plus', promptId: 'p0' }),
+      JSON.stringify({ time: '2026-01-01T00:00:00Z', event: 'sending', profile: free.name, profileId: free.id, plan: 'free', promptId: 'p1' }),
+      JSON.stringify({ time: '2026-01-01T00:00:01Z', event: 'sending', profile: locked.name, profileId: locked.id, plan: 'plus', promptId: 'p2' }),
+      JSON.stringify({ time: '2026-01-01T00:00:02Z', event: 'sending', profile: plus.name, profileId: plus.id, plan: 'plus', promptId: 'p3' }),
+      JSON.stringify({ time: '2026-01-01T00:00:03Z', event: 'sending', profile: downgraded.name, profileId: downgraded.id, plan: 'plus', promptId: 'p4' }),
     ].join('\n') + '\n');
     releaseBusy = await acquirePathLock(locked.path);
     const result = f.run({ INSPECTIONS: JSON.stringify({

@@ -79,7 +79,7 @@ export interface Identity {
 export interface Plan {
   status: number; settled: boolean;
   personal: '無料' | 'plus' | '不明';
-  sending: 'unknown' | 'free' | 'non-free';
+  sending: 'unknown' | 'eligible' | 'business';
 }
 export interface Account {
   identity?: Identity; plan?: Plan;
@@ -97,15 +97,20 @@ export function parseIdentity(value: unknown): Pick<Identity, 'validJson' | 'ema
     emailPattern.test(value.email) ? value.email : null };
 }
 
+const isBusinessAccount = (account: Record<string, unknown>): boolean =>
+  account.structure === 'workspace' ||
+  (typeof account.plan_type === 'string' && /^(?:team|business|enterprise)$/i.test(account.plan_type));
+
 export function parsePlan(value: unknown): Pick<Plan, 'personal' | 'sending'> {
   const result: Pick<Plan, 'personal' | 'sending'> = { personal: '不明', sending: 'unknown' };
   if (!record(value) || !record(value.accounts)) return result;
-  const accounts = Object.values(value.accounts).map(entry => record(entry) && record(entry.account) ? entry.account : {});
-  const plans = accounts.map(account => account.plan_type);
-  if (plans.some(plan => typeof plan === 'string' && plan.length > 0 && plan !== 'free')) {
-    result.sending = 'non-free';
-  } else if (plans.length > 0 && plans.every(plan => plan === 'free')) {
-    result.sending = 'free';
+  const accounts = Object.values(value.accounts)
+    .map(entry => record(entry) && record(entry.account) ? entry.account : {})
+    .filter(account => account.is_deactivated !== true);
+  if (accounts.some(isBusinessAccount)) {
+    result.sending = 'business';
+  } else if (accounts.length > 0 && accounts.every(account => typeof account.plan_type === 'string' && account.plan_type.length > 0)) {
+    result.sending = 'eligible';
   }
   const entry = value.accounts.default;
   if (record(entry) && record(entry.account) && entry.account.structure === 'personal' &&

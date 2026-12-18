@@ -6,7 +6,8 @@ import { readRegularFile } from './files.ts';
 type ProfileObservation = {
   time: number;
   name: string | undefined;
-  result: 'free' | 'non-free-account' | 'account-mismatch';
+  result: 'eligible' | 'business-account' | 'account-mismatch';
+  plan?: 'free' | 'plus';
 };
 export interface SendHistory {
   promptsById: Map<string, Map<string, number>>;
@@ -19,9 +20,9 @@ export interface SendHistory {
 
 export const accountKey = (email: string): string => createHash('sha256').update(email.toLowerCase()).digest('hex');
 
-export function profilePlanHint(history: SendHistory, profile: Profile): 'non-free' | 'free' | 'unknown' {
-  const result = history.latestById.get(profile.id)?.result;
-  return result === 'non-free-account' ? 'non-free' : result === 'free' ? 'free' : 'unknown';
+export function profilePlanHint(history: SendHistory, profile: Profile): 'plus' | 'free' | 'unknown' {
+  const plan = history.latestById.get(profile.id)?.plan;
+  return plan === 'plus' ? 'plus' : plan === 'free' ? 'free' : 'unknown';
 }
 
 export function promptHistoryFor(history: SendHistory, profile: Profile): Map<string, number> {
@@ -64,10 +65,14 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
       // Account locks last until the run finishes, even after its final submission.
       if ((record.event === 'sending' || record.event === 'finished') && parsedTime >= since) overlaps = true;
       let result: ProfileObservation['result'];
-      if (record.event === 'sending') result = 'free';
-      else if (record.event === 'profile-skipped' && 'reason' in record &&
-          (record.reason === 'non-free-account' || record.reason === 'account-mismatch')) result = record.reason;
-      else continue;
+      let observedPlan: ProfileObservation['plan'];
+      if (record.event === 'sending') {
+        result = 'eligible';
+        if ('plan' in record && (record.plan === 'free' || record.plan === 'plus')) observedPlan = record.plan;
+      } else if (record.event === 'profile-skipped' && 'reason' in record &&
+          (record.reason === 'business-account' || record.reason === 'account-mismatch')) {
+        result = record.reason;
+      } else continue;
 
       const id = 'profileId' in record ? record.profileId : undefined;
       if (!Number.isFinite(parsedTime) || (id !== undefined && (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)))) {
@@ -77,8 +82,8 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
         ? record.profile.toLowerCase() : undefined;
       if (id !== undefined) {
         const latest = history.latestById.get(id);
-        if (!latest || parsedTime > latest.time || (parsedTime === latest.time && result !== 'free')) {
-          history.latestById.set(id, { time: parsedTime, name: profileName, result });
+        if (!latest || parsedTime > latest.time || (parsedTime === latest.time && result !== 'eligible')) {
+          history.latestById.set(id, { time: parsedTime, name: profileName, result, ...(observedPlan && { plan: observedPlan }) });
         }
       }
       if (record.event === 'sending') {

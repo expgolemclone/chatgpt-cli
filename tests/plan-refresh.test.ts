@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import type { Page, Request, Response } from 'playwright';
 import { AccessBlockedError } from '../src/browser/account.ts';
-import { NonFreeAccountError, ProfileNotReadyError, runChat } from '../src/chat.ts';
+import { BusinessAccountError, ProfileNotReadyError, runChat } from '../src/chat.ts';
 
 const origin = 'https://chatgpt.com';
 const accountPath = '/backend-api/accounts/check/refresh';
@@ -100,27 +100,30 @@ test('verified identity selects prompts before filling, and a duplicate can stop
   assert.equal(blocked.state.text, '');
 
   const selected = fixture();
-  await runChat(selected.page, [prompt], { ...options, onAccount: (_email, prompts) => {
-    prompts.splice(0, 1, { id: 'selected', text: 'account-specific message' });
+  let chosen = prompt;
+  await runChat(selected.page, { nextTurn: index => index === 0 ? chosen : null }, { ...options, onAccount: () => {
+    chosen = { id: 'selected', text: 'account-specific message' };
   } });
   assert.equal(selected.state.sent, 1);
   assert.equal(selected.state.text, 'account-specific message');
 });
 
-test('an in-flight native plan refresh resolves before a single submission', async () => {
-  const f = fixture();
-  const events: string[] = [];
-  await runChat(f.page, [prompt], {
-    ...options,
-    beforeSend: async () => {
-      const pending = f.start(accountPath);
-      setTimeout(() => f.respond(pending, 200, body('free')), 20);
-    },
-    onEvent: event => events.push(event),
-  });
-  assert.equal(f.state.sent, 1);
-  assert.equal(f.state.planRequests, 2, 'The runner must not initiate another plan request.');
-  assert.deepEqual(events, ['sending', 'sent', 'completed']);
+test('an in-flight native plan refresh resolves before a single submission for both Free and Plus', async () => {
+  for (const planType of ['free', 'plus'] as const) {
+    const f = fixture();
+    const events: string[] = [];
+    await runChat(f.page, [prompt], {
+      ...options,
+      beforeSend: async () => {
+        const pending = f.start(accountPath);
+        setTimeout(() => f.respond(pending, 200, body(planType)), 20);
+      },
+      onEvent: event => events.push(event),
+    });
+    assert.equal(f.state.sent, 1, planType);
+    assert.equal(f.state.planRequests, 2, 'The runner must not initiate another plan request.');
+    assert.deepEqual(events, ['sending', 'sent', 'completed']);
+  }
 });
 
 test('an aborted duplicate waits for the overlapping native check, even during body parsing', async () => {
@@ -151,8 +154,8 @@ test('an aborted duplicate waits for the overlapping native check, even during b
   }
 });
 
-test('an aborted or failed check cannot revive stale, unrelated, or superseded Free evidence', async () => {
-  for (const mode of ['stale', 'other-url', 'other-workspace', 'identity-refresh', 'network-error', 'paid', 'invalid'] as const) {
+test('an aborted or failed check cannot revive stale, unrelated, or superseded eligible evidence', async () => {
+  for (const mode of ['stale', 'other-url', 'other-workspace', 'identity-refresh', 'network-error', 'business', 'invalid'] as const) {
     const f = fixture();
     await assert.rejects(runChat(f.page, [prompt], {
       ...options,
@@ -161,18 +164,18 @@ test('an aborted or failed check cannot revive stale, unrelated, or superseded F
         if (mode === 'stale') f.respond(first, 200, body('free'));
         const latest = f.start(mode === 'other-url' ? accountPath + '?different=1' : accountPath,
           mode === 'other-workspace' ? 'work' : 'personal');
-        if (mode !== 'stale') f.respond(first, 200, body(mode === 'paid' ? 'plus' : 'free'));
+        if (mode !== 'stale') f.respond(first, 200, body(mode === 'business' ? 'business' : 'free'));
         if (mode === 'identity-refresh') f.respond(f.start('/backend-api/me'), 200, { email: 'fixture@example.test' });
         if (mode === 'invalid') f.respond(latest, 200, {});
         f.fail(latest, mode === 'network-error' ? 'net::ERR_FAILED' : 'net::ERR_ABORTED');
       },
-    }), mode === 'paid' ? NonFreeAccountError : ProfileNotReadyError, mode);
+    }), mode === 'business' ? BusinessAccountError : ProfileNotReadyError, mode);
     assert.equal(f.state.sent, 0, mode);
   }
 });
 
-test('a pending refresh never authorizes paid, unauthorized, invalid, or absent plan evidence', async () => {
-  for (const value of ['paid', 'unauthorized', 'invalid', 'absent'] as const) {
+test('a pending refresh never authorizes business, unauthorized, invalid, or absent plan evidence', async () => {
+  for (const value of ['business', 'unauthorized', 'invalid', 'absent'] as const) {
     const f = fixture();
     const events: string[] = [];
     await assert.rejects(runChat(f.page, [prompt], {
@@ -180,26 +183,26 @@ test('a pending refresh never authorizes paid, unauthorized, invalid, or absent 
       beforeSend: async () => {
         const pending = f.start(accountPath);
         if (value !== 'absent') setTimeout(() => f.respond(pending, value === 'unauthorized' ? 401 : 200,
-          value === 'paid' ? body('plus') : {}), 20);
+          value === 'business' ? body('team') : {}), 20);
       },
       onEvent: event => events.push(event),
-    }), value === 'paid' ? NonFreeAccountError : ProfileNotReadyError, value);
+    }), value === 'business' ? BusinessAccountError : ProfileNotReadyError, value);
     assert.equal(f.state.sent, 0, value);
     assert.deepEqual(events, [], value);
   }
 });
 
-test('an older free response cannot authorize submission while the latest plan is pending', async () => {
+test('an older eligible response cannot authorize submission while the latest plan is pending', async () => {
   const f = fixture();
   await assert.rejects(runChat(f.page, [prompt], {
     ...options,
     beforeSend: async () => {
       const older = f.start(accountPath);
       const latest = f.start(accountPath);
-      setTimeout(() => f.respond(older, 200, body('free')), 10);
-      setTimeout(() => f.respond(latest, 200, body('plus')), 25);
+      setTimeout(() => f.respond(older, 200, body('plus')), 10);
+      setTimeout(() => f.respond(latest, 200, body('business')), 25);
     },
-  }), NonFreeAccountError);
+  }), BusinessAccountError);
   assert.equal(f.state.sent, 0);
   assert.equal(f.state.planRequests, 3);
 });
@@ -219,16 +222,16 @@ test('a refresh started during the final composer read must settle before submis
   assert.equal(f.state.planRequests, 2);
 });
 
-test('a late paid, invalid, or absent refresh never authorizes submission', async () => {
-  for (const value of ['paid', 'invalid', 'absent'] as const) {
+test('a late business, invalid, or absent refresh never authorizes submission', async () => {
+  for (const value of ['business', 'invalid', 'absent'] as const) {
     const f = fixture();
     f.state.onComposerRead = () => {
       if (f.state.composerReads !== 2) return;
       const pending = f.start(accountPath);
-      if (value !== 'absent') setTimeout(() => f.respond(pending, 200, value === 'paid' ? body('plus') : {}), 20);
+      if (value !== 'absent') setTimeout(() => f.respond(pending, 200, value === 'business' ? body('team') : {}), 20);
     };
     await assert.rejects(runChat(f.page, [prompt], options),
-      value === 'paid' ? NonFreeAccountError : ProfileNotReadyError, value);
+      value === 'business' ? BusinessAccountError : ProfileNotReadyError, value);
     assert.equal(f.state.sent, 0, value);
   }
 });
