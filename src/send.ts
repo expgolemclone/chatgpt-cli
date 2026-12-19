@@ -215,6 +215,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
                   url: page.url(),
                 });
               },
+              manualVerificationMs: 5 * 60_000,
               onChallenge: event => {
                 log('challenge', { ...details, ...event });
                 return browser.onChallenge(event);

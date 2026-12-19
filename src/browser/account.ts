@@ -73,11 +73,12 @@ type ChallengeIndicator = 'response' | 'text' | 'title' | 'iframe' | 'page-unava
 export type ChallengeEvent = (
   | { phase: 'response'; response: ChallengeResponse }
   | { phase: 'waiting' | 'cleared' | 'timed-out'; indicators: ChallengeIndicator[];
-      responses: ChallengeResponse[]; elapsedMs: number }
+      responses: ChallengeResponse[]; elapsedMs: number; verifyBy?: Date }
 ) & { stage?: 'navigation' | 'readiness' | 'submission' | 'answer' };
 
 export interface AccessOptions {
   challengeTimeoutMs?: number;
+  manualVerificationMs?: number;
   pollMs?: number;
   signal?: AbortSignal;
   onChallenge?: (event: ChallengeEvent) => void | Promise<void>;
@@ -260,6 +261,7 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
 
 export async function assertAccess(page: Page, account: Account, options: AccessOptions = {}): Promise<number> {
   let waitingSince: number | undefined;
+  let verifyBy: number | undefined;
   let lastSnapshot: string | undefined;
   const timeout = options.challengeTimeoutMs ?? 120_000;
   for (;;) {
@@ -307,21 +309,28 @@ export async function assertAccess(page: Page, account: Account, options: Access
       const responses = [...(account.challenges?.values() ?? [])];
       if (responses.length) snapshot = { indicators: ['response', 'page-unavailable'], responses };
     }
+    if (snapshot && !snapshot.indicators.length) {
+      if (waitingSince === undefined) return 0;
+      const elapsedMs = Date.now() - waitingSince;
+      if (lastSnapshot !== undefined) await options.onChallenge?.({ phase: 'cleared', ...snapshot, elapsedMs });
+      return elapsedMs;
+    }
+    const now = Date.now();
+    waitingSince ??= now;
     if (snapshot) {
-      if (!snapshot.indicators.length) {
-        const elapsedMs = waitingSince === undefined ? 0 : Date.now() - waitingSince;
-        if (lastSnapshot !== undefined) await options.onChallenge?.({ phase: 'cleared', ...snapshot, elapsedMs });
-        return elapsedMs;
+      // Redrawing the verification control must not restart the user's clock.
+      const elapsedMs = now - waitingSince;
+      if (options.manualVerificationMs !== undefined && elapsedMs < timeout && snapshot.indicators.includes('iframe')) {
+        verifyBy ??= now + options.manualVerificationMs;
       }
-      waitingSince ??= Date.now();
       const signature = JSON.stringify(snapshot);
       if (signature !== lastSnapshot) {
-        await options.onChallenge?.({ phase: 'waiting', ...snapshot, elapsedMs: Date.now() - waitingSince });
+        await options.onChallenge?.({ phase: 'waiting', ...snapshot, elapsedMs,
+          ...(verifyBy !== undefined && { verifyBy: new Date(verifyBy) }) });
         lastSnapshot = signature;
       }
     }
-    waitingSince ??= Date.now();
-    const remaining = waitingSince + timeout - Date.now();
+    const remaining = (verifyBy ?? waitingSince + timeout) - Date.now();
     if (remaining <= 0) {
       if (!snapshot) throw new Error('Page navigation did not settle. No retry will be attempted.');
       await options.onChallenge?.({ phase: 'timed-out', ...snapshot, elapsedMs: Date.now() - waitingSince });

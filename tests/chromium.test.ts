@@ -63,7 +63,9 @@ test('verification prompts once per interactive challenge and ends the notice on
   try {
     const browser = await launchProfile(createProfile(directory));
     try {
-      t.mock.method(childProcess, 'execFile', () => {
+      const verifyBy = new Date(2026, 11, 19, 8, 5, 42);
+      t.mock.method(childProcess, 'execFile', (_file: string, args: string[]) => {
+        assert.match(args.at(-1)!, /08:05:42/);
         notices.push('show');
         return { stdin: { end: () => notices.push('dismiss') } };
       });
@@ -71,12 +73,12 @@ test('verification prompts once per interactive challenge and ends the notice on
       const waiting = { phase: 'waiting' as const, responses: [], elapsedMs: 0 };
       await browser.onChallenge({ ...waiting, indicators: ['response', 'title'] });
       assert.deepEqual(notices, []);
-      await browser.onChallenge({ ...waiting, indicators: ['response', 'title', 'iframe'] });
-      await browser.onChallenge({ ...waiting, indicators: ['iframe'] });
+      await browser.onChallenge({ ...waiting, verifyBy, indicators: ['response', 'title', 'iframe'] });
+      await browser.onChallenge({ ...waiting, verifyBy, indicators: ['iframe'] });
       assert.deepEqual(notices, ['show']);
       await browser.onChallenge({ ...waiting, phase: 'cleared', indicators: [] });
       assert.deepEqual(notices, ['show', 'dismiss']);
-      await browser.onChallenge({ ...waiting, indicators: ['iframe'] });
+      await browser.onChallenge({ ...waiting, verifyBy, indicators: ['iframe'] });
     } finally { await browser.close(); }
     assert.deepEqual(notices, ['show', 'dismiss', 'show', 'dismiss']);
   } finally {

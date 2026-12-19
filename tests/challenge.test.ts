@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
-import type { Page } from 'playwright';
+import type { Frame, Page } from 'playwright';
 import { AccessBlockedError, CloudflareChallengeError, assertAccess, observeAccount, type ChallengeEvent } from '../src/browser/account.ts';
 import { runChat } from '../src/chat.ts';
 
@@ -41,6 +41,32 @@ test('Cloudflare streaks count responses, not polls, and stop on the fifth respo
     await assert.rejects(assertAccess(page, account), challengeLimit);
     respond('/', 200, false);
     await assert.rejects(assertAccess(page, account), challengeLimit, 'The fifth response stops the batch even if access clears.');
+  } finally { dispose(); }
+});
+
+test('manual verification gets one deadline from the first visible control, even when it reappears', async t => {
+  const { page, account, respond, events, dispose } = observedPage();
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const control = {
+    url: () => 'https://challenges.cloudflare.com/',
+    frameElement: async () => ({ isVisible: async () => true }),
+  } as Frame;
+  const samples = [0, 10, 20, 30, 40, 60];
+  page.frames = () => {
+    assert.ok(samples.length, 'a repeated control must not restart the timer');
+    now = samples.shift()!;
+    return now === 0 || now === 20 ? [] : [control];
+  };
+  try {
+    respond();
+    await assert.rejects(assertAccess(page, account, {
+      pollMs: 1, challengeTimeoutMs: 40, manualVerificationMs: 50,
+      onChallenge: event => { events.push(event); },
+    }), (error: unknown) => error instanceof CloudflareChallengeError && /timed out/.test(error.message));
+    assert.deepEqual(events.flatMap(event => event.phase === 'waiting' ? [[event.elapsedMs, event.verifyBy?.getTime()]] : []),
+      [[0, undefined], [10, 60], [20, 60], [30, 60]]);
+    assert.equal(now, 60);
   } finally { dispose(); }
 });
 

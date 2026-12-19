@@ -201,7 +201,7 @@ const commands: Record<string, Command> = {
       'Personal Plus uses Instant for every message, even with a separate Business membership. Never sends to a Business workspace.',
       'Free profiles with a Business workspace are skipped. The current account and plan are checked before sending.',
       'Collection runs defer Business and mismatched profiles for 24 hours. An explicit --profile NAME checks live before sending.',
-      'Uses a non-elevated terminal. Notifies you if Edge needs manual verification. Does not interact with verification controls.',
+      'Uses a non-elevated terminal. When a verification control appears, you have up to 5 minutes to complete it in Edge. The notification shows the deadline.',
       'Profile failures are not retried. Other profiles continue. Any failure results in exit code 1 after the summary.',
       'A usage limit pauses only that account for 30 minutes, including explicit --profile sends.',
       'HTTP 403/429 and request throttling stop all sends. Cloudflare verification stops all sends if unresolved or challenged five times in a row.',

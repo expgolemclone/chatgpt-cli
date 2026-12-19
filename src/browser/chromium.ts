@@ -65,15 +65,16 @@ async function waitForExit(process: ChildProcess, milliseconds: number): Promise
 }
 
 // The //send shortcut runs without a console. Keep Edge minimized until the user chooses to open it.
-function showVerificationNotice(): () => void {
+function showVerificationNotice(deadline: string): () => void {
   const notice = execFile('mise.exe', ['exec', '--', 'pwsh', '-NoProfile', '-NonInteractive', '-Command', `
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName System.Windows.Forms
     $icon = [Windows.Forms.NotifyIcon]::new()
     try {
       $icon.Icon = [Drawing.SystemIcons]::Information
+      $icon.Text = 'chatgpt-cli: 専用 Edge で本人確認 ${deadline} まで'
       $icon.Visible = $true
-      $icon.ShowBalloonTip(15000, 'chatgpt-cli', '専用 Edge で Cloudflare の本人確認をしてください. 確認後に処理を続けます.', 'Info')
+      $icon.ShowBalloonTip(15000, 'chatgpt-cli', '${deadline} までに専用 Edge を開いて Cloudflare の本人確認をしてください. 確認後に処理を再開します.', 'Info')
       [void][Console]::ReadLine()
     } finally { $icon.Dispose() }
   `], { windowsHide: true }, error => {
@@ -160,9 +161,10 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
           throw new Error('Edge did not open a single blank tab.');
         }
         const onChallenge = async (event: ChallengeEvent) => {
-          if (event.phase === 'waiting' && event.indicators.includes('iframe') && !dismissNotice) {
-            console.error(`${profile.name}: complete verification in the dedicated Edge window.`);
-            dismissNotice = showVerificationNotice();
+          if (event.phase === 'waiting' && event.verifyBy && !dismissNotice) {
+            const deadline = event.verifyBy.toTimeString().slice(0, 8);
+            console.error(`${profile.name}: complete verification in the dedicated Edge window by ${deadline}.`);
+            dismissNotice = showVerificationNotice(deadline);
           }
           if (event.phase === 'cleared' && dismissNotice) {
             dismissNotice();
