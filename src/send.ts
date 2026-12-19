@@ -13,7 +13,13 @@ import { tryAcquirePathLock } from './storage/lock.ts';
 
 const minVisitGapMs = 30_000;
 const minSendGapMs = 30_000;
-const pacingJitterMs = 15_000;
+const pacingJitterMs = 20_000;
+const minReadGapMs = 10_000;
+const readJitterMs = 15_000;
+const minLandingMs = 2_000;
+const landingJitterMs = 3_000;
+const minClosePauseMs = 3_000;
+const closeJitterMs = 4_000;
 const ineligibleProfileTtlMs = 24 * 60 * 60_000;
 class SkipAccountError extends Error {
   readonly reason: 'duplicate-account' | 'usage-limit';
@@ -95,6 +101,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
   };
   let lastVisitEnd = 0;
   let lastSend = 0;
+  let lastCompleted = 0;
   const pace = async (since: number, minimumMs: number) => {
     if (!since) return;
     const delay = Math.max(0, since + minimumMs + randomInt(pacingJitterMs + 1) - Date.now());
@@ -113,6 +120,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
         const { profile, details } = batch;
         let visited = false;
         let sentInVisit = false;
+        let freshChat = true;
         let usageLimit: { accountId: string | undefined; usageLimitedUntil: string } | undefined;
         try {
           if (!batch.releaseProfile) {
@@ -189,7 +197,16 @@ export async function send(root: string, profileName?: string, seed: string = ra
               return batch.sessions[details.session - 1]!;
             }, {
               ...(expectedEmail && { expectedEmail }),
-              beforeSend: () => pace(lastSend, minSendGapMs),
+              beforeSend: async () => {
+                const now = Date.now();
+                const target = Math.max(
+                  freshChat ? now + minLandingMs + randomInt(landingJitterMs + 1) : 0,
+                  lastSend ? lastSend + minSendGapMs + randomInt(pacingJitterMs + 1) : 0,
+                  lastCompleted ? lastCompleted + minReadGapMs + randomInt(readJitterMs + 1) : 0,
+                );
+                const delay = Math.max(0, target - now);
+                if (delay) await setTimeout(delay);
+              },
               // Only consecutive visits can share Edge without changing round-robin order.
               nextSession: async () => {
                 if (batches.length !== 1 || details.session === sessionCount) return;
@@ -197,6 +214,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
                 await pace(Date.now(), minVisitGapMs);
                 checkSharedAccess();
                 details.session++;
+                freshChat = true;
                 startSession();
                 return batch.sessions[details.session - 1]!;
               },
@@ -204,7 +222,10 @@ export async function send(root: string, profileName?: string, seed: string = ra
                 if (event === 'sending') {
                   checkSharedAccess();
                   sentInVisit = true;
+                  freshChat = false;
                   lastSend = Date.now();
+                } else if (event === 'completed') {
+                  lastCompleted = Date.now();
                 }
                 log(event, {
                   ...details,
@@ -221,6 +242,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
                 return browser.onChallenge(event);
               },
             });
+            if (sentInVisit) await setTimeout(minClosePauseMs + randomInt(closeJitterMs + 1));
           } catch (error) {
             if (error instanceof AccountUsageLimitError) {
               usageLimit = {

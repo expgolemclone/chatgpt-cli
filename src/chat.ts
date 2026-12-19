@@ -1,9 +1,11 @@
+import { randomInt } from 'node:crypto';
 import { basename } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { JSHandle, Locator, Page, Response } from 'playwright';
 import type { Prompt } from './prompts/generate.ts';
 import { AccessBlockedError, AccountUsageLimitError, CloudflareChallengeError, assertAccess, isLoginSurface, observeAccount,
   type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
+import { browseReply, hoverElement, humanClick, pause, typePrompt } from './browser/human.ts';
 import { classifyProfile, inspectPage } from './browser/inspect.ts';
 import { isInstant, selectInstant } from './browser/instant.ts';
 
@@ -180,24 +182,27 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
       }
     };
     let lastChatPath = '/';
+    let sessionIndex = 0;
     const rounds = async function* () {
       if (typeof request !== 'function') {
         yield* (Array.isArray(request) ? request : [request.prompt]).entries();
         return;
       }
       await waitForComposer();
-      yield* (await request(account.identity!.email!, account.plan!.personal)).entries();
+      const sessionPlan = account.plan!.personal;
+      yield* (await request(account.identity!.email!, sessionPlan)).entries();
       const newChat = page.locator('nav button[data-initial-home-action="new-chat"]').filter({ visible: true });
-      while (options.nextSession && account.plan?.personal === 'plus' && await newChat.isVisible()) {
+      while (options.nextSession && await newChat.isVisible()) {
         const next = await options.nextSession();
         if (!next) return;
         await waitForComposer();
-        if (account.plan?.personal !== 'plus' || await hasDraft() || new URL(page.url()).pathname !== lastChatPath) {
-          throw new ProfileNotReadyError('The Plus chat changed before starting a new conversation.');
+        if (account.plan?.personal !== sessionPlan || await hasDraft() || new URL(page.url()).pathname !== lastChatPath) {
+          throw new ProfileNotReadyError('The chat changed before starting a new conversation.');
         }
-        await newChat.click(actionOptions);
+        await humanClick(newChat, actionOptions);
         await waitUntil(async () => new URL(page.url()).pathname === '/' && await turns.count() === 0,
           readyTimeoutMs, 'Empty new chat');
+        sessionIndex++;
         yield* next.entries();
       }
     };
@@ -208,8 +213,9 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
       stage = 'submission';
       const personalPlan = account.plan!.personal;
       const useInstant = !image && personalPlan === 'plus';
-      const newChat = Boolean(image) || (useInstant && index === 0);
-      const chatChanged = () => (useInstant || image) && new URL(page.url()).pathname !== (newChat ? '/' : lastChatPath);
+      const newChat = Boolean(image) || ((useInstant || sessionIndex > 0) && index === 0);
+      const chatChanged = () => (useInstant || image || sessionIndex > 0) &&
+        new URL(page.url()).pathname !== (newChat ? '/' : lastChatPath);
       const references = image?.references ?? [];
       const names = references.map(file => basename(file));
       const readyAttachments = async () => await attachments.count() === names.length &&
@@ -255,14 +261,16 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
           throw new ProfileNotReadyError('Account or workspace changed before filling; no message will be sent.');
         }
       }
-      await composer.fill(currentPrompt.text, actionOptions);
-      // The rich-text editor normalizes paragraphs/blank lines during fill. Compare its
-      // post-fill state, not the original plain text, to detect later manual edits.
+      await typePrompt(composer, currentPrompt.text, actionOptions);
+      // The rich-text editor normalizes paragraphs/blank lines during typing. Compare its
+      // post-input state, not the original plain text, to detect later manual edits.
       const filledText = await composerText(composer);
       if (!filledText.trim()) throw new ProfileNotReadyError('Composer is empty after filling.');
       const send = form.getByRole('button', { name: /^(Send|Send message|Send prompt|送信)$/i })
         .filter({ visible: true });
       await waitUntil(async () => await send.isVisible() && await send.isEnabled(), readyTimeoutMs, 'Send control');
+      const sendPosition = await hoverElement(send, actionOptions);
+      await pause(60, 150, options.signal);
       let priorTurns = null as JSHandle<Set<Element>> | null;
       try {
         try {
@@ -314,7 +322,11 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
               return target.origin === origin && target.pathname === '/backend-api/f/conversation' &&
                 response.request().method() === 'POST';
             }, actionOptions),
-            send.click(actionOptions), // Never retry an uncertain submission.
+            send.click({
+              ...actionOptions,
+              ...(sendPosition && { position: sendPosition }),
+              delay: randomInt(45, 110),
+            }), // Never retry an uncertain submission.
           ]);
         } catch (error) {
           await guard();
@@ -349,6 +361,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
       }
       lastChatPath = new URL(page.url()).pathname;
       options.onEvent?.('completed', currentPrompt, index + 1, personalPlan);
+      if (!image) await browseReply(page, options.signal);
     }
   } catch (error) {
     options.signal?.throwIfAborted();

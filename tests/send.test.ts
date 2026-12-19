@@ -73,6 +73,7 @@ function fixture() {
       let sessions = 0;
       while (prompts) {
         for (const [turn, prompt] of prompts.entries()) {
+          await options.beforeSend?.();
           options.onEvent?.('sending', prompt, turn + 1, plan);
           if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) throw new LoginRequiredError('signed out');
           options.onEvent?.('sent', prompt, turn + 1, plan);
@@ -85,7 +86,12 @@ function fixture() {
       }
     }
   `;
-  const pacing = 'export async function setTimeout() {}';
+  const pacing = `
+    import { appendFileSync } from 'node:fs';
+    export async function setTimeout(ms) {
+      if (process.env.TRACE_PACING) appendFileSync(process.env.TRACE, JSON.stringify({ event: 'pace', ms }) + '\\n');
+    }
+  `;
   writeFileSync(preload, `
     import { registerHooks } from 'node:module';
     registerHooks({
@@ -122,7 +128,7 @@ function fixture() {
     });
     return { child, done };
   };
-  const traces = (): { event: string; profile?: string }[] => existsSync(trace)
+  const traces = (): { event: string; profile?: string; ms?: number }[] => existsSync(trace)
     ? readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   const records = (exclude: string[] = []) => readdirSync(logs).filter(name => !exclude.includes(name)).flatMap(name =>
     readFileSync(join(logs, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
@@ -369,11 +375,16 @@ test('a mixed collection skips business and busy profiles, sends to Plus, and se
       FIXTURE_BUSINESS: business.name, FIXTURE_IN_USE: JSON.stringify([inUse.name]),
       FIXTURE_ACCOUNTS: JSON.stringify({ [plus.name]: 'same@example.test', [duplicate.name]: 'same@example.test' }),
       FIXTURE_PLANS: JSON.stringify({ [plus.name]: 'plus', [duplicate.name]: 'plus' }), FIXTURE_CHAT_LIMIT: '2',
+      TRACE_PACING: '1',
     });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stderr, /close the dedicated browser/);
     const expected = generateSessions(accountKey('same@example.test'), 'fixture');
     const traces = f.traces();
+    const paces = traces.filter(event => event.event === 'pace').map(event => event.ms ?? 0);
+    assert.ok(paces.some(ms => ms >= 2_000 && ms <= 5_000), 'initial landing pause should occur');
+    assert.ok(paces.some(ms => ms >= 30_000), 'inter-send/visit spacing should be at least 30 seconds');
+    assert.ok(paces.some(ms => ms >= 3_000 && ms <= 7_000), 'post-session pause should occur before closing Edge');
     // After the duplicate drops out, the new-chat control is available for just two sessions per visit.
     assert.equal(traces.filter(event => event.event === 'launch' && event.profile === plus.name).length, 3);
     assert.equal(traces.filter(event => event.event === 'launch' && event.profile === business.name).length, 1);

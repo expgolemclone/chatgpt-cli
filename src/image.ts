@@ -5,6 +5,7 @@ import { crc32 } from 'node:zlib';
 import type { Locator } from 'playwright';
 import { AccessBlockedError, CloudflareChallengeError, emailPattern } from './browser/account.ts';
 import { launchProfile } from './browser/chromium.ts';
+import { humanClick } from './browser/human.ts';
 import { isProfileRunning } from './browser/processes.ts';
 import { assertIdentity, type Profile } from './browser/profiles.ts';
 import { ProfileNotReadyError, runChat } from './chat.ts';
@@ -47,10 +48,10 @@ async function downloadImage(turn: Locator, output: string, artifacts: string): 
   const name = /^(?:(?:download|save)(?: (?:this )?image)?|(?:画像を)?(?:ダウンロード|保存)(?:する)?)$/i;
   const control = viewer.getByRole('button', { name }).or(viewer.getByRole('link', { name }));
   try {
-    await preview.click({ timeout });
+    await humanClick(preview, { timeout });
     await control.waitFor({ state: 'visible', timeout });
   } catch (cause) { throw new ImageError('The generated image viewer did not offer a unique download control.', { cause }); }
-  const [download] = await Promise.all([page.waitForEvent('download', { timeout: 60_000 }), control.click({ timeout })])
+  const [download] = await Promise.all([page.waitForEvent('download', { timeout: 60_000 }), humanClick(control, { timeout })])
     .catch(cause => { throw new ImageError('The viewer did not start a browser download.', { cause }); });
   const timer = setTimeout(() => { void download.cancel().catch(() => {}); }, 120_000);
   try {

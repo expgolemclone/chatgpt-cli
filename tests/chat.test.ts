@@ -44,6 +44,14 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
           <script>
             fetch('/backend-api/me');
             fetch('/backend-api/accounts/check/test', { headers: { 'chatgpt-account-id': 'home' } });
+            window.__metrics = { moves: 0, bareEnter: 0, shiftEnter: 0 };
+            document.addEventListener('mousemove', () => { window.__metrics.moves++; });
+            draft.addEventListener('keydown', event => {
+              if (event.key === 'Enter') {
+                if (event.shiftKey) window.__metrics.shiftEnter++;
+                else { window.__metrics.bareEnter++; event.preventDefault(); }
+              }
+            });
             let chat = 1;
             fresh.onclick = () => {
               chat++;
@@ -67,17 +75,25 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
             };
           </script>` });
       });
-      const first = { id: 'one', text: 'A' }, second = { id: 'two', text: 'B' };
+      const first = { id: 'one', text: '確認です.\n```ts\nconst x = 1;\n```' };
+      const second = { id: 'two', text: '続きの質問, OK?' };
+      const third = { id: 'three', text: 'C' };
       let more = true;
       await runChat(page, () => [first, second], {
         url, pollMs: 50, readyTimeoutMs: 10_000, answerTimeoutMs: 10_000,
         nextSession: async () => {
           if (!more) return;
           more = false;
-          return [{ id: 'three', text: 'C' }];
+          return [third];
         },
       });
-      assert.deepEqual(posts, ['1:即時:A', '1:即時:B', '2:即時:C']);
+      assert.deepEqual(posts, [`1:即時:${first.text}`, `1:即時:${second.text}`, `2:即時:${third.text}`]);
+      const metrics = await page.evaluate(() => (window as unknown as {
+        __metrics: { moves: number; bareEnter: number; shiftEnter: number };
+      }).__metrics);
+      assert.ok(metrics.moves >= 12, `expected smooth pointer trajectory, saw ${metrics.moves} moves`);
+      assert.equal(metrics.bareEnter, 0, 'multiline typing must never press bare Enter');
+      assert.equal(metrics.shiftEnter, 3, 'newlines must use Shift+Enter');
       assert.equal(await page.locator('#replies > div').getAttribute('data-talvt-turn-state'), 'complete');
 
       // A hidden description for other models is not a usage warning for the active chat.

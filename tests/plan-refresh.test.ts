@@ -24,10 +24,14 @@ function fixture(overlapAtStartup = false) {
     or() { return this; }, filter() { return this; }, first() { return this; },
     async isVisible() { return false; }, async count() { return 0; }, async evaluateAll() { return []; },
   };
+  let page!: Page;
   const composer = {
     filter() { return this; }, first() { return this; },
+    page: () => page,
+    async waitFor() {}, async scrollIntoViewIfNeeded() {},
+    async boundingBox() { return { x: 120, y: 500, width: 480, height: 60 }; },
     async isVisible() { return true; }, async isEditable() { state.onEditable?.(); return true; },
-    async fill(value: string) { state.text = value; },
+    async click() {},
     async evaluate() {
       if (state.text) { state.composerReads++; state.onComposerRead?.(); }
       return state.text;
@@ -35,6 +39,9 @@ function fixture(overlapAtStartup = false) {
   };
   const send = {
     filter() { return this; }, first() { return this; },
+    page: () => page,
+    async waitFor() {}, async scrollIntoViewIfNeeded() {},
+    async boundingBox() { return { x: 620, y: 510, width: 40, height: 40 }; },
     async isVisible() { return true; }, async isEnabled() { return true; },
     async click() { state.sent++; state.text = ''; },
   };
@@ -77,10 +84,19 @@ function fixture(overlapAtStartup = false) {
     } as unknown as Response;
     emitter.emit('response', response);
   }
-  const page = Object.assign(emitter, {
+  page = Object.assign(emitter, {
     isClosed: () => false,
     mainFrame: () => frame,
     frames: () => [],
+    viewportSize: () => ({ width: 1280, height: 720 }),
+    mouse: {
+      move: async () => {},
+    },
+    keyboard: {
+      type: async (value: string) => { state.text += value; },
+      insertText: async (value: string) => { state.text += value; },
+      press: async (key: string) => { if (key === 'Shift+Enter') state.text += '\n'; },
+    },
     title: async () => 'ChatGPT',
     url: () => origin + '/',
     getByText: () => neutral,
