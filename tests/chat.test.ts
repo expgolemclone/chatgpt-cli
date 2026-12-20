@@ -5,10 +5,11 @@ import { test } from 'node:test';
 import type { Page } from 'playwright';
 import { AccessBlockedError, AccountUsageLimitError, assertAccess, type ChallengeEvent } from '../src/browser/account.ts';
 import { launchProfile } from '../src/browser/chromium.ts';
+import { visibleOffer } from '../src/browser/offer.ts';
 import { createProfile } from '../src/browser/profiles.ts';
-import { LoginRequiredError, runChat } from '../src/chat.ts';
+import { AccountMismatchError, LoginRequiredError, ProfileNotReadyError, runChat } from '../src/chat.ts';
 
-test('a reused Plus tab starts a fresh chat and resets higher effort before every submission', async () => {
+test('Edge keeps reasoning at minimum across chats, including a late reset and a Free offer', async () => {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-instant-');
   try {
     const browser = await launchProfile(createProfile(directory));
@@ -16,13 +17,14 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
       const { page } = browser;
       const posts: string[] = [];
       const url = 'https://chat.test/';
+      let plan = 'plus';
+      let signedIn = 'user@example.test';
       await page.route('**/*', route => {
         const request = route.request();
         const path = new URL(request.url()).pathname;
-        if (path === '/backend-api/me') return route.fulfill({ json: { email: 'user@example.test' } });
+        if (path === '/backend-api/me') return route.fulfill({ json: { email: signedIn } });
         if (path === '/backend-api/accounts/check/test') return route.fulfill({ json: { accounts: {
-          default: { account: { account_id: 'home', structure: 'personal', is_deactivated: false, plan_type: 'plus' } },
-          work: { account: { account_id: 'work', structure: 'workspace', is_deactivated: false, plan_type: 'team' } },
+          default: { account: { account_id: 'home', structure: 'personal', is_deactivated: false, plan_type: plan } },
         } } });
         if (path === '/backend-api/f/conversation') {
           posts.push(request.postData()!);
@@ -30,7 +32,6 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
         }
         if (path !== '/') return route.abort();
         return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
-          <div><button aria-label="プロフィールメニューを開く"></button><span>Plus</span></div>
           <nav><button data-initial-home-action="new-chat" id="fresh">New chat</button></nav>
           <div id="replies"></div><div id="previous" hidden></div>
           <form>
@@ -58,6 +59,9 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
               previous.append(...replies.children);
               history.replaceState({}, '', '/');
             };
+            draft.oninput = () => {
+              if (chat === 2) { effort.textContent = '高'; level.ariaValueNow = '1'; }
+            };
             effort.onclick = () => { power.hidden = false; };
             power.onkeydown = event => {
               if (event.key === 'ArrowLeft') level.ariaValueNow = String(Number(level.ariaValueNow) - 1);
@@ -67,7 +71,8 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
               }
             };
             post.onclick = async () => {
-              await fetch('/backend-api/f/conversation', { method: 'POST', body: [chat, effort.textContent, draft.value].join(':') });
+              const reasoning = effort.getAttribute('aria-pressed') ?? effort.textContent;
+              await fetch('/backend-api/f/conversation', { method: 'POST', body: [chat, reasoning, draft.value].join(':') });
               history.replaceState({}, '', '/c/' + chat);
               draft.value = ''; effort.textContent = '高'; level.ariaValueNow = '2';
               replies.insertAdjacentHTML('beforeend', '<div data-talvt-turn-state="streaming"><p data-conversation-role="assistant">OK</p></div>');
@@ -78,9 +83,10 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
       const first = { id: 'one', text: '確認です.\n```ts\nconst x = 1;\n```' };
       const second = { id: 'two', text: '続きの質問, OK?' };
       const third = { id: 'three', text: 'C' };
+      const options = { url, pollMs: 50, readyTimeoutMs: 10_000, answerTimeoutMs: 10_000 };
       let more = true;
       await runChat(page, () => [first, second], {
-        url, pollMs: 50, readyTimeoutMs: 10_000, answerTimeoutMs: 10_000,
+        ...options,
         nextSession: async () => {
           if (!more) return;
           more = false;
@@ -95,6 +101,93 @@ test('a reused Plus tab starts a fresh chat and resets higher effort before ever
       assert.equal(metrics.bareEnter, 0, 'multiline typing must never press bare Enter');
       assert.equal(metrics.shiftEnter, 3, 'newlines must use Shift+Enter');
       assert.equal(await page.locator('#replies > div').getAttribute('data-talvt-turn-state'), 'complete');
+
+      plan = 'free';
+      const notices: string[] = [];
+      await runChat(page, [third], {
+        ...options,
+        beforeSend: async () => {
+          await page.evaluate(() => {
+            document.body.insertAdjacentHTML('beforeend', '<nav><button>Free offer</button></nav>');
+            document.querySelector('#effort')!.setAttribute('aria-label', 'Select model');
+            document.querySelector('#power')!.setAttribute('aria-label', 'Power');
+          });
+        },
+        onOffer: async (email, text) => { notices.push(email + ':' + text); },
+        onEvent: (_event, _prompt, _round, _plan, reasoning) => assert.equal(reasoning, 'instant'),
+      });
+      assert.deepEqual(notices, ['user@example.test:Free offer']);
+      assert.equal(posts[3], '1:即時:C');
+
+      // The Free composer can expose a toggle instead of the model picker.
+      await runChat(page, [third], {
+        ...options,
+        beforeSend: async () => {
+          await page.evaluate(() => {
+            const toggle = document.querySelector<HTMLButtonElement>('#effort')!;
+            toggle.removeAttribute('aria-label');
+            toggle.textContent = '思考';
+            toggle.ariaPressed = 'true';
+            toggle.onclick = () => { toggle.ariaPressed = String(toggle.ariaPressed !== 'true'); };
+            const draft = document.querySelector('textarea')!;
+            draft.oninput = () => {
+              draft.dataset.thinkingAtInput = toggle.ariaPressed!;
+              toggle.ariaPressed = 'true';
+            };
+          });
+        },
+        onEvent: (_event, _prompt, _round, _plan, reasoning) => assert.equal(reasoning, 'thinking-off'),
+      });
+      assert.equal(await page.locator('textarea').getAttribute('data-thinking-at-input'), 'false');
+      assert.equal(posts[4], '1:false:C');
+
+      // A modal may hide the composer. It must not be accepted, dismissed, or clicked through.
+      await assert.rejects(runChat(page, [third], {
+        ...options,
+        beforeSend: async () => {
+          await page.evaluate(() => {
+            document.querySelector('form')!.hidden = true;
+            document.body.insertAdjacentHTML('beforeend', '<div role="dialog">Plus を 1 か月無料でお試し<button>申し込む</button></div>');
+          });
+        },
+        onOffer: async (_email, text) => { notices.push(text); },
+      }), (error: unknown) => error instanceof ProfileNotReadyError && /offer dialog/.test(error.message));
+      assert.match(notices[1]!, /1 か月無料/);
+      assert.equal(posts.length, 5);
+
+      await page.setContent(`<button>Upgrade to Plus</button><button>Free</button>
+        <div data-talvt-turn-state="complete"><button>Free trial</button></div>
+        <div role="textbox"><a>Free offer</a></div><nav><a href="/c/123">Free offer</a></nav>
+        <button hidden>50% off</button><button style="opacity:0">Free trial</button><div role="alert">No free trial</div>`);
+      assert.equal(await visibleOffer(page), undefined);
+      await page.setContent('<header><span>Free offer</span></header>');
+      assert.deepEqual(await visibleOffer(page), { text: 'Free offer', modal: false });
+      await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div role="banner">本日限定 ５０％オフ</div>'));
+      assert.deepEqual(await visibleOffer(page, ['Free offer']), { text: '本日限定 50%オフ', modal: false });
+
+      await assert.rejects(runChat(page, () => [third], {
+        ...options,
+        beforeSend: async () => {
+          await page.evaluate(() => document.body.insertAdjacentHTML('beforeend',
+            '<div role="alert">Usage limit reached. <button>Try Plus for free</button></div>'));
+        },
+        onOffer: async (_email, text) => { notices.push(text); },
+      }), AccountUsageLimitError);
+      assert.match(notices[2]!, /Try Plus for free/);
+      assert.equal(posts.length, 5);
+
+      await assert.rejects(runChat(page, [third], {
+        ...options,
+        beforeSend: async () => {
+          await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<button>Try Plus for $0</button>'));
+        },
+        onOffer: async () => {
+          signedIn = 'changed@example.test';
+          await page.evaluate(async () => { await (await fetch('/backend-api/me')).json(); });
+        },
+      }), AccountMismatchError);
+      assert.equal(posts.length, 5);
+      assert.equal(await page.locator('textarea').inputValue(), '');
 
       // A hidden description for other models is not a usage warning for the active chat.
       await page.setContent(`<div role="menu"><div aria-hidden="true"><div data-model-picker-list>

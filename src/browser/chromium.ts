@@ -5,6 +5,7 @@ import { unlinkSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import type { Browser, Page } from 'playwright';
 import type { ChallengeEvent } from './account.ts';
+import { showOfferNotice } from './offer.ts';
 import { assertIdentity, type Profile } from './profiles.ts';
 import { readRegularFile } from '../storage/files.ts';
 
@@ -86,6 +87,7 @@ function showVerificationNotice(deadline: string): () => void {
 /** Directly start the installed browser, then attach only to its owned CDP listener. */
 export async function launchProfile(profile: Profile, artifactsDir?: string): Promise<{
   page: Page; close: () => Promise<void>; onChallenge: (event: ChallengeEvent) => Promise<void>;
+  onOffer: (text: string) => Promise<void>;
 }> {
   await assertStandardUser();
   assertIdentity(profile);
@@ -160,6 +162,9 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
         if (page.url() !== 'about:blank' || context.pages().length !== 1) {
           throw new Error('Edge did not open a single blank tab.');
         }
+        const setWindow = async (windowState: 'normal' | 'minimized') => {
+          await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
+        };
         const onChallenge = async (event: ChallengeEvent) => {
           if (event.phase === 'waiting' && event.verifyBy && !dismissNotice) {
             const deadline = event.verifyBy.toTimeString().slice(0, 8);
@@ -169,10 +174,11 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
           if (event.phase === 'cleared' && dismissNotice) {
             dismissNotice();
             dismissNotice = undefined;
-            await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+            await setWindow('minimized');
           }
         };
-        return { page, close, onChallenge };
+        const onOffer = (text: string) => showOfferNotice(page, profile.name, text, setWindow);
+        return { page, close, onChallenge, onOffer };
       }
       await setTimeout(100);
     }

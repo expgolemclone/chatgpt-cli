@@ -1,5 +1,7 @@
 import type { Locator, Page } from 'playwright';
-import { humanClick, humanPress, pause } from './human.ts';
+import { humanClick, humanPress, pause, type InteractionOptions } from './human.ts';
+
+export type Reasoning = 'instant' | 'thinking-off';
 
 const instant = /^(?:(?:GPT[-‑ ]?)?\d+(?:\.\d+)?(?:\s+[A-Za-z]+)?\s*)?(?:即時|Instant)$/i;
 
@@ -8,13 +10,29 @@ function picker(form: Locator): Locator {
     .filter({ visible: true });
 }
 
-export async function isInstant(form: Locator): Promise<boolean> {
-  const button = picker(form);
-  return await button.isVisible() && instant.test((await button.innerText()).trim());
+function thinking(form: Locator, pressed?: boolean): Locator {
+  return form.getByRole('button', { name: /^(?:思考|Think|Thinking|Think longer)$/i,
+    ...(pressed !== undefined && { pressed }) }).filter({ visible: true });
 }
 
-export async function selectInstant(page: Page, form: Locator, options: { timeout: number; signal?: AbortSignal }): Promise<void> {
-  if (await isInstant(form)) return;
+export async function readReasoning(form: Locator): Promise<{ minimum: Reasoning; selected: boolean } | undefined> {
+  const button = picker(form);
+  if (await button.isVisible()) return { minimum: 'instant', selected: instant.test((await button.innerText()).trim()) };
+  const toggle = thinking(form);
+  if (!await toggle.isVisible()) return undefined;
+  const pressed = await toggle.getAttribute('aria-pressed');
+  if (pressed !== 'true' && pressed !== 'false') throw new Error('Cannot determine the Thinking setting.');
+  return { minimum: 'thinking-off', selected: pressed === 'false' };
+}
+
+export async function selectMinimum(page: Page, form: Locator, minimum: Reasoning, options: InteractionOptions): Promise<void> {
+  if (minimum === 'thinking-off') {
+    // Never click an unpressed toggle, even if it changed since the last read.
+    const off = thinking(form, false);
+    if (!await off.isVisible()) await humanClick(thinking(form, true), options);
+    await off.waitFor({ state: 'visible', ...options });
+    return;
+  }
   const button = picker(form);
   const power = page.getByRole('menuitem', { name: /^(?:パワー|Power)$/i });
   await humanClick(button, options);

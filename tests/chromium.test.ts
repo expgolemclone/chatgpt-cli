@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import childProcess, { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
-import { chromium, type Browser } from 'playwright';
+import { PassThrough } from 'node:stream';
+import { chromium, type Browser, type Page } from 'playwright';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { launchProfile, parseEndpoint } from '../src/browser/chromium.ts';
+import { showOfferNotice } from '../src/browser/offer.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 import { isProfileRunning } from '../src/browser/processes.ts';
 
@@ -85,6 +88,36 @@ test('verification prompts once per interactive challenge and ends the notice on
     t.mock.restoreAll();
     syncBuiltinESMExports();
     rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('an offer only restores Edge on review and minimizes it before resuming', async t => {
+  const profile = 'sample@example.test';
+  const text = 'Free offer: "1 month" & $value';
+  const page = Object.assign(new EventEmitter(), { isClosed: () => false }) as unknown as Page;
+  const states: string[] = [];
+  const notice = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+  t.mock.method(childProcess, 'execFile', (_file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+    assert.equal(options.env.CHATGPT_CLI_PROFILE, profile);
+    assert.equal(options.env.CHATGPT_CLI_OFFER, text);
+    assert.ok(!args.join(' ').includes(text));
+    return notice;
+  });
+  syncBuiltinESMExports();
+  try {
+    const pending = showOfferNotice(page, profile, text, async state => { states.push(state); });
+    assert.deepEqual(states, []);
+    notice.stdout.write('review\r\nreview\r\n');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(states, ['normal']);
+    notice.stdout.end();
+    notice.emit('close', 0);
+    await pending;
+    assert.deepEqual(states, ['normal', 'minimized']);
+    assert.ok(notice.stdin.writableEnded);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
 });
 

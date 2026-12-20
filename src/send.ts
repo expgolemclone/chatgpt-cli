@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { appendFileSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -20,7 +20,7 @@ const minLandingMs = 2_000;
 const landingJitterMs = 3_000;
 const minClosePauseMs = 3_000;
 const closeJitterMs = 4_000;
-const ineligibleProfileTtlMs = 24 * 60 * 60_000;
+const dayMs = 24 * 60 * 60_000;
 class SkipAccountError extends Error {
   readonly reason: 'duplicate-account' | 'usage-limit';
   constructor(reason: SkipAccountError['reason'], until?: number) {
@@ -50,7 +50,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
     }
     const latest = history.latestById.get(profile.id);
     if (profileName !== undefined || !latest || latest.name !== profile.name.toLowerCase() ||
-        latest.result === 'eligible' || startedAt - latest.time >= ineligibleProfileTtlMs) return true;
+        latest.result === 'eligible' || startedAt - latest.time >= dayMs) return true;
     deferred.push({ profile: profile.name, profileId: profile.id, reason: latest.result });
     return false;
   });
@@ -167,9 +167,10 @@ export async function send(root: string, profileName?: string, seed: string = ra
           try {
             const { page } = browser;
             const expectedEmail = batch.email ?? (emailPattern.test(profile.name) ? profile.name : undefined);
-            await runChat(page, async email => {
+            // An offer can obscure the composer. Reserve the same verified account before either interaction.
+            const prepareBatch = async (email: string) => {
               const id = accountKey(email);
-              if (batch.accountId === id) return batch.sessions[details.session - 1]!;
+              if (batch.accountId === id) return;
               if (batch.accountId) throw new Error('Account changed between visits.');
               if (accountLocks.has(id)) throw new SkipAccountError('duplicate-account');
 
@@ -193,7 +194,11 @@ export async function send(root: string, profileName?: string, seed: string = ra
               if (until > Date.now()) throw new SkipAccountError('usage-limit', until);
               batch.accountId = id;
               batch.email = email;
+              history.notifiedOffers = latestHistory.notifiedOffers;
               batch.sessions = generateSessions(id, seed, promptHistoryForAccount(latestHistory, email), usedCases);
+            };
+            await runChat(page, async email => {
+              await prepareBatch(email);
               return batch.sessions[details.session - 1]!;
             }, {
               ...(expectedEmail && { expectedEmail }),
@@ -218,7 +223,16 @@ export async function send(root: string, profileName?: string, seed: string = ra
                 startSession();
                 return batch.sessions[details.session - 1]!;
               },
-              onEvent: (event, prompt, round, personalPlan) => {
+              onOffer: async (email, text) => {
+                await prepareBatch(email);
+                const accountId = batch.accountId!;
+                const offerId = createHash('sha256').update(accountId).update(text.toLowerCase()).digest('hex');
+                if (Date.now() - (history.notifiedOffers.get(offerId) ?? 0) < dayMs) return;
+                await browser.onOffer(text);
+                history.notifiedOffers.set(offerId, Date.now());
+                log('offer-notified', { ...details, accountId, offerId });
+              },
+              onEvent: (event, prompt, round, personalPlan, reasoning) => {
                 if (event === 'sending') {
                   checkSharedAccess();
                   sentInVisit = true;
@@ -230,7 +244,8 @@ export async function send(root: string, profileName?: string, seed: string = ra
                 log(event, {
                   ...details,
                   ...(batch.accountId && { accountId: batch.accountId }),
-                  ...(personalPlan === 'plus' ? { plan: 'plus', reasoning: 'instant' } : { plan: 'free' }),
+                  plan: personalPlan === 'plus' ? 'plus' : 'free',
+                  reasoning,
                   round,
                   promptId: prompt.id,
                   url: page.url(),
@@ -279,7 +294,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
           if (error instanceof BusinessAccountError) {
             await dropBatch(batch);
             log('profile-skipped', { ...details, ...(error.email && { accountId: accountKey(error.email) }), reason: 'business-workspace' });
-            console.error(`${profile.name}: skipped because a Business workspace is present and personal Plus is not active.`);
+            console.error(`${profile.name}: skipped because a Business workspace is present.`);
             continue;
           }
           if (error instanceof LoginRequiredError) {

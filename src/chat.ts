@@ -7,7 +7,8 @@ import { AccessBlockedError, AccountUsageLimitError, CloudflareChallengeError, a
   type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
 import { browseReply, hoverElement, humanClick, pause, typePrompt } from './browser/human.ts';
 import { classifyProfile, inspectPage } from './browser/inspect.ts';
-import { isInstant, selectInstant } from './browser/instant.ts';
+import { readReasoning, selectMinimum, type Reasoning } from './browser/reasoning.ts';
+import { visibleOffer } from './browser/offer.ts';
 
 export class ProfileNotReadyError extends Error {}
 export class LoginRequiredError extends ProfileNotReadyError {}
@@ -26,7 +27,9 @@ export interface ChatOptions extends AccessOptions {
   expectedEmail?: string;
   beforeSend?: () => Promise<void>;
   nextSession?: () => Promise<Prompt[] | undefined>;
-  onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt, round: number, plan: Plan['personal']) => void;
+  onOffer?: (email: string, text: string) => Promise<void>;
+  onEvent?: (event: 'sending' | 'sent' | 'completed', prompt: Prompt, round: number,
+    plan: Plan['personal'], reasoning: Reasoning | undefined) => void;
 }
 
 const stopName = /^(Stop generating|Stop streaming|生成を停止する|生成を停止|停止)$/i;
@@ -93,7 +96,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
       if (!email) return false;
       if (expectedEmail && email !== expectedEmail) throw new AccountMismatchError('Account changed; check the selected profile.');
       if (account.plan?.settled && account.plan.sending === 'business') throw businessAccount();
-      if (!account.plan?.settled || account.plan.sending === 'unknown') return false;
+      if (!account.plan?.settled || account.plan.sending !== 'eligible') return false;
       expectedEmail = email;
       return true;
     }
@@ -105,22 +108,32 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
     expectedEmail = email; // Pin even an explicitly selected profile with a non-email directory name.
     return true;
   };
-  const workspaceReady = async () => {
-    if (!hasRequiredPlan()) return false;
+  const seenOffers = new Set<string>();
+  const checkOffer = async () => {
+    if (image || !options.onOffer || new URL(page.url()).origin !== origin || !hasRequiredPlan()) return false;
     const { identity, plan } = account;
-    if (image || plan?.sending !== 'confirm-plus') return true;
-    const profile = page.getByRole('button', { name: /^(?:プロフィールメニューを開く|Open profile menu)$/i })
-      .filter({ visible: true }).locator('..');
-    if (await profile.getByText(/^(?:Business|Team|Enterprise)$/i).isVisible()) throw businessAccount();
-    return await profile.getByText('Plus', { exact: true }).isVisible() &&
-      account.identity === identity && account.plan === plan;
+    const offer = await visibleOffer(page, [...seenOffers]);
+    if (!offer || account.identity !== identity || account.plan !== plan || account.block || account.challenges?.size) return false;
+    if (seenOffers.has(offer.text)) {
+      throw new ProfileNotReadyError('An offer dialog is still open; no automatic action will be taken.');
+    }
+    seenOffers.add(offer.text);
+    await options.onOffer(identity!.email!, offer.text);
+    return true;
   };
   const stopped = page.getByTestId('stop-button').or(page.getByRole('button', { name: stopName })).filter({ visible: true }).first();
   // New chat keeps the previous conversation mounted in a hidden history pane.
   const turns = page.locator('[data-talvt-turn-state]').filter({ visible: true });
-  const guard = async () => {
+  const checkPage = async () => {
     options.signal?.throwIfAborted();
-    const pausedMs = await assertAccess(page, account, accessOptions);
+    let pausedMs: number;
+    try {
+      pausedMs = await assertAccess(page, account, accessOptions);
+    } catch (error) {
+      // A quota notice can itself contain a trial. Never lose the account cooldown.
+      if (error instanceof AccountUsageLimitError) await checkOffer().catch(() => {});
+      throw error;
+    }
     if (await isLoginSurface(page, origin)) {
       const inspection = await inspectPage(page, account, origin,
         { ...accessOptions, readyTimeoutMs: Math.min(readyTimeoutMs, 15_000) }, expectedEmail);
@@ -131,6 +144,15 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
     if (!image && account.identity?.settled && account.identity.email && account.plan?.settled &&
         account.plan.sending === 'business') throw businessAccount();
     return pausedMs;
+  };
+  const guard = async () => {
+    let pausedMs = await checkPage();
+    // A user may have changed the account, draft or chat while reviewing an offer.
+    for (;;) {
+      const started = Date.now();
+      if (!await checkOffer()) return pausedMs;
+      pausedMs += Date.now() - started + await checkPage();
+    }
   };
   const waitUntil = async (condition: () => Promise<boolean>, timeout: number, label: string) => {
     let deadline = Date.now() + timeout;
@@ -161,7 +183,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
           readiness.generating = await stopped.isVisible();
           // DOM reads can overlap a native refresh. Select prompts only from a settled account.
           readiness.signedIn = Boolean(account.identity?.email);
-          readiness.planConfirmed = await workspaceReady();
+          readiness.planConfirmed = hasRequiredPlan();
           return readiness.signedIn && readiness.planConfirmed && readiness.composerEditable && !readiness.generating;
         }, readyTimeoutMs, 'Signed-in composer');
       } catch (error) {
@@ -212,10 +234,27 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
       await waitForComposer();
       stage = 'submission';
       const personalPlan = account.plan!.personal;
-      const useInstant = !image && personalPlan === 'plus';
-      const newChat = Boolean(image) || ((useInstant || sessionIndex > 0) && index === 0);
-      const chatChanged = () => (useInstant || image || sessionIndex > 0) &&
-        new URL(page.url()).pathname !== (newChat ? '/' : lastChatPath);
+      const newChat = Boolean(image) || ((personalPlan === 'plus' || sessionIndex > 0) && index === 0);
+      const chatChanged = () => new URL(page.url()).pathname !== (newChat ? '/' : lastChatPath);
+      let reasoning: Reasoning | undefined = !image && personalPlan === 'plus' ? 'instant' : undefined;
+      const requiredCorrection = async () => {
+        if (image) return;
+        const control = await readReasoning(form);
+        // Free may lack a control, but a control that disappears mid-turn is not confirmation.
+        if (reasoning && control?.minimum !== reasoning) {
+          throw new ProfileNotReadyError('Cannot confirm the reasoning setting; no message will be sent.');
+        }
+        reasoning = control?.minimum;
+        return control?.selected ? undefined : reasoning;
+      };
+      const correctReasoning = async (minimum: Reasoning) => {
+        try {
+          await selectMinimum(page, form, minimum, actionOptions);
+        } catch (error) {
+          await guard();
+          throw new ProfileNotReadyError('Could not select minimum reasoning; no message will be sent.', { cause: error });
+        }
+      };
       const references = image?.references ?? [];
       const names = references.map(file => basename(file));
       const readyAttachments = async () => await attachments.count() === names.length &&
@@ -229,14 +268,6 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         }, names));
       if (await hasDraft() || chatChanged() || (newChat && await turns.count() !== 0)) {
         throw new ProfileNotReadyError('Expected an empty composer in the same chat; leave any existing draft untouched.');
-      }
-      if (useInstant) {
-        try {
-          await selectInstant(page, form, actionOptions);
-        } catch (error) {
-          await guard();
-          throw new ProfileNotReadyError('Could not select Instant for personal Plus; no message will be sent.', { cause: error });
-        }
       }
       if (references.length) {
         try {
@@ -253,11 +284,13 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         }
       }
       if (!image) {
+        const correction = await requiredCorrection();
+        if (correction) await correctReasoning(correction);
         await guard();
-        if (useInstant && (await hasDraft() || chatChanged())) {
-          throw new ProfileNotReadyError('Composer changed while selecting Instant; no message will be sent.');
+        if (await hasDraft() || chatChanged()) {
+          throw new ProfileNotReadyError('Composer changed while checking reasoning; no message will be sent.');
         }
-        if (!await workspaceReady() || account.plan?.personal !== personalPlan) {
+        if (!hasRequiredPlan() || account.plan?.personal !== personalPlan) {
           throw new ProfileNotReadyError('Account or workspace changed before filling; no message will be sent.');
         }
       }
@@ -269,10 +302,11 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
       const send = form.getByRole('button', { name: /^(Send|Send message|Send prompt|送信)$/i })
         .filter({ visible: true });
       await waitUntil(async () => await send.isVisible() && await send.isEnabled(), readyTimeoutMs, 'Send control');
-      const sendPosition = await hoverElement(send, actionOptions);
+      let sendPosition = await hoverElement(send, actionOptions);
       await pause(60, 150, options.signal);
       let priorTurns = null as JSHandle<Set<Element>> | null;
-      try {
+      const preflight = async () => {
+        let correction: Reasoning | undefined;
         try {
           await waitUntil(async () => {
             const { identity, plan } = account;
@@ -298,10 +332,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
             priorTurns = count > 0
               ? await page.evaluateHandle(() => new Set(Array.from(document.querySelectorAll('[data-talvt-turn-state]'))))
               : null;
-            if (!await workspaceReady()) return false;
-            if (useInstant && !await isInstant(form)) {
-              throw new ProfileNotReadyError('Instant is no longer selected; no message will be sent.');
-            }
+            correction = await requiredCorrection();
             // Repeat the whole preflight if a native refresh overlapped any DOM read.
             return !account.block && !account.challengeLimit && !account.challenges?.size &&
               account.identity === identity && account.plan === plan;
@@ -312,7 +343,17 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
           }
           throw error;
         }
-        options.onEvent?.('sending', currentPrompt, index + 1, personalPlan);
+        return correction;
+      };
+      try {
+        const correction = await preflight();
+        if (correction) {
+          // Repair once outside the readiness timer, then recheck everything before the only click.
+          await correctReasoning(correction);
+          sendPosition = await hoverElement(send, actionOptions);
+          if (await preflight()) throw new ProfileNotReadyError('Reasoning changed again; no message will be sent.');
+        }
+        options.onEvent?.('sending', currentPrompt, index + 1, personalPlan, reasoning);
         let acknowledgement: Response;
         try {
           // UI updates are optimistic. Confirm server acceptance separately from answer completion.
@@ -337,7 +378,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
           throw new Error(`Submission rejected: HTTP ${acknowledgement.status()}. No automatic resend will be attempted.`);
         }
         stage = 'answer';
-        options.onEvent?.('sent', currentPrompt, index + 1, personalPlan);
+        options.onEvent?.('sent', currentPrompt, index + 1, personalPlan, reasoning);
         await waitUntil(async () => !(await stopped.isVisible()) && hasCompletedReply(turns, priorTurns, image ? filledText : null),
           answerTimeoutMs, 'Assistant answer');
       } finally {
@@ -360,7 +401,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         await image.save(turns.last());
       }
       lastChatPath = new URL(page.url()).pathname;
-      options.onEvent?.('completed', currentPrompt, index + 1, personalPlan);
+      options.onEvent?.('completed', currentPrompt, index + 1, personalPlan, reasoning);
       if (!image) await browseReply(page, options.signal);
     }
   } catch (error) {

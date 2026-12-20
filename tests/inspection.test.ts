@@ -9,7 +9,7 @@ import { createProfile, listProfiles } from '../src/browser/profiles.ts';
 const identity = { status: 200, settled: true, validJson: true, email: 'a@example.test' } as const;
 const plan = { status: 200, settled: true, personal: 'plus', sending: 'eligible' } as const;
 
-test('sending distinguishes the selected personal Plus workspace from Business membership', () => {
+test('send rejects active workspaces regardless of selection without changing the personal plan', () => {
   assert.deepEqual(parseIdentity({ email: 'a@example.test', accessToken: 'SECRET' }), { validJson: true, email: 'a@example.test' });
   for (const value of [null, [], 'invalid', { email: '' }, { email: 'invalid' }]) assert.equal(parseIdentity(value).email, null);
   for (const [type, structure, active, personal] of [
@@ -19,27 +19,21 @@ test('sending distinguishes the selected personal Plus workspace from Business m
     const account = { structure, is_deactivated: active, plan_type: type };
     assert.equal(parsePlan({ accounts: { default: { account } } }).personal, personal);
   }
-  assert.deepEqual(parsePlan({ accounts: {
-    default: { account: { structure: 'personal', is_deactivated: false, plan_type: 'plus' } },
-  } }), { personal: 'plus', sending: 'eligible' });
-  assert.deepEqual(parsePlan({ accounts: {
-    default: { account: { structure: 'personal', is_deactivated: false, plan_type: 'free' } },
-    work: { account: { structure: 'workspace', is_deactivated: false, plan_type: 'team' } },
-  } }), { personal: '無料', sending: 'business' });
-  const mixed = { accounts: {
-    default: { account: { account_id: 'home', structure: 'personal', is_deactivated: false, plan_type: 'plus' } },
-    work: { account: { account_id: 'work', structure: 'workspace', is_deactivated: false, plan_type: 'team' } },
-  } };
-  assert.deepEqual(parsePlan(mixed, 'home'), { personal: 'plus', sending: 'confirm-plus' });
-  for (const id of ['work', 'other', undefined]) {
-    assert.deepEqual(parsePlan(mixed, id), { personal: 'plus', sending: 'business' });
+  for (const [type, personal] of [['free', '無料'], ['plus', 'plus']] as const) {
+    const home = { account: { account_id: 'home', structure: 'personal', is_deactivated: false, plan_type: type } };
+    const accounts = { default: home };
+    assert.deepEqual(parsePlan({ accounts }), { personal, sending: 'eligible' });
+    assert.deepEqual(parsePlan({ accounts }, 'other'), { personal, sending: 'unknown' });
+    assert.deepEqual(parsePlan({ accounts: { ...accounts, other: {} } }), { personal, sending: 'unknown' });
+    for (const plan_type of ['team', 'business', 'enterprise', 'unrecognized']) {
+      const work = { account: { account_id: 'work', structure: 'workspace', is_deactivated: false, plan_type } };
+      for (const id of ['home', 'work', 'other', undefined]) {
+        assert.deepEqual(parsePlan({ accounts: { ...accounts, work } }, id), { personal, sending: 'business' });
+      }
+      work.account.is_deactivated = true;
+      assert.deepEqual(parsePlan({ accounts: { ...accounts, work } }), { personal, sending: 'eligible' });
+    }
   }
-  assert.deepEqual(parsePlan({ accounts: {
-    default: { account: { structure: 'personal', is_deactivated: false, plan_type: 'free' } },
-    oldWork: { account: { structure: 'workspace', is_deactivated: true, plan_type: 'team' } },
-  } }), { personal: '無料', sending: 'eligible' });
-  assert.deepEqual(parsePlan({ accounts: { default: { account: { plan_type: 'free' } }, other: {} } }),
-    { personal: '不明', sending: 'unknown' });
 });
 
 test('inspection requires current native identity and never infers login or plan from directory names', () => {

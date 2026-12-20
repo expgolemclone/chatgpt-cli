@@ -30,7 +30,7 @@ function fixture() {
       trace('launch', { profile: profile.name });
       if (process.env.FIXTURE_LAUNCH_FAIL === profile.name) throw new Error('browser did not launch');
       const page = { name: profile.name, url: () => 'about:blank' };
-      return { page, close: async () => {
+      return { page, onOffer: async text => trace('offer', { profile: profile.name, text }), close: async () => {
         trace('close', { profile: profile.name });
         if (process.env.FIXTURE_CLOSE_FAIL === profile.name) throw new Error('browser did not close');
         globalThis.fixtureClosedProfiles.add(profile.name);
@@ -63,6 +63,8 @@ function fixture() {
       const plans = JSON.parse(process.env.FIXTURE_PLANS || '{}');
       const email = accounts[page.name] || page.name + '@example.test';
       const plan = plans[page.name] || '無料';
+      if (process.env.FIXTURE_OFFER) await options.onOffer(email, process.env.FIXTURE_OFFER);
+      const reasoning = plan === 'plus' ? 'instant' : undefined;
       let prompts = await selectPrompts(email, plan);
       const timeout = process.env.FIXTURE_TIMEOUT === page.name && ++timeoutVisits === 2;
       if (process.env.FIXTURE_HOLD_FILE) {
@@ -74,12 +76,12 @@ function fixture() {
       while (prompts) {
         for (const [turn, prompt] of prompts.entries()) {
           await options.beforeSend?.();
-          options.onEvent?.('sending', prompt, turn + 1, plan);
+          options.onEvent?.('sending', prompt, turn + 1, plan, reasoning);
           if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) throw new LoginRequiredError('signed out');
-          options.onEvent?.('sent', prompt, turn + 1, plan);
+          options.onEvent?.('sent', prompt, turn + 1, plan, reasoning);
           if (timeout) throw new Error('Assistant answer timed out.');
           if (process.env.FIXTURE_LIMIT === page.name) throw new access.AccountUsageLimitError(email);
-          options.onEvent?.('completed', prompt, turn + 1, plan);
+          options.onEvent?.('completed', prompt, turn + 1, plan, reasoning);
         }
         if (++sessions === Number(process.env.FIXTURE_CHAT_LIMIT)) return;
         prompts = plan === 'plus' && await options.nextSession();
@@ -190,6 +192,44 @@ test('collection runs avoid repeated visits to recently confirmed Business profi
     assert.equal(f.traces().filter(e => e.event === 'launch').length, 3);
     assert.equal(existsSync(business.path), true);
     assert.equal(f.records().some(record => record.event === 'sending'), false);
+  } finally { f.dispose(); }
+});
+
+test('offer notices are deduplicated per account for a day without persisting page text', () => {
+  const f = fixture();
+  try {
+    const free = createNamedProfile(f.root, 'free');
+    const another = createNamedProfile(f.root, 'other');
+    const notices = () => f.traces().filter(entry => entry.event === 'offer');
+    const offer = 'Free offer: first month';
+    const options = { FIXTURE_OFFER: offer };
+    const first = f.run(['send'], options);
+    assert.equal(first.status, 0, first.stderr);
+    assert.deepEqual(notices(), [free, another].map(profile => ({ event: 'offer', profile: profile.name, text: offer })));
+    assert.ok(f.records().every(record => !JSON.stringify(record).includes(offer)));
+    assert.ok(f.records().filter(r => r.event === 'sending').every(r => r.plan === 'free' && !r.reasoning));
+    const next = f.run(['send', '--profile', free.name], { FIXTURE_OFFER: offer.toUpperCase() });
+    assert.equal(next.status, 0, next.stderr);
+    assert.equal(notices().length, 2);
+    const renewed = f.run(['send', '--profile', free.name], { FIXTURE_OFFER: '50% off' });
+    assert.equal(renewed.status, 0, renewed.stderr);
+    assert.equal(notices().length, 3);
+    const notifications = f.records().filter(r => r.event === 'offer-notified');
+    assert.equal(notifications.length, 3);
+    const old = notifications.find(record => record.profileId === another.id);
+    const renamed = createNamedProfile(f.root, 'copy');
+    const deduped = f.run(['send', '--profile', renamed.name], {
+      ...options, FIXTURE_ACCOUNTS: JSON.stringify({ [renamed.name]: 'other@example.test' }),
+    });
+    assert.equal(deduped.status, 0, deduped.stderr);
+    assert.equal(notices().length, 3);
+    const lapsed = { ...old, time: new Date(Date.now() - 25 * 60 * 60_000).toISOString() };
+    rmSync(f.logs, { recursive: true });
+    mkdirSync(f.logs);
+    writeFileSync(join(f.logs, 'expired.jsonl'), JSON.stringify(lapsed) + '\n');
+    const repeated = f.run(['send', '--profile', another.name], options);
+    assert.equal(repeated.status, 0, repeated.stderr);
+    assert.equal(notices().length, 4);
   } finally { f.dispose(); }
 });
 
@@ -425,7 +465,7 @@ test('overlapping sends partition accounts even when one command finishes before
     const sigA = join(f.directory, 'sig-a');
     writeFileSync(holdA, '1');
     const first = f.start(['send', '--seed', 'first'], {
-      FIXTURE_ACCOUNTS: accounts, FIXTURE_HOLD_FILE: holdA, FIXTURE_SIGNAL_FILE: sigA,
+      FIXTURE_ACCOUNTS: accounts, FIXTURE_HOLD_FILE: holdA, FIXTURE_SIGNAL_FILE: sigA, FIXTURE_OFFER: 'Free trial',
     });
     await waitFor(sigA);
 
@@ -434,7 +474,7 @@ test('overlapping sends partition accounts even when one command finishes before
     rmSync(removed.path, { recursive: true, force: true });
 
     // B finishes and releases both locks while the first command is still on A.
-    const secondResult = f.run(['send', '--seed', 'second'], { FIXTURE_ACCOUNTS: accounts });
+    const secondResult = f.run(['send', '--seed', 'second'], { FIXTURE_ACCOUNTS: accounts, FIXTURE_OFFER: 'Free trial' });
     rmSync(holdA);
     const firstResult = await first.done;
     assert.equal(firstResult.status, 0, firstResult.stdout + firstResult.stderr);
@@ -446,6 +486,7 @@ test('overlapping sends partition accounts even when one command finishes before
     const records = f.records();
     const sent = records.filter(record => record.event === 'sending');
     assert.equal(sent.length, 50);
+    assert.deepEqual(f.traces().filter(e => e.event === 'offer').map(e => e.profile), [freeA.name, freeB.name]);
     assert.equal(sent.filter(record => record.profile === freeA.name).length, 25);
     assert.equal(sent.filter(record => record.profile === freeB.name).length, 25);
     assert.ok(sent.every(record => record.plan === 'free'));

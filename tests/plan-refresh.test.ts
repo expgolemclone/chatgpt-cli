@@ -16,9 +16,9 @@ function fixture(overlapAtStartup = false) {
   const emitter = new EventEmitter();
   const frame = {};
   const state: { text: string; sent: number; planRequests: number; composerReads: number; turns: number;
-    snapshots: number; disposed: number; instant: boolean; badge: string;
+    snapshots: number; disposed: number; instant: boolean | undefined;
     onEditable?: () => void; onComposerRead?: () => void; onTurnsCount?: () => void } = {
-      text: '', sent: 0, planRequests: 0, composerReads: 0, turns: 0, snapshots: 0, disposed: 0, instant: true, badge: 'Plus',
+      text: '', sent: 0, planRequests: 0, composerReads: 0, turns: 0, snapshots: 0, disposed: 0, instant: true,
     };
   const neutral = {
     or() { return this; }, filter() { return this; }, first() { return this; },
@@ -45,14 +45,7 @@ function fixture(overlapAtStartup = false) {
     async isVisible() { return true; }, async isEnabled() { return true; },
     async click() { state.sent++; state.text = ''; },
   };
-  const instant = { ...neutral, async isVisible() { return true; }, async innerText() { return state.instant ? '即時' : '高'; } };
-  const profile = {
-    ...neutral,
-    locator() { return this; },
-    getByText(name: string | RegExp) {
-      return { async isVisible() { return typeof name === 'string' ? name === state.badge : name.test(state.badge); } };
-    },
-  };
+  const instant = { ...neutral, async isVisible() { return state.instant !== undefined; }, async innerText() { return state.instant ? '即時' : '高'; } };
   const form = {
     filter() { return this; },
     getByRole(_role: string, { name }: { name: RegExp }) {
@@ -101,8 +94,7 @@ function fixture(overlapAtStartup = false) {
     url: () => origin + '/',
     getByText: () => neutral,
     getByTestId: () => neutral,
-    getByRole: (role: string, options?: { name?: RegExp }) => role === 'textbox' ? composer
-      : role === 'button' && options?.name?.test('Open profile menu') ? profile : neutral,
+    getByRole: (role: string) => role === 'textbox' ? composer : neutral,
     locator: (selector: string) => selector === 'form' ? form
       : selector === '[data-talvt-turn-state]' ? turns : neutral,
     goto: async () => {
@@ -160,6 +152,7 @@ test('an in-flight native plan refresh resolves before a single submission for b
   for (const planType of ['free', 'plus'] as const) {
     const f = fixture();
     const events: string[] = [];
+    if (planType === 'free') f.state.instant = undefined;
     await runChat(f.page, [prompt], {
       ...options,
       beforeSend: async () => {
@@ -167,7 +160,10 @@ test('an in-flight native plan refresh resolves before a single submission for b
         const pending = f.start(accountPath);
         setTimeout(() => f.respond(pending, 200, body(planType)), 20);
       },
-      onEvent: event => events.push(event),
+      onEvent: (event, _prompt, _round, _plan, reasoning) => {
+        assert.equal(reasoning, planType === 'plus' ? 'instant' : undefined);
+        events.push(event);
+      },
     });
     assert.equal(f.state.sent, 1, planType);
     assert.equal(f.state.planRequests, 2, 'The runner must not initiate another plan request.');
@@ -175,28 +171,41 @@ test('an in-flight native plan refresh resolves before a single submission for b
   }
 });
 
-test('mixed membership only submits while the active workspace and effort are still personal Plus and Instant', async () => {
-  const mixed = { accounts: {
-    ...body('plus').accounts,
-    work: { account: { account_id: 'work', structure: 'workspace', is_deactivated: false, plan_type: 'team' } },
-  } };
-  for (const change of ['none', 'workspace', 'badge', 'effort', 'plan'] as const) {
+test('active Business membership blocks personal Free and Plus before filling and on a late refresh', async () => {
+  for (const type of ['free', 'plus']) {
+    const mixed = { accounts: {
+      ...body(type).accounts,
+      work: { account: { account_id: 'work', structure: 'workspace', is_deactivated: false, plan_type: 'team' } },
+    } };
+    for (const late of [false, true]) {
+      const f = fixture();
+      f.state.onTurnsCount = () => {
+        if (late && f.state.text) f.respond(f.start(accountPath), 200, mixed);
+      };
+      await assert.rejects(runChat(f.page, [prompt], {
+        ...options,
+        beforeSend: async () => f.respond(f.start(accountPath), 200, late ? body(type) : mixed),
+      }), BusinessAccountError);
+      assert.equal(f.state.text, late ? prompt.text : '');
+      assert.equal(f.state.sent, 0);
+    }
+  }
+});
+
+test('a missing Plus picker, a disappearing Free picker and a changed plan never authorize a send', async () => {
+  for (const mode of ['missing', 'disappeared', 'plan']) {
     const f = fixture();
-    f.state.onTurnsCount = () => {
-      if (!f.state.text) return;
-      delete f.state.onTurnsCount;
-      if (change === 'workspace') f.respond(f.start(accountPath, 'work'), 200, mixed);
-      if (change === 'badge') f.state.badge = 'Business';
-      if (change === 'effort') f.state.instant = false;
-      if (change === 'plan') f.respond(f.start(accountPath), 200, body('free'));
+    if (mode === 'missing') f.state.instant = undefined;
+    f.state.onComposerRead = () => {
+      if (f.state.composerReads !== 2) return;
+      if (mode === 'plan') f.respond(f.start(accountPath), 200, body('free'));
+      else f.state.instant = undefined;
     };
-    const run = runChat(f.page, [prompt], {
+    await assert.rejects(runChat(f.page, [prompt], {
       ...options,
-      beforeSend: async () => f.respond(f.start(accountPath), 200, mixed),
-    });
-    if (change === 'none') await run;
-    else await assert.rejects(run, change === 'effort' || change === 'plan' ? ProfileNotReadyError : BusinessAccountError, change);
-    assert.equal(f.state.sent, change === 'none' ? 1 : 0, change);
+      beforeSend: async () => f.respond(f.start(accountPath), 200, body(mode === 'disappeared' ? 'free' : 'plus')),
+    }), ProfileNotReadyError);
+    assert.equal(f.state.sent, 0);
   }
 });
 

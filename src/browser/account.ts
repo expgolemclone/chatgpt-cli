@@ -90,7 +90,7 @@ export interface Identity {
 export interface Plan {
   status: number; settled: boolean;
   personal: '無料' | 'plus' | '不明';
-  sending: 'unknown' | 'eligible' | 'confirm-plus' | 'business';
+  sending: 'unknown' | 'eligible' | 'business';
 }
 export interface Account {
   identity?: Identity; plan?: Plan;
@@ -125,13 +125,10 @@ export function parsePlan(value: unknown, selectedId?: string): Pick<Plan, 'pers
       entry.account.is_deactivated !== false) return result;
   const personal = entry.account;
   result.personal = personal.plan_type === 'free' ? '無料' : personal.plan_type === 'plus' ? 'plus' : '不明';
-  // A personal subscription does not imply that the composer is in that workspace.
-  if (selectedId && selectedId !== personal.account_id) return result;
-  if (result.personal === '不明' || !accounts.every(account => typeof account.plan_type === 'string' && account.plan_type)) {
-    return result;
-  }
-  if (!business) result.sending = 'eligible';
-  else if (result.personal === 'plus' && selectedId) result.sending = 'confirm-plus';
+  // Personal plan reporting is independent of membership. Sending requires a personal-only account.
+  if (business || result.personal === '不明' || (selectedId && selectedId !== personal.account_id)) return result;
+  if (accounts.every(account => account.structure === 'personal' &&
+      (account.plan_type === 'free' || account.plan_type === 'plus'))) result.sending = 'eligible';
   return result;
 }
 
