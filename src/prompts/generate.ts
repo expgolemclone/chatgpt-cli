@@ -34,7 +34,7 @@ export function generateSessions(identity: string, seed: string, history: Readon
     const chosen = choices[0]!;
     usedCases.add(chosen.id);
     const size = group.includeSize ? `従業員${company.employees}人の` : '';
-    const context = `架空のケース: ${size}${company.industry}の${group.team}.\n`;
+    const context = `架空のケース: ${size}${company.industry}の${group.team}. この会話ではテキストのみで回答してください.\n`;
     return chosen.prompts.map(({ id, text }, index) => ({ id, text: index === 0 ? context + text : text }));
   });
 }
