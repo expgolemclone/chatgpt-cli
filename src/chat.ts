@@ -3,7 +3,7 @@ import { basename } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { JSHandle, Locator, Page, Response } from 'playwright';
 import type { Prompt } from './prompts/generate.ts';
-import { AccessBlockedError, AccountUsageLimitError, CloudflareChallengeError, assertAccess, isLoginSurface, observeAccount,
+import { AccessBlockedError, AccountUsageLimitError, accessBlock, assertAccess, isLoginSurface, observeAccount,
   type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
 import { browseReply, hoverElement, humanClick, pause, typePrompt } from './browser/human.ts';
 import { classifyProfile, inspectPage } from './browser/inspect.ts';
@@ -25,6 +25,7 @@ export interface ChatOptions extends AccessOptions {
   readyTimeoutMs?: number;
   answerTimeoutMs?: number;
   expectedEmail?: string;
+  beforeRequest?: () => void;
   beforeSend?: () => Promise<void>;
   nextSession?: () => Promise<Prompt[] | undefined>;
   onOffer?: (email: string, text: string) => Promise<void>;
@@ -166,6 +167,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
 
   try {
     options.signal?.throwIfAborted();
+    options.beforeRequest?.();
     await page.goto(url, { waitUntil: 'domcontentloaded', ...actionOptions });
     const composer = page.getByRole('textbox', {
       name: /ChatGPT に聞く|Ask anything|Ask ChatGPT|Message ChatGPT/i,
@@ -221,6 +223,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         if (account.plan?.personal !== sessionPlan || await hasDraft() || new URL(page.url()).pathname !== lastChatPath) {
           throw new ProfileNotReadyError('The chat changed before starting a new conversation.');
         }
+        options.beforeRequest?.();
         await humanClick(newChat, actionOptions);
         await waitUntil(async () => new URL(page.url()).pathname === '/' && await turns.count() === 0,
           readyTimeoutMs, 'Empty new chat');
@@ -270,16 +273,17 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         throw new ProfileNotReadyError('Expected an empty composer in the same chat; leave any existing draft untouched.');
       }
       if (references.length) {
+        await guard();
+        if (!hasRequiredPlan() || new URL(page.url()).pathname !== '/' || await turns.count() !== 0) {
+          throw new ProfileNotReadyError('The verified new chat changed before attaching references.');
+        }
+        options.beforeRequest?.();
         try {
           const input = form.getByLabel(/^(?:Attach files?|ファイルを添付)$/i);
-          await guard();
-          if (!hasRequiredPlan() || new URL(page.url()).pathname !== '/' || await turns.count() !== 0) {
-            throw new ProfileNotReadyError('The verified new chat changed before attaching references.');
-          }
           await input.setInputFiles(references, actionOptions);
           await waitUntil(readyAttachments, readyTimeoutMs, 'Reference previews');
         } catch (error) {
-          if (error instanceof AccessBlockedError || error instanceof ProfileNotReadyError) throw error;
+          if (error instanceof AccessBlockedError || error instanceof AccountUsageLimitError || error instanceof ProfileNotReadyError) throw error;
           throw new ProfileNotReadyError('Could not confirm all reference images in the composer.', { cause: error });
         }
       }
@@ -353,6 +357,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
           sendPosition = await hoverElement(send, actionOptions);
           if (await preflight()) throw new ProfileNotReadyError('Reasoning changed again; no message will be sent.');
         }
+        options.beforeRequest?.();
         options.onEvent?.('sending', currentPrompt, index + 1, personalPlan, reasoning);
         let acknowledgement: Response;
         try {
@@ -391,6 +396,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         if (saved.origin !== origin || !/^\/c\/[a-z0-9-]+$/i.test(saved.pathname)) {
           throw new ProfileNotReadyError('Cannot identify the saved image conversation.');
         }
+        options.beforeRequest?.();
         await page.goto(origin + saved.pathname, { waitUntil: 'domcontentloaded', ...actionOptions });
         await waitUntil(async () => {
           if (new URL(page.url()).pathname !== saved.pathname) throw new ProfileNotReadyError('Saved conversation changed.');
@@ -398,6 +404,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
         }, readyTimeoutMs, 'Saved image reply');
         await guard();
         if (!hasRequiredPlan()) throw new ProfileNotReadyError('Account can no longer be confirmed.');
+        options.beforeRequest?.();
         await image.save(turns.last());
       }
       lastChatPath = new URL(page.url()).pathname;
@@ -406,13 +413,7 @@ export async function runChat(page: Page, request: Prompt[] | SelectPrompts | Im
     }
   } catch (error) {
     options.signal?.throwIfAborted();
-    if (account.block) throw new AccessBlockedError(account.block, { cause: error });
-    if (account.challengeLimit) throw account.challengeLimit;
-    if (error instanceof AccessBlockedError && !(error instanceof AccountUsageLimitError)) throw error;
-    if (account.challenges?.size) {
-      throw new CloudflareChallengeError(`Cloudflare challenge prevented ${stage}. Stopping the batch.`, { cause: error });
-    }
-    throw error;
+    throw accessBlock(account, stage, error) ?? error;
   } finally {
     dispose();
   }

@@ -65,7 +65,7 @@ async function waitForExit(process: ChildProcess, milliseconds: number): Promise
   return !running(process);
 }
 
-// The //send shortcut runs without a console. Keep Edge minimized until the user chooses to open it.
+// Shortcuts can run without a console. Keep Edge minimized until the user chooses to open it.
 function showVerificationNotice(deadline: string): () => void {
   const notice = execFile('mise.exe', ['exec', '--', 'pwsh', '-NoProfile', '-NonInteractive', '-Command', `
     $ErrorActionPreference = 'Stop'

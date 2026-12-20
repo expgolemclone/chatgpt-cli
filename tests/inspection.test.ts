@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { isAllowedOrigin, isLoginUrl, parseIdentity, parsePlan, type Account } from '../src/browser/account.ts';
-import { checkAccessCooldown, claimAccess, classifyProfile, deferAccess } from '../src/browser/inspect.ts';
+import { checkAccessCooldown, claimAccess, deferAccess } from '../src/browser/access.ts';
+import { classifyProfile } from '../src/browser/inspect.ts';
 import { createProfile, listProfiles } from '../src/browser/profiles.ts';
 
 const identity = { status: 200, settled: true, validJson: true, email: 'a@example.test' } as const;
@@ -126,18 +127,17 @@ test('profile collection discovers only owned direct profiles and creates comple
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-test('inspection cooldown persists across processes and cannot be bypassed by invalid metadata', () => {
+test('concurrent access blocks keep the longest cooldown and reject invalid metadata', async () => {
   const temporary = mkdtempSync('C:/dev/tmp/gpt-cooldown-');
   try {
     const now = Date.now();
     claimAccess(temporary, now);
     assert.throws(() => claimAccess(temporary, now + 4 * 60_000), /access_cooldown/);
     claimAccess(temporary, now + 5 * 60_000);
-    deferAccess(temporary);
+    await deferAccess(temporary);
     assert.throws(() => checkAccessCooldown(temporary, now + 29 * 60_000), /access_cooldown/);
     const retryAt = now + 2 * 60 * 60_000;
-    deferAccess(temporary, retryAt);
-    deferAccess(temporary);
+    await Promise.all([deferAccess(temporary, retryAt), deferAccess(temporary)]);
     assert.throws(() => checkAccessCooldown(temporary, retryAt - 1), /access_cooldown/);
     checkAccessCooldown(temporary, retryAt);
     writeFileSync(join(temporary, '.gpt-usage-access.json'), '{}');

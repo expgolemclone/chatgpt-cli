@@ -1,8 +1,8 @@
 import { dirname, join } from 'node:path';
 import { profilePlanHint, readSendHistory } from '../storage/history.ts';
+import { availableForVisit, checkAccessCooldown } from './access.ts';
 import { openProfile } from './chromium.ts';
 import { inspectProfiles, observeProfile, type Inspection } from './inspect.ts';
-import { isProfileRunning } from './processes.ts';
 import { listProfiles, type Profile } from './profiles.ts';
 
 const confirmedPlus = (inspection: Inspection) => inspection.status === 'logged_in' &&
@@ -22,10 +22,12 @@ export async function openPlusProfile(root: string): Promise<Profile> {
   const matches = inspectProfiles(profiles, observeProfile, async (profile, inspection) => {
     if (inspection.reason === 'profile_in_use') inUse = true;
     if (!confirmedPlus(inspection)) return;
-    if (isProfileRunning(profile)) {
+    // The user-facing window is a second visit, without automation or a debugging listener.
+    if (!await availableForVisit(profile, Date.now())) {
       inUse = true;
       return;
     }
+    checkAccessCooldown(root);
     await openProfile(profile, 'https://chatgpt.com/');
     return profile;
   });

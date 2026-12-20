@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import type { Frame, Page } from 'playwright';
 import { AccessBlockedError, CloudflareChallengeError, assertAccess, observeAccount, type ChallengeEvent } from '../src/browser/account.ts';
+import { manualVerification } from '../src/browser/access.ts';
 import { runChat } from '../src/chat.ts';
 
 const challengeLimit = (error: unknown) => error instanceof CloudflareChallengeError && /5 consecutive times/.test(error.message);
@@ -68,6 +69,33 @@ test('manual verification gets one deadline from the first visible control, even
       [[0, undefined], [10, 60], [20, 60], [30, 60]]);
     assert.equal(now, 60);
   } finally { dispose(); }
+});
+
+test('a visible verification control without a challenge header requires observed recovery', async () => {
+  for (const cleared of [true, false]) {
+    const { page, account, events, dispose } = observedPage();
+    const control = {
+      url: () => 'https://challenges.cloudflare.com/',
+      frameElement: async () => ({ isVisible: async () => true }),
+    } as Frame;
+    page.frames = () => [control];
+    const browser = {
+      async onChallenge(event: ChallengeEvent) {
+        if (event.phase !== 'waiting') return;
+        assert.ok(event.verifyBy && event.verifyBy.getTime() > Date.now());
+        page.frames = () => [];
+        page.isClosed = () => !cleared;
+      },
+    };
+    try {
+      const access = assertAccess(page, account, {
+        ...manualVerification(browser, event => { events.push(event); }), pollMs: 1, challengeTimeoutMs: 1000,
+      });
+      if (cleared) await access;
+      else await assert.rejects(access, CloudflareChallengeError);
+      assert.deepEqual(events.map(event => event.phase), cleared ? ['waiting', 'cleared'] : ['waiting']);
+    } finally { dispose(); }
+  }
 });
 
 test('normal document or API recovery resets the consecutive Cloudflare count', async () => {

@@ -372,6 +372,18 @@ test('a late access block prevents submission and preserves the server retry tim
   }
 });
 
+test('a shared block during editing prevents both the submission event and the click', async () => {
+  const f = fixture();
+  const events: string[] = [];
+  await assert.rejects(runChat(f.page, [prompt], {
+    ...options,
+    beforeRequest() { if (f.state.text) throw new Error('cooling down'); },
+    onEvent: event => { events.push(event); },
+  }), /cooling down/);
+  assert.equal(f.state.sent, 0);
+  assert.deepEqual(events, []);
+});
+
 test('a late challenge blocks submission until a native response clears it', async () => {
   const f = fixture();
   let cleared = false;

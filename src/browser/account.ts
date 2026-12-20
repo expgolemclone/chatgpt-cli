@@ -9,7 +9,7 @@ export class AccessBlockedError extends Error {
     if (typeof reason !== 'string') this.retryAt = reason.retryAt;
   }
 }
-export class AccountUsageLimitError extends AccessBlockedError {
+export class AccountUsageLimitError extends Error {
   readonly email: string | undefined;
   constructor(email?: string) {
     super('Account usage limit detected.');
@@ -98,6 +98,16 @@ export interface Account {
   challenges?: Map<string, ChallengeResponse>;
   challengeLimit?: CloudflareChallengeError;
   block?: HttpBlock;
+}
+
+/** An interrupted navigation or a closed tab must not hide a known access block. */
+export function accessBlock(account: Account, stage: string, error: unknown): AccessBlockedError | undefined {
+  if (account.block) return new AccessBlockedError(account.block, { cause: error });
+  if (account.challengeLimit) return account.challengeLimit;
+  if (error instanceof AccessBlockedError) return error;
+  if (account.challenges?.size) {
+    return new CloudflareChallengeError(`Cloudflare challenge prevented ${stage}. Stopping the batch.`, { cause: error });
+  }
 }
 
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -263,11 +273,11 @@ export async function assertAccess(page: Page, account: Account, options: Access
   const timeout = options.challengeTimeoutMs ?? 120_000;
   for (;;) {
     options.signal?.throwIfAborted();
-    if (page.isClosed()) throw new Error('Automation tab was closed. No retry will be attempted.');
     if (account.block) throw new AccessBlockedError(account.block);
     if (account.challengeLimit) throw account.challengeLimit;
     let snapshot: { indicators: ChallengeIndicator[]; responses: ChallengeResponse[] } | undefined;
     try {
+      if (page.isClosed()) throw new Error('Automation tab was closed. No retry will be attempted.');
       const notices = await page.getByText(accessText).or(page.locator('body')).filter({ visible: true }).evaluateAll((elements, excluded) =>
         elements.map(element => {
           if (element.closest(excluded)) return '';
@@ -295,16 +305,20 @@ export async function assertAccess(page: Page, account: Account, options: Access
         }
       }
       // An unresolved challenge or HTTP rejection takes precedence over a quota notice.
+      if (account.block || account.challengeLimit || (!indicators.length && account.challenges?.size)) continue;
       if (!indicators.length && notices.some(text => usageLimitText.test(text))) {
-        if (account.block || account.challengeLimit || account.challenges?.size) continue;
         throw new AccountUsageLimitError(account.identity?.settled ? account.identity.email ?? undefined : undefined);
       }
       snapshot = { indicators, responses };
     } catch (error) {
       // A challenge can navigate during these reads. Only repeat the reads, never a submission.
-      if (!(error instanceof Error) || !error.message.includes('Execution context was destroyed')) throw error;
+      if (!(error instanceof Error) || !error.message.includes('Execution context was destroyed')) {
+        if (lastSnapshot === undefined || error instanceof AccessBlockedError || error instanceof AccountUsageLimitError) throw error;
+        throw new CloudflareChallengeError('Cloudflare verification was interrupted. Stopping the batch.', { cause: error });
+      }
       const responses = [...(account.challenges?.values() ?? [])];
       if (responses.length) snapshot = { indicators: ['response', 'page-unavailable'], responses };
+      else if (lastSnapshot !== undefined) snapshot = { indicators: ['page-unavailable'], responses };
     }
     if (snapshot && !snapshot.indicators.length) {
       if (waitingSince === undefined) return 0;

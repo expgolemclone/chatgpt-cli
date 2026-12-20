@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { assertDedicatedDirectory, createProfile, listProfiles } from '../src/browser/profiles.ts';
+import { pruneProfiles } from '../src/browser/prune.ts';
 import { acquirePathLock } from '../src/storage/lock.ts';
 import { generateSessions, type Prompt } from '../src/prompts/generate.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
@@ -138,7 +139,7 @@ test('dedicated directories reject normal browser data, files, and links', () =>
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-test('parallel login, open, profiles check, and image commands coordinate per profile without global blocking', async () => {
+function parallelCli() {
   const temporary = mkdtempSync('C:/dev/tmp/chatgpt-cli-parallel-');
   const localAppData = join(temporary, 'localappdata');
   const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
@@ -153,6 +154,7 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     }
   };
   const browserFixture = `
+    import { EventEmitter } from 'node:events';
     import { appendFileSync } from 'node:fs';
     export async function assertStandardUser() {}
     export async function openProfile(profile, url) {
@@ -161,7 +163,18 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     export async function launchProfile(profile) {
       appendFileSync(process.env.TRACE, JSON.stringify({ event: 'launch', name: profile.name }) + '\\n');
       return {
-        page: { name: profile.name },
+        page: Object.assign(new EventEmitter(), {
+          name: profile.name,
+          setDefaultTimeout() {},
+          mainFrame() { return this; },
+          async goto(url) {
+            this.emit('response', {
+              url: () => url, request: () => ({ isNavigationRequest: () => true }), frame: () => this,
+              status: () => 403, ok: () => false, headers: () => ({ 'retry-after': process.env.RETRY_AFTER }),
+            });
+            throw new Error('Navigation interrupted');
+          },
+        }),
         close: async () => { appendFileSync(process.env.TRACE, JSON.stringify({ event: 'close', name: profile.name }) + '\\n'); },
       };
     }
@@ -173,13 +186,18 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
   `;
   const chatFixture = `
     import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+    import { AccessBlockedError, AccountUsageLimitError } from ${JSON.stringify(new URL('../src/browser/account.ts', import.meta.url).href)};
     export class ProfileNotReadyError extends Error {}
-    export async function runChat(page) {
+    export async function runChat(page, request, options) {
       appendFileSync(process.env.TRACE, JSON.stringify({ event: 'image-start', name: page.name, out: process.env.IMAGE_OUT }) + '\\n');
       if (process.env.SIGNAL_FILE) writeFileSync(process.env.SIGNAL_FILE, page.name);
       if (process.env.HOLD_FILE) {
         while (existsSync(process.env.HOLD_FILE)) await new Promise(resolve => setTimeout(resolve, 25));
       }
+      options.beforeRequest();
+      if (process.env.IMAGE_LIMIT) throw new AccountUsageLimitError();
+      options.onEvent('sending');
+      if (process.env.RETRY_AT) throw new AccessBlockedError({ status: 429, path: '/', retryAt: Number(process.env.RETRY_AT) });
       writeFileSync(process.env.IMAGE_OUT, 'png-bytes');
       appendFileSync(process.env.TRACE, JSON.stringify({ event: 'image-end', name: page.name, out: process.env.IMAGE_OUT }) + '\\n');
     }
@@ -194,7 +212,7 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     registerHooks({
       resolve(specifier, context, next) {
         if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') return { url: 'fixture:browser', shortCircuit: true };
-        if (specifier === './browser/processes.ts') return { url: 'fixture:processes', shortCircuit: true };
+        if (specifier === './browser/processes.ts' || specifier === './processes.ts') return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(imageUrl)}) return { url: 'fixture:chat', shortCircuit: true };
         return next(specifier, context);
       },
@@ -220,6 +238,11 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     });
     return { child, done };
   };
+  return { temporary, root, trace, start, waitFor };
+}
+
+test('parallel login, open, profiles check, and image commands coordinate per profile without global blocking', async () => {
+  const { temporary, root, trace, start, waitFor } = parallelCli();
   let releaseLocked: (() => Promise<void>) | undefined;
   try {
     const [login1, login2] = await Promise.all([start(['login']).done, start(['login']).done]);
@@ -297,4 +320,72 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     await releaseLocked?.();
     rmSync(temporary, { recursive: true, force: true });
   }
+});
+
+test('a rejected Plus inspection preserves Retry-After on navigation failure and prevents pruning', async () => {
+  const { temporary, root, trace, start } = parallelCli();
+  try {
+    createNamedProfile(root, 'a');
+    createNamedProfile(root, 'b');
+    const retry = new Date(Date.now() + 2 * 60 * 60_000).toUTCString();
+    const until = new Date(retry).toISOString();
+    const denied = await start(['open', 'plus'], { RETRY_AFTER: retry }).done;
+    assert.equal(denied.status, 1);
+    assert.ok(denied.stderr.includes(until), denied.stderr);
+    const events = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(events, [{ event: 'launch', name: 'a' }, { event: 'close', name: 'a' }]);
+    const prune = pruneProfiles(root, async () => assert.fail('unexpected confirmation'),
+      async () => assert.fail('should not contact a profile'));
+    await assert.rejects(prune.next(), error => error instanceof Error && error.message.includes(until));
+    assert.equal(listProfiles(root).length, 2);
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+test('image shares server blocks with pending and new commands, but not ordinary open', async () => {
+  const { temporary, root, trace, start, waitFor } = parallelCli();
+  const a = createNamedProfile(root, 'a'), b = createNamedProfile(root, 'b');
+  const brief = join(temporary, 'brief.txt'), ledger = join(temporary, 'ledger.csv');
+  const hold = join(temporary, 'hold'), signal = join(temporary, 'ready');
+  const image = (name: string) => ['image', brief, join(temporary, name + '.png'), '--profile', name];
+  const retryAt = Date.now() + 2 * 60 * 60_000;
+  const until = new Date(retryAt).toISOString();
+  try {
+    writeFileSync(brief, 'fixture');
+    writeFileSync(ledger, 'kind,value,state\n');
+    for (const profile of [a, b]) writeFileSync(join(profile.path, 'Local State'), '{}');
+    const quota = await start(image(b.name), { IMAGE_LIMIT: '1' }).done;
+    assert.match(quota.stderr, /account usage limit/i);
+    assert.equal(existsSync(join(root, '.gpt-usage-access.json')), false);
+
+    writeFileSync(hold, '1');
+    const pending = start(image(a.name), { HOLD_FILE: hold, SIGNAL_FILE: signal });
+    await waitFor(signal);
+    const denied = await start(image(b.name), { RETRY_AT: String(retryAt) }).done;
+    rmSync(hold);
+    const stopped = await pending.done;
+    assert.match(denied.stderr, /Submission unconfirmed: .*Check chat history/i);
+    assert.match(stopped.stderr, /Not sent:/);
+    for (const result of [denied, stopped]) {
+      assert.equal(result.status, 1);
+      assert.ok(result.stderr.includes(until), result.stderr);
+    }
+
+    const visits = readFileSync(trace, 'utf8');
+    for (const args of [['send'], ['open', 'plus'], ['login'], ['login', '--profile', b.name],
+      ['profiles', 'check', '--profile', a.name], ['profiles', 'sync', ledger], image(a.name)]) {
+      const result = await start(args).done;
+      assert.equal(result.status, 1, args.join(' '));
+      assert.ok(result.stderr.includes(until), result.stderr);
+    }
+    assert.equal(readFileSync(trace, 'utf8'), visits);
+    assert.equal(readFileSync(ledger, 'utf8'), 'kind,value,state\n');
+    assert.equal(listProfiles(root).length, 2);
+    for (const args of [['open'], ['open', '--profile', a.name]]) {
+      const result = await start(args).done;
+      assert.equal(result.status, 0, result.stderr);
+    }
+    const opened = readFileSync(trace, 'utf8').slice(visits.length).trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(opened.map(event => event.name), [a.name, b.name, a.name]);
+    assert.ok(opened.every(event => event.event === 'open' && event.url === 'https://chatgpt.com/#settings/Usage'));
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
 });

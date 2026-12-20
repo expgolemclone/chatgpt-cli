@@ -3,17 +3,14 @@ import { appendFileSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, BusinessAccountError, LoginRequiredError, runChat } from './chat.ts';
+import { accessCooldownMs, availableForVisit, checkAccessCooldown, deferAccess, manualVerification, nextVisitAt, waitForVisit } from './browser/access.ts';
 import { AccessBlockedError, AccountUsageLimitError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
-import { accessCooldownMs, checkAccessCooldown, deferAccess } from './browser/inspect.ts';
 import { assertDedicatedDirectory, listProfiles, removeProfile } from './browser/profiles.ts';
 import { generateSessions, sessionCount, type Prompt } from './prompts/generate.ts';
 import { accountKey, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
 import { tryAcquirePathLock } from './storage/lock.ts';
 
-const minVisitGapMs = 30_000;
-const minSendGapMs = 30_000;
-const pacingJitterMs = 20_000;
 const minReadGapMs = 10_000;
 const readJitterMs = 15_000;
 const minLandingMs = 2_000;
@@ -99,14 +96,9 @@ export async function send(root: string, profileName?: string, seed: string = ra
       throw error;
     }
   };
-  let lastVisitEnd = 0;
+  let lastVisitEnd: number | undefined;
   let lastSend = 0;
   let lastCompleted = 0;
-  const pace = async (since: number, minimumMs: number) => {
-    if (!since) return;
-    const delay = Math.max(0, since + minimumMs + randomInt(pacingJitterMs + 1) - Date.now());
-    if (delay) await setTimeout(delay);
-  };
   const dropBatch = async (batch: (typeof batches)[number]) => {
     const index = batches.indexOf(batch);
     if (index === -1) return;
@@ -144,19 +136,14 @@ export async function send(root: string, profileName?: string, seed: string = ra
             console.error(`${profile.name}: skipped because the profile directory was removed or renamed.`);
             continue;
           }
-          let running = isProfileRunning(profile);
-          if (!running) {
-            await pace(lastVisitEnd, minVisitGapMs);
-            checkSharedAccess();
-            running = isProfileRunning(profile);
-          }
-          if (running) {
+          if (!await availableForVisit(profile, lastVisitEnd)) {
             await dropBatch(batch);
             failed++;
             log('profile-skipped', { ...details, reason: 'in-use' });
             console.error(`${profile.name}: close the dedicated browser before sending.`);
             continue;
           }
+          checkSharedAccess();
           const startSession = () => {
             log('session-started', details);
             console.error(`${profile.name}: session ${details.session}/${sessionCount}.`);
@@ -202,11 +189,13 @@ export async function send(root: string, profileName?: string, seed: string = ra
               return batch.sessions[details.session - 1]!;
             }, {
               ...(expectedEmail && { expectedEmail }),
+              ...manualVerification(browser, event => log('challenge', { ...details, ...event })),
+              beforeRequest: checkSharedAccess,
               beforeSend: async () => {
                 const now = Date.now();
                 const target = Math.max(
                   freshChat ? now + minLandingMs + randomInt(landingJitterMs + 1) : 0,
-                  lastSend ? lastSend + minSendGapMs + randomInt(pacingJitterMs + 1) : 0,
+                  lastSend ? nextVisitAt(lastSend) : 0,
                   lastCompleted ? lastCompleted + minReadGapMs + randomInt(readJitterMs + 1) : 0,
                 );
                 const delay = Math.max(0, target - now);
@@ -216,7 +205,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
               nextSession: async () => {
                 if (batches.length !== 1 || details.session === sessionCount) return;
                 log('session-completed', details);
-                await pace(Date.now(), minVisitGapMs);
+                await waitForVisit(Date.now());
                 checkSharedAccess();
                 details.session++;
                 freshChat = true;
@@ -234,7 +223,6 @@ export async function send(root: string, profileName?: string, seed: string = ra
               },
               onEvent: (event, prompt, round, personalPlan, reasoning) => {
                 if (event === 'sending') {
-                  checkSharedAccess();
                   sentInVisit = true;
                   freshChat = false;
                   lastSend = Date.now();
@@ -251,11 +239,6 @@ export async function send(root: string, profileName?: string, seed: string = ra
                   url: page.url(),
                 });
               },
-              manualVerificationMs: 5 * 60_000,
-              onChallenge: event => {
-                log('challenge', { ...details, ...event });
-                return browser.onChallenge(event);
-              },
             });
             if (sentInVisit) await setTimeout(minClosePauseMs + randomInt(closeJitterMs + 1));
           } catch (error) {
@@ -266,7 +249,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
               };
             } else if (error instanceof AccessBlockedError) {
               stopReason = 'Access blocked; stopping all sends.';
-              const until = deferAccess(root, error.retryAt);
+              const until = await deferAccess(root, error.retryAt);
               stopReason = `Access blocked; stopping all sends until ${until}. Check ChatGPT manually.`;
             }
             throw error;

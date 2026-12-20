@@ -3,7 +3,8 @@ import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm } from 'node:f
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { crc32 } from 'node:zlib';
 import type { Locator } from 'playwright';
-import { AccessBlockedError, CloudflareChallengeError, emailPattern } from './browser/account.ts';
+import { AccessStateError, checkAccessCooldown, deferAccess, manualVerification } from './browser/access.ts';
+import { AccessBlockedError, AccountUsageLimitError, emailPattern } from './browser/account.ts';
 import { launchProfile } from './browser/chromium.ts';
 import { humanClick } from './browser/human.ts';
 import { isProfileRunning } from './browser/processes.ts';
@@ -88,6 +89,8 @@ export async function generateImage(profile: Profile, promptFile: string, destin
     let releaseOutput: (() => Promise<void>) | undefined;
     try {
       assertIdentity(profile);
+      const root = dirname(profile.path);
+      checkAccessCooldown(root);
       if (!lstatSync(join(profile.path, 'Local State'), { throwIfNoEntry: false })?.isFile()) {
         throw new ImageError('Sign in first with chatgpt-cli login --profile NAME, then close the browser.');
       }
@@ -110,11 +113,21 @@ export async function generateImage(profile: Profile, promptFile: string, destin
             ...(emailPattern.test(profile.name) && { expectedEmail: profile.name }),
             references,
             save: turn => downloadImage(turn, output, artifacts),
-          }, { onEvent: event => {
-            if (event === 'sending') { state = 'Submission unconfirmed'; hint = 'No confirmed acknowledgement.'; }
-            if (event === 'sent') { state = 'Sent'; hint = 'Could not confirm the completed image reply.'; }
-            if (event === 'completed') { state = 'PNG saved'; hint = 'Check the saved file and close the dedicated profile.'; }
-          } });
+          }, {
+            ...manualVerification(browser),
+            beforeRequest: () => checkAccessCooldown(root),
+            onEvent: event => {
+              if (event === 'sending') { state = 'Submission unconfirmed'; hint = 'No confirmed acknowledgement.'; }
+              if (event === 'sent') { state = 'Sent'; hint = 'Could not confirm the completed image reply.'; }
+              if (event === 'completed') { state = 'PNG saved'; hint = 'Check the saved file and close the dedicated profile.'; }
+            },
+          });
+        } catch (error) {
+          if (error instanceof AccessBlockedError) {
+            const until = await deferAccess(root, error.retryAt);
+            hint = `Access is restricted until ${until}. Check ChatGPT manually.`;
+          }
+          throw error;
         } finally { await browser.close(); }
       } finally { await rm(artifacts, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
     } finally {
@@ -123,10 +136,8 @@ export async function generateImage(profile: Profile, promptFile: string, destin
     return output;
   } catch (error) {
     // Do not print browser call logs, ledger rows, signed URLs or prompt contents.
-    const reason = state === 'Not sent' && error instanceof CloudflareChallengeError
-      ? 'Cloudflare verification did not clear. Check ChatGPT in the browser, or use --profile NAME for another signed-in Plus profile that already has normal access.'
-      : error instanceof AccessBlockedError ? 'Access is restricted; check ChatGPT manually.'
-      : error instanceof ImageError || error instanceof ProfileNotReadyError ? error.message : hint;
+    const reason = error instanceof ImageError || error instanceof ProfileNotReadyError ||
+      error instanceof AccountUsageLimitError || error instanceof AccessStateError ? error.message : hint;
     throw new Error(`${state}: ${reason}${state === 'Sent' || state === 'Submission unconfirmed' ? ' Check chat history before retrying.' : ''}`, { cause: error });
   }
 }

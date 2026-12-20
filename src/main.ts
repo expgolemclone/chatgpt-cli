@@ -67,12 +67,14 @@ const commands: Record<string, Command> = {
     notes: 'Use --profile to reopen an existing profile instead of creating a new one.',
     async run(root, { profile: name }) {
       await assertStandardUser();
+      const { checkAccessCooldown } = await import('./browser/access.ts');
       const { tryAcquirePathLock, waitForPathLock } = await import('./storage/lock.ts');
       let profile: Profile;
       let releaseProfile: (() => Promise<void>) | undefined;
       if (name === undefined) {
         const releaseRoot = await waitForPathLock(root);
         try {
+          if (lstatSync(root, { throwIfNoEntry: false })) checkAccessCooldown(root);
           profile = createProfile(root);
           releaseProfile = await tryAcquirePathLock(profile.path);
         } finally {
@@ -84,6 +86,7 @@ const commands: Record<string, Command> = {
         releaseProfile = await waitForPathLock(profile.path);
       }
       try {
+        checkAccessCooldown(root);
         await openProfile(profile, 'https://chatgpt.com/');
       } finally {
         await releaseProfile();
@@ -119,7 +122,7 @@ const commands: Record<string, Command> = {
       plus: {
         description: 'Open one profile after confirming its current personal Plus plan.',
         options: { notify: flags.notify },
-        notes: 'Checks closed Edge profiles. Existing browser windows are not closed.',
+        notes: 'Checks closed Edge profiles only. Waits 30-50 seconds between visits, including before reopening the verified profile.',
         async run(root) {
           await assertStandardUser();
           const { openPlusProfile } = await import('./browser/plus.ts');

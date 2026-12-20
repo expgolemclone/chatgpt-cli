@@ -11,6 +11,7 @@ const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 const mainUrl = new URL('../src/main.ts', import.meta.url).href;
 const plusUrl = new URL('../src/browser/plus.ts', import.meta.url).href;
 const inspectUrl = new URL('../src/browser/inspect.ts', import.meta.url).href;
+const accessUrl = new URL('../src/browser/access.ts', import.meta.url).href;
 const profilesUrl = new URL('../src/browser/profiles.ts', import.meta.url).href;
 
 function fixture() {
@@ -60,15 +61,22 @@ function fixture() {
         if (specifier === './inspect.ts' && context.parentURL === ${JSON.stringify(plusUrl)}) return { url: 'fixture:inspect', shortCircuit: true };
         if (specifier === './processes.ts') return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === 'koffi' && context.parentURL === ${JSON.stringify(mainUrl)}) return { url: 'fixture:notify', shortCircuit: true };
-        if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(inspectUrl)}) return { url: 'fixture:timers', shortCircuit: true };
+        if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(accessUrl)}) return { url: 'fixture:timers', shortCircuit: true };
         return next(specifier, context);
       },
       load(url, context, next) {
         const sources = ${JSON.stringify({ 'fixture:browser': browser, 'fixture:inspect': inspect,
           'fixture:processes': processes, 'fixture:notify': notify,
-          'fixture:timers': `import { appendFileSync } from 'node:fs';
+          'fixture:timers': `import { appendFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const now = Date.now();
+Date.now = () => now;
 export async function setTimeout(ms) {
   appendFileSync(process.env.TRACE, JSON.stringify({ event: 'sleep', ms }) + '\\n');
+  if (process.env.BUSY_DURING_WAIT) process.env.IN_USE = process.env.BUSY_DURING_WAIT;
+  if (process.env.BLOCK_DURING_WAIT) writeFileSync(
+    join(process.env.LOCALAPPDATA, 'chatgpt-cli', 'edge-profiles', '.gpt-usage-access.json'),
+    JSON.stringify({ next_allowed_at: process.env.BLOCK_DURING_WAIT }));
 }` })};
         return Object.hasOwn(sources, url) ? { format: 'module', source: sources[url], shortCircuit: true } : next(url, context);
       },
@@ -78,7 +86,7 @@ export async function setTimeout(ms) {
     ['--import', pathToFileURL(preload).href, cli, 'open', 'plus', ...(notify ? ['--notify'] : [])], {
       encoding: 'utf8', timeout: 15_000, env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...settings },
     });
-  const traces = (): { event: string; name: string; url?: string }[] => existsSync(trace)
+  const traces = (): { event: string; name: string; url?: string; ms?: number }[] => existsSync(trace)
     ? readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   return { directory, root, logs: join(base, 'logs'), run, traces, dispose: () => rmSync(directory, { recursive: true, force: true }) };
 }
@@ -101,6 +109,10 @@ test('Plus opening checks actual plans and leaves in-use profiles alone', () => 
       { event: 'inspect', name: plus.name },
       { event: 'open', name: plus.name, url: 'https://chatgpt.com/' },
     ]);
+    assert.deepEqual(f.traces().map(trace => trace.event), ['inspect', 'sleep', 'inspect', 'sleep', 'open']);
+    for (const { ms } of f.traces().filter(trace => trace.event === 'sleep')) {
+      assert.ok(ms !== undefined && ms >= 30_000 && ms <= 50_000, `Unexpected visit gap: ${ms}`);
+    }
     assert.ok(existsSync(inUse.path));
   } finally { f.dispose(); }
 });
@@ -134,21 +146,41 @@ test('Plus opening skips locked profiles without pacing and prioritizes previous
       { event: 'inspect', name: plus.name },
       { event: 'open', name: plus.name, url: 'https://chatgpt.com/' },
     ]);
-    assert.equal(f.traces().filter(trace => trace.event === 'sleep').length, 1);
+    assert.equal(f.traces().filter(trace => trace.event === 'sleep').length, 2);
 
     rmSync(join(f.directory, 'trace.jsonl'));
     const immediate = f.run({ IN_USE: JSON.stringify([downgraded.name]), INSPECTIONS: JSON.stringify({
       [plus.name]: inspection('plus'),
     }) });
     assert.equal(immediate.status, 0, immediate.stdout + immediate.stderr);
-    assert.equal(f.traces().some(trace => trace.event === 'sleep'), false);
-    assert.deepEqual(f.traces(), [
-      { event: 'inspect', name: plus.name },
-      { event: 'open', name: plus.name, url: 'https://chatgpt.com/' },
-    ]);
+    assert.deepEqual(f.traces().map(trace => trace.event), ['inspect', 'sleep', 'open']);
+    assert.equal(f.traces()[0]!.name, plus.name);
   } finally {
     await releaseBusy?.();
     f.dispose();
+  }
+});
+
+test('Plus rechecks profile ownership and shared blocks after waiting, before either next visit', () => {
+  for (const mode of ['busy', 'block-open', 'block-inspect']) {
+    const f = fixture();
+    try {
+      const first = createNamedProfile(f.root, 'a-first');
+      const next = createNamedProfile(f.root, 'b-next');
+      const until = new Date(Date.now() + 60 * 60_000).toISOString();
+      const result = f.run({
+        INSPECTIONS: JSON.stringify({
+          [first.name]: inspection(mode === 'block-inspect' ? '無料' : 'plus'),
+          [next.name]: inspection('plus'),
+        }),
+        ...(mode === 'busy' ? { BUSY_DURING_WAIT: JSON.stringify([first.name, next.name]) }
+          : { BLOCK_DURING_WAIT: until }),
+      });
+      assert.equal(result.status, 1, mode);
+      if (mode === 'busy') assert.match(result.stderr, /Close dedicated browser/);
+      else assert.ok(result.stderr.includes(until), result.stderr);
+      assert.deepEqual(f.traces().map(trace => trace.event), ['inspect', 'sleep']);
+    } finally { f.dispose(); }
   }
 });
 
@@ -220,7 +252,7 @@ test('unknown, in-use, blocked, or changed profiles cannot be opened as Plus', (
     const unknown = f.run({ IN_USE: JSON.stringify([second.name]) });
     assert.equal(unknown.status, 1);
     assert.match(unknown.stderr, /No currently signed-in personal Plus.*Close dedicated browser/);
-    assert.equal(f.traces().some(trace => trace.event === 'open'), false);
+    assert.deepEqual(f.traces().map(trace => trace.event), ['inspect']);
     rmSync(join(f.directory, 'trace.jsonl'));
     const blocked = f.run({ INSPECTIONS: JSON.stringify({ [first.name]: inspection('plus', 'logged_in', 'profile:access_blocked') }) });
     assert.equal(blocked.status, 1);

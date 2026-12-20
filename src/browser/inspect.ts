@@ -1,11 +1,12 @@
 import { lstatSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { Page } from 'playwright';
-import { AccessBlockedError, assertAccess, emailPattern, isAllowedOrigin, isLoginSurface, observeAccount, type AccessOptions, type Account } from './account.ts';
+import { AccessStateError, availableForVisit, checkAccessCooldown, claimAccess, deferAccess, manualVerification } from './access.ts';
+import { AccountUsageLimitError, accessBlock, assertAccess, emailPattern, isAllowedOrigin, isLoginSurface, observeAccount,
+  type AccessOptions, type Account } from './account.ts';
 import { launchProfile } from './chromium.ts';
-import { assertDedicatedDirectory, assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
-import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
+import { assertDedicatedDirectory, assertIdentity, type Profile } from './profiles.ts';
 import { tryAcquirePathLock, waitForPathLock } from '../storage/lock.ts';
 
 export interface Inspection {
@@ -47,41 +48,6 @@ export function classifyProfile(account: Account, loginVisible: boolean, expecte
   return result('logged_out', 'login_surface_without_authenticated_identity');
 }
 
-function nextAccessTime(path: string): number {
-  assertProfileDirectory(path, true);
-  const document = readRegularFile(join(path, '.gpt-usage-access.json'));
-  if (document === undefined) return 0;
-  let next: unknown;
-  try { next = (JSON.parse(document) as { next_allowed_at?: unknown }).next_allowed_at; }
-  catch { throw new InspectionError('access_state_invalid'); }
-  if (typeof next !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(next) || !Number.isFinite(Date.parse(next))) {
-    throw new InspectionError('access_state_invalid');
-  }
-  return Date.parse(next);
-}
-
-function writeAccessState(path: string, nextAllowed: number): string {
-  const until = new Date(nextAllowed).toISOString();
-  replaceRegularFile(join(path, '.gpt-usage-access.json'), JSON.stringify({ next_allowed_at: until }));
-  return until;
-}
-
-export function checkAccessCooldown(path: string, now = Date.now()): void {
-  const next = nextAccessTime(path);
-  if (now < next) throw new InspectionError('access_cooldown_until_' + new Date(next).toISOString());
-}
-
-export function claimAccess(path: string, now = Date.now()): void {
-  checkAccessCooldown(path, now);
-  writeAccessState(path, now + 5 * 60_000);
-}
-
-export const accessCooldownMs = 30 * 60_000;
-
-export function deferAccess(path: string, retryAt = 0): string {
-  return writeAccessState(path, Math.max(nextAccessTime(path), Date.now() + accessCooldownMs, retryAt));
-}
-
 /** Classify the current page only after navigation, access, and login signals settle. */
 export async function inspectPage(page: Page, account: Account, origin: string,
   options: AccessOptions & { readyTimeoutMs?: number } = {}, expectedEmail?: string): Promise<Inspection> {
@@ -121,6 +87,7 @@ export async function inspectPage(page: Page, account: Account, origin: string,
 /** Observe one profile without submitting messages or issuing private API requests. */
 export async function observeProfile(profile: Profile, options: AccessOptions & { url?: string; readyTimeoutMs?: number } = {},
   expectedEmail?: string): Promise<Inspection> {
+  const root = dirname(profile.path);
   let stage = 'browser_launch';
   let browser: Awaited<ReturnType<typeof launchProfile>> | undefined;
   let observation: ReturnType<typeof observeAccount> | undefined;
@@ -131,14 +98,23 @@ export async function observeProfile(profile: Profile, options: AccessOptions & 
     page.setDefaultTimeout(5000);
     const url = options.url ?? 'https://chatgpt.com/#settings/Account';
     const origin = new URL(url).origin;
-    observation = observeAccount(page, origin, options.onChallenge);
+    const { onChallenge, ...settings } = options;
+    const access = { ...manualVerification(browser, onChallenge), ...settings };
+    observation = observeAccount(page, origin, access.onChallenge);
     stage = 'profile';
+    checkAccessCooldown(root);
     const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     if (!response) throw new InspectionError('navigation_http_none');
-    return await inspectPage(page, observation.account, origin, options, expectedEmail);
+    return await inspectPage(page, observation.account, origin, access, expectedEmail);
   } catch (error) {
-    const reason = observation?.account.block ? `http_${observation.account.block.status}`
-      : observation?.account.challenges?.size || error instanceof AccessBlockedError ? 'access_blocked'
+    if (error instanceof AccessStateError) throw error;
+    const blocked = observation && accessBlock(observation.account, stage, error);
+    if (blocked) {
+      const until = await deferAccess(root, blocked.retryAt);
+      const reason = observation?.account.block ? `http_${observation.account.block.status}` : 'access_blocked';
+      return result('unknown', `${stage}:${reason}_until_${until}`);
+    }
+    const reason = error instanceof AccountUsageLimitError ? 'usage_limit'
       : error instanceof InspectionError ? error.message : error instanceof Error ? error.name : 'Error';
     return result('unknown', `${stage}:${reason}`);
   } finally {
@@ -148,16 +124,15 @@ export async function observeProfile(profile: Profile, options: AccessOptions & 
 }
 
 export async function inspectProfile(profile: Profile, options: AccessOptions & { url?: string; readyTimeoutMs?: number } = {}): Promise<Inspection> {
+  checkAccessCooldown(dirname(profile.path));
   try {
     assertIdentity(profile);
     claimAccess(profile.path);
   } catch (error) {
-    const reason = error instanceof InspectionError ? error.message : error instanceof Error ? error.name : 'Error';
+    const reason = error instanceof AccessStateError ? error.message : error instanceof Error ? error.name : 'Error';
     return result('unknown', `browser_launch:${reason}`);
   }
-  const inspection = await observeProfile(profile, options, emailPattern.test(profile.name) ? profile.name : undefined);
-  if (/http_(403|429)|access_blocked/.test(inspection.reason)) deferAccess(profile.path);
-  return inspection;
+  return observeProfile(profile, options, emailPattern.test(profile.name) ? profile.name : undefined);
 }
 
 export const profileInUse = result('unknown', 'profile_in_use');
@@ -169,24 +144,25 @@ export async function* inspectProfiles<T>(
   apply: (profile: Profile, inspection: Inspection) => Promise<T>,
   contention: 'skip' | 'wait' = 'skip',
 ) {
-  const { isProfileRunning } = await import('./processes.ts');
   let finished: number | undefined;
   for (const profile of profiles) {
     assertDedicatedDirectory(profile.path, false);
     if (!lstatSync(profile.path, { throwIfNoEntry: false })) continue;
-    if (finished !== undefined) await setTimeout(Math.max(0, 30_000 - (Date.now() - finished)));
+    const root = dirname(profile.path);
     const release = contention === 'wait' ? await waitForPathLock(profile.path) : await tryAcquirePathLock(profile.path);
     let outcome: T;
     try {
       if (contention === 'skip' && !lstatSync(profile.path, { throwIfNoEntry: false })) continue;
-      if (release) assertIdentity(profile);
-      const inspection = !release || isProfileRunning(profile) ? profileInUse : await inspect(profile);
+      const available = release && await availableForVisit(profile, finished);
+      if (available) checkAccessCooldown(root);
+      const inspection = available ? await inspect(profile) : profileInUse;
       if (inspection.reason !== 'profile_in_use') finished = Date.now();
       if (!['logged_in', 'logged_out', 'unknown'].includes(inspection.status) ||
           !['無料', 'plus', '不明'].includes(inspection.state)) throw new Error('Invalid profile inspection.');
-      if (/http_(403|429)|access_cooldown|access_blocked/.test(inspection.reason)) {
+      if (/http_(403|429)|access_cooldown|access_blocked|access_state_invalid/.test(inspection.reason)) {
         throw new Error('Access rejected or cooling down. Remaining profiles were not contacted. ' + inspection.reason);
       }
+      if (available) checkAccessCooldown(root);
       outcome = await apply(profile, inspection);
     } finally {
       await release?.();

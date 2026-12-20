@@ -11,6 +11,7 @@ import { acquirePathLock } from '../src/storage/lock.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 const sendUrl = new URL('../src/send.ts', import.meta.url).href;
+const accessUrl = new URL('../src/browser/access.ts', import.meta.url).href;
 
 function fixture() {
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-send-');
@@ -76,6 +77,7 @@ function fixture() {
       while (prompts) {
         for (const [turn, prompt] of prompts.entries()) {
           await options.beforeSend?.();
+          options.beforeRequest();
           options.onEvent?.('sending', prompt, turn + 1, plan, reasoning);
           if (process.env.FIXTURE_LOGOUT_AFTER_SEND === page.name) throw new LoginRequiredError('signed out');
           options.onEvent?.('sent', prompt, turn + 1, plan, reasoning);
@@ -99,9 +101,11 @@ function fixture() {
     registerHooks({
       resolve(specifier, context, next) {
         if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') return { url: 'fixture:edge', shortCircuit: true };
-        if (specifier === './browser/processes.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:processes', shortCircuit: true };
+        if (specifier === './browser/processes.ts' || specifier === './processes.ts') return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:chat', shortCircuit: true };
-        if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:pacing', shortCircuit: true };
+        if (specifier === 'node:timers/promises' && ${JSON.stringify([sendUrl, accessUrl])}.includes(context.parentURL)) {
+          return { url: 'fixture:pacing', shortCircuit: true };
+        }
         return next(specifier, context);
       },
       load(url, context, next) {
