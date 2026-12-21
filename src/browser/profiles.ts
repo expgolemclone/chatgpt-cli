@@ -85,6 +85,10 @@ export function listProfiles(root: string, name?: string): Profile[] {
     ids.add(id);
     profiles.push({ name: entry.name, path, id });
   }
+  return selectProfiles(profiles, name);
+}
+
+export function selectProfiles(profiles: Profile[], name?: string): Profile[] {
   if (name === undefined) return profiles;
   const matches = profiles.filter(profile => profile.name.toLowerCase() === name.toLowerCase());
   if (!matches.length) throw new Error(`No profile named "${name}". Run chatgpt-cli profiles to see available names.`);

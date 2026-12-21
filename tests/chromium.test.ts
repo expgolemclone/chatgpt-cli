@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import childProcess, { ChildProcess } from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough } from 'node:stream';
 import { chromium, type Browser, type Page } from 'playwright';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { visitPages } from '../src/browser/browse.ts';
 import { launchProfile, parseEndpoint } from '../src/browser/chromium.ts';
 import { showOfferNotice } from '../src/browser/offer.ts';
 import { createProfile } from '../src/browser/profiles.ts';
@@ -43,14 +45,32 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-test('reopening a dedicated Edge profile starts with one fresh tab', async () => {
+test('Edge browses only selected HTML, skips redirects and failures, then reopens with one fresh tab', async t => {
+  const requested: string[] = [];
+  const server = createServer((request, response) => {
+    requested.push(request.url!);
+    if (request.url === '/redirect') return response.writeHead(302, { location: '/unplanned' }).end();
+    if (request.url === '/missing') return response.writeHead(404).end();
+    if (request.url === '/file') return response.writeHead(200, { 'content-type': 'application/pdf' }).end();
+    response.writeHead(200, { 'content-type': 'text/html' }).end(
+      '<title>Article</title><script>location.href="/script"</script><iframe src="/frame"></iframe><img src="/image">');
+  });
+  server.listen(0, '127.0.0.1');
+  t.after(() => { server.close(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const paths = ['/first', '/redirect', '/missing', '/file', '/last'];
+  const urls = paths.map(path => `http://127.0.0.1:${address.port}${path}`);
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-startup-');
   try {
     const profile = createProfile(directory);
     const first = await launchProfile(profile);
     try {
       assert.equal(isProfileRunning(profile), true);
-      await first.page.goto('data:text/html,<title>previous tab</title>');
+      assert.deepEqual(await visitPages(first.page, urls), [urls[0], urls.at(-1)]);
+      assert.equal(await first.page.title(), 'Article');
+      assert.deepEqual(requested, paths);
     } finally { await first.close(); }
 
     const next = await launchProfile(profile);

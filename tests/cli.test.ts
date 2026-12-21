@@ -28,7 +28,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       assert.equal(unattendedPrune.status, 1, unattendedPrune.stderr);
       assert.match(unattendedPrune.stderr, /requires an interactive terminal/);
       assert.equal(existsSync(localAppData), false);
-      for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus']]) {
+      for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus'], ['profiles', 'browse', '--dry-run']]) {
         const result = run(...args);
         assert.equal(result.status, 1, result.stdout + result.stderr);
         assert.match(result.stderr, /Run chatgpt-cli login/);
@@ -57,6 +57,27 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       assert.deepEqual(JSON.parse(single.stdout).profiles.map((profile: { name: string }) => profile.name), [names[0]]);
       for (const name of [profiles[0]!.path, 'free', 'unmarked', 'archive', '../gpt-usage']) {
         assert.match(run('send', '--dry-run', '--profile', name).stderr, /No profile named/);
+      }
+      assert.equal(existsSync(logs), false);
+      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
+    });
+
+    await t.test('browse requires explicit live scope and reproduces a read-only preview for one profile', () => {
+      const browse = (...args: string[]) => run('profiles', 'browse', ...args);
+      assert.match(browse().stderr, /--profile NAME or --all/);
+      assert.match(browse('--all', '--profile', names[0]!).stderr, /not both/);
+      assert.match(browse('--profile', 'unmarked').stderr, /No profile named/);
+      const preview = JSON.parse(browse('--dry-run').stdout) as {
+        seed: string; profiles: { name: string; pages: { topic: string; url: string }[] }[];
+      };
+      assert.deepEqual(preview.profiles.map(p => p.name), names);
+      const domains = preview.profiles.flatMap(profile => profile.pages.map(p => new URL(p.url).hostname));
+      assert.equal(new Set(domains).size, domains.length);
+      for (const { name, pages } of preview.profiles) {
+        assert.ok(pages.length >= 3 && pages.length <= 5);
+        assert.equal(new Set(pages.map(p => p.topic)).size, pages.length);
+        const single = browse('--dry-run', '--profile', name.toUpperCase(), '--seed', preview.seed);
+        assert.deepEqual(JSON.parse(single.stdout).profiles, [{ name, pages }]);
       }
       assert.equal(existsSync(logs), false);
       for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
@@ -101,7 +122,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       writeFileSync(ledger, csv);
       for (const args of [
         ['profiles', 'check', '--profile', names[0]!], ['profiles', 'sync', ledger],
-        ['profiles', 'prune'], ['send'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
+        ['profiles', 'browse', '--all'], ['profiles', 'prune'], ['send'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
       ]) {
         const result = spawnSync(process.execPath, ['--import', pathToFileURL(elevated).href, cli, ...args],
           { encoding: 'utf8', timeout: 10_000, env });
@@ -241,7 +262,7 @@ function parallelCli() {
   return { temporary, root, trace, start, waitFor };
 }
 
-test('parallel login, open, profiles check, and image commands coordinate per profile without global blocking', async () => {
+test('parallel login, open, browse, profiles check, and image commands coordinate per profile without global blocking', async () => {
   const { temporary, root, trace, start, waitFor } = parallelCli();
   let releaseLocked: (() => Promise<void>) | undefined;
   try {
@@ -280,6 +301,9 @@ test('parallel login, open, profiles check, and image commands coordinate per pr
     assert.equal(openAll.status, 0, openAll.stderr);
     assert.doesNotMatch(openAll.stdout, /busy|plus-a|plus-b/);
     assert.match(openAll.stdout, /未ログイン-001/);
+    const browse = await start(['profiles', 'browse', '--all'], { IN_USE: JSON.stringify(logins) }).done;
+    assert.equal(browse.status, 0, browse.stderr);
+    assert.match(browse.stdout, /0 pages visited, 5 profiles skipped/);
 
     rmSync(holdB);
     const resB = await imgB.done;

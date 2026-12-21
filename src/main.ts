@@ -8,8 +8,9 @@ import { createProfile, listProfiles, profileRoot, type Profile } from './browse
 
 const flags = {
   profile: { type: 'string', metavar: 'NAME', description: 'Use one name from chatgpt-cli profiles.' },
-  'dry-run': { type: 'boolean', description: 'Preview profiles and prompts without opening browsers or writing files.' },
-  seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview while profiles and send history are unchanged.' },
+  all: { type: 'boolean', description: 'Browse all available dedicated Edge profiles.' },
+  'dry-run': { type: 'boolean', description: 'Preview the plan without opening browsers or writing files.' },
+  seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview with unchanged inputs.' },
   reference: { type: 'string', multiple: true, metavar: 'IMAGE', description: 'Attach a local PNG, JPEG, or WebP. Repeat for more images.' },
   notify: { type: 'boolean', description: 'Show an error dialog when opening fails.' },
   help: { type: 'boolean', short: 'h', description: 'Show this help.' },
@@ -133,13 +134,28 @@ const commands: Record<string, Command> = {
     },
   },
   profiles: {
-    description: 'List profile names, or check, sync, or prune them.',
+    description: 'List profile names, or browse, check, sync, or prune them.',
     notes: 'Only marked profiles in the dedicated Edge collection are used.',
     run(root) {
       const profiles = listProfiles(root);
       console.log(profiles.length ? profiles.map(profile => profile.name).join('\n') : noProfiles);
     },
     subcommands: {
+      browse: {
+        description: 'Visit 3-5 public pages per dedicated Edge profile without using search engines.',
+        options: { profile: flags.profile, all: flags.all, 'dry-run': flags['dry-run'], seed: flags.seed },
+        notes: [
+          'Use --profile NAME or --all to browse. --dry-run alone previews all profiles.',
+          'The same --seed and profile collection reproduce the preview. Sites are drawn without replacement while enough topics remain.',
+          'Visits change Edge browsing history. In-use profiles, redirects and unavailable pages are skipped.',
+        ].join('\n'),
+        async run(root, { profile: name, all, 'dry-run': dryRun, seed }) {
+          if (all && name) throw new Error('Use either --profile NAME or --all, not both.');
+          if (!dryRun && !all && !name) throw new Error('Use --profile NAME or --all to browse, or --dry-run to preview.');
+          const { browse } = await import('./browser/browse.ts');
+          await browse(root, name, seed, dryRun);
+        },
+      },
       check: {
         description: 'Check one profile for sign-in and its personal plan.',
         options: { profile: flags.profile },
