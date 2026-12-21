@@ -11,6 +11,7 @@ const flags = {
   all: { type: 'boolean', description: 'Browse all available dedicated Edge profiles.' },
   'dry-run': { type: 'boolean', description: 'Preview the plan without opening browsers or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview with unchanged inputs.' },
+  'with-browse': { type: 'boolean', description: 'Visit 3-5 public pages once per profile before opening ChatGPT.' },
   reference: { type: 'string', multiple: true, metavar: 'IMAGE', description: 'Attach a local PNG, JPEG, or WebP. Repeat for more images.' },
   notify: { type: 'boolean', description: 'Show an error dialog when opening fails.' },
   help: { type: 'boolean', short: 'h', description: 'Show this help.' },
@@ -212,9 +213,10 @@ const commands: Record<string, Command> = {
   },
   send: {
     description: 'Send fictional enterprise case studies to signed-in Free and Plus profiles.',
-    options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed },
+    options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed, 'with-browse': flags['with-browse'] },
     notes: [
       'Start with --dry-run. Close dedicated Edge profile windows before sending.',
+      '--with-browse changes Edge history before live account checks. Unavailable pages are skipped. If none load, that profile will not send.',
       'Each profile gets 5 sessions of 5 questions on engineering, data systems, Codex, API costs, and ChatGPT Business. Visits and submissions are spaced by at least 30 seconds plus jitter.',
       'Confirmed signed-out profiles are deleted, including their browser data. In-use and uncertain profiles are kept.',
       'Only personal Free and Plus accounts without an active Business, Team or Enterprise workspace are eligible, even with --profile.',
@@ -227,9 +229,9 @@ const commands: Record<string, Command> = {
       'HTTP 403/429 and request throttling stop all sends. Cloudflare verification stops all sends if unresolved or challenged five times in a row.',
       'Shared access blocks last at least 30 minutes, longer if requested by the server.',
     ].join('\n'),
-    async run(root, { profile: name, seed, 'dry-run': dryRun }) {
+    async run(root, { profile: name, seed, 'dry-run': dryRun, 'with-browse': withBrowse }) {
       const { send } = await import('./send.ts');
-      await send(root, name, seed, dryRun);
+      await send(root, name, seed, dryRun, withBrowse);
     },
   },
   image: {

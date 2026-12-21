@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Page } from 'playwright';
+import type { Page, Route } from 'playwright';
 import { availableForVisit } from './access.ts';
 import { assertStandardUser, launchProfile } from './chromium.ts';
 import { listProfiles, selectProfiles } from './profiles.ts';
@@ -7,9 +7,11 @@ import { planPages } from './topics.ts';
 import { tryAcquirePathLock } from '../storage/lock.ts';
 
 /** Allow just the planned document. Playwright's normal route.continue() would also follow unlisted redirects. */
-export async function visitPages(page: Page, urls: string[]): Promise<string[]> {
+export async function visitPages(page: Page, urls: string[], afterVisit?: () => Promise<void>): Promise<string[]> {
+  const context = page.context();
   let pending: string | undefined;
-  await page.context().route('**/*', async (route, request) => {
+  const onlyPlanned = async (route: Route) => {
+    const request = route.request();
     if (request.url() !== pending || request.method() !== 'GET' || !request.isNavigationRequest() ||
         request.frame() !== page.mainFrame()) return route.abort('aborted');
     pending = undefined;
@@ -24,20 +26,28 @@ export async function visitPages(page: Page, urls: string[]): Promise<string[]> 
     } finally {
       await response.dispose();
     }
-  });
+  };
 
   const visited: string[] = [];
-  for (const url of urls) {
-    pending = url;
-    try {
-      const response = await page.goto(url, { waitUntil: 'load', timeout: 15_000 });
-      if (!pending && response?.ok() && page.url() === url) visited.push(url);
-    } catch (error) {
-      if (page.isClosed() || !(error instanceof Error) ||
-          (error.name !== 'TimeoutError' && !error.message.includes('net::ERR_'))) throw error;
+  await context.route('**/*', onlyPlanned);
+  try {
+    for (const url of urls) {
+      pending = url;
+      try {
+        const response = await page.goto(url, { waitUntil: 'load', timeout: 15_000 });
+        if (!pending && response?.ok() && page.url() === url) visited.push(url);
+      } catch (error) {
+        if (page.isClosed() || !(error instanceof Error) ||
+            (error.name !== 'TimeoutError' && !error.message.includes('net::ERR_'))) throw error;
+      }
+      // Keep the network restriction active while the last article is still on screen.
+      await afterVisit?.();
     }
+    return visited;
+  } finally {
+    // The same tab must be able to load ChatGPT and submit requests after browsing.
+    await context.unroute('**/*', onlyPlanned);
   }
-  return visited;
 }
 
 export async function browse(root: string, name?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {

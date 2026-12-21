@@ -5,16 +5,17 @@ import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, BusinessAccountError, LoginRequiredError, runChat } from './chat.ts';
 import { accessCooldownMs, availableForVisit, checkAccessCooldown, deferAccess, manualVerification, nextVisitAt, waitForVisit } from './browser/access.ts';
 import { AccessBlockedError, AccountUsageLimitError, emailPattern } from './browser/account.ts';
+import { visitPages } from './browser/browse.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
-import { assertDedicatedDirectory, listProfiles, removeProfile } from './browser/profiles.ts';
+import { assertDedicatedDirectory, listProfiles, removeProfile, selectProfiles } from './browser/profiles.ts';
+import { planPages } from './browser/topics.ts';
 import { generateSessions, sessionCount, type Prompt } from './prompts/generate.ts';
 import { accountKey, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
 import { tryAcquirePathLock } from './storage/lock.ts';
 
 const minReadGapMs = 10_000;
 const readJitterMs = 15_000;
-const minLandingMs = 2_000;
-const landingJitterMs = 3_000;
+const landingDelayMs = () => randomInt(2_000, 5_001);
 const minClosePauseMs = 3_000;
 const closeJitterMs = 4_000;
 const dayMs = 24 * 60 * 60_000;
@@ -26,10 +27,11 @@ class SkipAccountError extends Error {
   }
 }
 
-export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {
+export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false, withBrowse = false): Promise<void> {
   const startedAt = Date.now();
   const base = dirname(root);
-  const selectedProfiles = listProfiles(root, profileName);
+  const collection = listProfiles(root);
+  const selectedProfiles = selectProfiles(collection, profileName);
   if (!selectedProfiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
   const logs = join(base, 'logs');
   if (!dryRun) {
@@ -51,12 +53,14 @@ export async function send(root: string, profileName?: string, seed: string = ra
     deferred.push({ profile: profile.name, profileId: profile.id, reason: latest.result });
     return false;
   });
+  const pagesById = withBrowse ? planPages(collection, seed) : undefined;
   const usedCases = new Set<string>();
   if (dryRun) {
     console.log(JSON.stringify({
       seed,
       profiles: profiles.map(profile => ({
         name: profile.name,
+        pages: pagesById?.get(profile.id),
         sessions: generateSessions(profile.id, seed, promptHistoryFor(history, profile), usedCases),
       })),
       ...(deferred.length && { deferred: deferred.map(({ profile, reason }) => ({ name: profile, reason })) }),
@@ -79,7 +83,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
   const log = (event: string, details: Record<string, unknown> = {}) => {
     appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...details }) + '\n', 'utf8');
   };
-  log('started', { command: 'send', seed, profiles: selectedProfiles.length, logFile });
+  log('started', { command: 'send', seed, ...(withBrowse && { withBrowse }), profiles: selectedProfiles.length, logFile });
   for (const entry of deferred) {
     log('profile-deferred', entry);
     console.error(entry.until ? `${entry.profile}: usage limit until ${entry.until}.`
@@ -95,6 +99,10 @@ export async function send(root: string, profileName?: string, seed: string = ra
       stopReason = 'Shared access check failed; stopping all sends.';
       throw error;
     }
+  };
+  const waitForNextVisit = async () => {
+    await waitForVisit(Date.now());
+    checkSharedAccess();
   };
   let lastVisitEnd: number | undefined;
   let lastSend = 0;
@@ -148,11 +156,21 @@ export async function send(root: string, profileName?: string, seed: string = ra
             log('session-started', details);
             console.error(`${profile.name}: session ${details.session}/${sessionCount}.`);
           };
-          startSession();
           visited = true;
           const browser = await launchProfile(profile);
           try {
             const { page } = browser;
+            if (pagesById && details.session === 1) {
+              const urls = pagesById.get(profile.id)!.map(item => item.url);
+              log('browse-started', { ...details, planned: urls.length });
+              await setTimeout(landingDelayMs());
+              checkSharedAccess();
+              const loaded = await visitPages(page, urls, waitForNextVisit);
+              log('browse-completed', { ...details, visited: loaded.length, planned: urls.length });
+              console.error(`${profile.name}: visited ${loaded.length}/${urls.length} pages.`);
+              if (!loaded.length) throw new Error('No public pages loaded; not sending.');
+            }
+            startSession();
             const expectedEmail = batch.email ?? (emailPattern.test(profile.name) ? profile.name : undefined);
             // An offer can obscure the composer. Reserve the same verified account before either interaction.
             const prepareBatch = async (email: string) => {
@@ -194,7 +212,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
               beforeSend: async () => {
                 const now = Date.now();
                 const target = Math.max(
-                  freshChat ? now + minLandingMs + randomInt(landingJitterMs + 1) : 0,
+                  freshChat ? now + landingDelayMs() : 0,
                   lastSend ? nextVisitAt(lastSend) : 0,
                   lastCompleted ? lastCompleted + minReadGapMs + randomInt(readJitterMs + 1) : 0,
                 );
@@ -205,8 +223,7 @@ export async function send(root: string, profileName?: string, seed: string = ra
               nextSession: async () => {
                 if (batches.length !== 1 || details.session === sessionCount) return;
                 log('session-completed', details);
-                await waitForVisit(Date.now());
-                checkSharedAccess();
+                await waitForNextVisit();
                 details.session++;
                 freshChat = true;
                 startSession();

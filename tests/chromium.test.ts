@@ -45,10 +45,13 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
-test('Edge browses only selected HTML, skips redirects and failures, then reopens with one fresh tab', async t => {
+test('Edge restricts only the browse phase, then allows submissions in the same tab and reopens cleanly', async t => {
   const requested: string[] = [];
   const server = createServer((request, response) => {
     requested.push(request.url!);
+    if (request.url === '/chat') return response.writeHead(200, { 'content-type': 'text/html' }).end(
+      '<script>document.title = "Ready"</script>');
+    if (request.url === '/submit' && request.method === 'POST') return response.writeHead(204).end();
     if (request.url === '/redirect') return response.writeHead(302, { location: '/unplanned' }).end();
     if (request.url === '/missing') return response.writeHead(404).end();
     if (request.url === '/file') return response.writeHead(200, { 'content-type': 'application/pdf' }).end();
@@ -61,7 +64,8 @@ test('Edge browses only selected HTML, skips redirects and failures, then reopen
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const paths = ['/first', '/redirect', '/missing', '/file', '/last'];
-  const urls = paths.map(path => `http://127.0.0.1:${address.port}${path}`);
+  const origin = `http://127.0.0.1:${address.port}`;
+  const urls = paths.map(path => origin + path);
   const directory = mkdtempSync('C:/dev/tmp/chatgpt-startup-');
   try {
     const profile = createProfile(directory);
@@ -71,6 +75,12 @@ test('Edge browses only selected HTML, skips redirects and failures, then reopen
       assert.deepEqual(await visitPages(first.page, urls), [urls[0], urls.at(-1)]);
       assert.equal(await first.page.title(), 'Article');
       assert.deepEqual(requested, paths);
+      await first.page.goto(origin + '/chat');
+      assert.equal(await first.page.title(), 'Ready');
+      assert.equal(await first.page.evaluate(async () => (await fetch('/submit', { method: 'POST' })).status), 204);
+      await assert.rejects(visitPages(first.page, urls, async () => { throw new Error('cooldown'); }), /cooldown/);
+      await first.page.goto(origin + '/chat');
+      assert.equal(await first.page.title(), 'Ready');
     } finally { await first.close(); }
 
     const next = await launchProfile(profile);
