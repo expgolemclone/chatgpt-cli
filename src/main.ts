@@ -9,6 +9,7 @@ import { createProfile, listProfiles, profileRoot, type Profile } from './browse
 const flags = {
   profile: { type: 'string', metavar: 'NAME', description: 'Use one name from chatgpt-cli profiles.' },
   all: { type: 'boolean', description: 'Browse all available dedicated Edge profiles.' },
+  'no-open': { type: 'boolean', description: 'Write the dashboard without opening its Edge window.' },
   'dry-run': { type: 'boolean', description: 'Preview the plan without opening browsers or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview with unchanged inputs.' },
   'with-browse': { type: 'boolean', description: 'Visit 3-5 public pages once per profile before opening ChatGPT.' },
@@ -132,6 +133,20 @@ const commands: Record<string, Command> = {
           console.log(`Opened ${profile.name}.`);
         },
       },
+    },
+  },
+  usage: {
+    description: 'Collect ChatGPT and Codex usage for every signed-in account and workspace into one local HTML dashboard.',
+    options: { 'no-open': flags['no-open'] },
+    notes: [
+      'Use a non-elevated terminal. Busy profiles are reported, not closed. Running usage again opens the current report.',
+      'Reads Usage and Analytics in up to five dedicated Edge profiles at once. Restores the initial selection after switching.',
+      'The private report in %LOCALAPPDATA%/chatgpt-cli/usage.html includes email addresses, usage and plan details.',
+    ].join('\n'),
+    async run(root, { 'no-open': noOpen }) {
+      await assertStandardUser();
+      const { usageReport } = await import('./usage/report.ts');
+      await usageReport(root, !noOpen);
     },
   },
   profiles: {

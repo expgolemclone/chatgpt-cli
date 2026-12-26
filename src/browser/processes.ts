@@ -15,6 +15,19 @@ const argv = shell.func('void * __stdcall CommandLineToArgvW(str16 command, _Out
 const free = kernel.func('void * __stdcall LocalFree(void *memory)');
 const wait = kernel.func('uint32_t __stdcall WaitForSingleObject(intptr_t handle, uint32_t milliseconds)');
 const unicode = koffi.struct({ length: 'uint16_t', maximum: 'uint16_t', buffer: 'void *' });
+const memory = koffi.struct('MEMORYSTATUSEX', {
+  length: 'uint32_t', load: 'uint32_t', totalPhysical: 'uint64_t', availablePhysical: 'uint64_t',
+  totalCommit: 'uint64_t', availableCommit: 'uint64_t', totalVirtual: 'uint64_t', availableVirtual: 'uint64_t',
+  availableExtended: 'uint64_t',
+});
+const memoryStatus = kernel.func('int __stdcall GlobalMemoryStatusEx(_Inout_ MEMORYSTATUSEX *state)');
+
+/** Free physical RAM alone can look ample when the Windows commit limit is nearly exhausted. */
+export function browserHeadroom(): number {
+  const info = { length: koffi.sizeof(memory), availablePhysical: 0, availableCommit: 0 };
+  if (!memoryStatus(info)) throw new Error('Cannot check memory before launching Edge.');
+  return Math.min(Number(info.availablePhysical), Number(info.availableCommit));
+}
 
 /** Use Windows' parser, including its quoting and backslash rules, not shell parsing. */
 export function profileDirectory(command: string): string | undefined {

@@ -66,7 +66,7 @@ export async function isLoginSurface(page: Page, origin: string): Promise<boolea
 }
 
 export interface ChallengeResponse {
-  request: 'document' | 'identity' | 'plan' | 'conversation' | 'sentinel';
+  request: 'document' | 'identity' | 'plan' | 'conversation' | 'sentinel' | 'usage';
   status: number;
 }
 type ChallengeIndicator = 'response' | 'text' | 'title' | 'iframe' | 'page-unavailable';
@@ -77,6 +77,7 @@ export type ChallengeEvent = (
 ) & { stage?: 'navigation' | 'readiness' | 'submission' | 'answer' };
 
 export interface AccessOptions {
+  readingUsage?: boolean;
   challengeTimeoutMs?: number;
   manualVerificationMs?: number;
   pollMs?: number;
@@ -143,7 +144,8 @@ export function parsePlan(value: unknown, selectedId?: string): Pick<Plan, 'pers
 }
 
 /** Observe only normal application responses. Keep neither bodies nor credentials. */
-export function observeAccount(page: Page, origin: string, onChallenge?: AccessOptions['onChallenge']): { account: Account; dispose: () => void } {
+export function observeAccount(page: Page, origin: string, onChallenge?: AccessOptions['onChallenge'],
+  usageSource?: (url: URL) => string | undefined): { account: Account; dispose: () => void } {
   const account: Account = {};
   let identityRevision = 0;
   const pendingPlans: Request[] = [];
@@ -210,12 +212,14 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
       delete account.identity;
       delete account.plan;
     }
-    if (mainDocument || identityRequest || planRequest || chatRequest) {
+    const usageRequest = sameOrigin && usageSource?.(target) !== undefined;
+    if (mainDocument || identityRequest || planRequest || chatRequest || usageRequest) {
       const headers = response.headers();
       const challenged = headers['cf-mitigated'] === 'challenge';
       if (challenged) {
         const request: ChallengeResponse['request'] = mainDocument ? 'document' : identityRequest ? 'identity'
-          : planRequest ? 'plan' : target.pathname.startsWith('/backend-api/f/conversation') ? 'conversation' : 'sentinel';
+          : planRequest ? 'plan' : usageRequest ? 'usage'
+          : target.pathname.startsWith('/backend-api/f/conversation') ? 'conversation' : 'sentinel';
         const challenge = { request, status };
         (account.challenges ??= new Map()).set(target.pathname, challenge);
         if (++consecutiveChallenges >= 5) {
@@ -286,7 +290,10 @@ export async function assertAccess(page: Page, account: Account, options: Access
           return Array.from(element.childNodes).filter(node => node.nodeType === Node.TEXT_NODE)
             .map(node => node.textContent).join(' ');
         }), nonNoticeContent);
-      if (notices.some(text => throttleText.test(text))) throw new AccessBlockedError('Request rate limited. Stopping the batch.');
+      // Usage headings and exhausted allowances are data, not a rejected request.
+      const throttle = options.readingUsage
+        ? /too many requests|rate[ -]?limit(?:ed|ing| exceeded)|リクエストが多すぎ|レート制限に達/i : throttleText;
+      if (notices.some(text => throttle.test(text))) throw new AccessBlockedError('Request rate limited. Stopping the batch.');
       const indicators: ChallengeIndicator[] = [];
       const responses = [...(account.challenges?.values() ?? [])];
       if (responses.length) indicators.push('response');
@@ -306,7 +313,7 @@ export async function assertAccess(page: Page, account: Account, options: Access
       }
       // An unresolved challenge or HTTP rejection takes precedence over a quota notice.
       if (account.block || account.challengeLimit || (!indicators.length && account.challenges?.size)) continue;
-      if (!indicators.length && notices.some(text => usageLimitText.test(text))) {
+      if (!options.readingUsage && !indicators.length && notices.some(text => usageLimitText.test(text))) {
         throw new AccountUsageLimitError(account.identity?.settled ? account.identity.email ?? undefined : undefined);
       }
       snapshot = { indicators, responses };

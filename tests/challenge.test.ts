@@ -5,10 +5,11 @@ import type { Frame, Page } from 'playwright';
 import { AccessBlockedError, CloudflareChallengeError, assertAccess, observeAccount, type ChallengeEvent } from '../src/browser/account.ts';
 import { manualVerification } from '../src/browser/access.ts';
 import { runChat } from '../src/chat.ts';
+import { source } from '../src/usage/capture.ts';
 
 const challengeLimit = (error: unknown) => error instanceof CloudflareChallengeError && /5 consecutive times/.test(error.message);
 
-function observedPage() {
+function observedPage(readingUsage = false) {
   const frame = {};
   const locator = {
     or() { return this; }, filter() { return this; }, first() { return this; }, getByRole() { return this; },
@@ -20,7 +21,7 @@ function observedPage() {
     getByText: () => locator, getByRole: () => locator, getByTestId: () => locator, locator: () => locator,
   }) as unknown as Page;
   const events: ChallengeEvent[] = [];
-  const observation = observeAccount(page, 'https://chatgpt.com', event => { events.push(event); });
+  const observation = observeAccount(page, 'https://chatgpt.com', event => { events.push(event); }, readingUsage ? source : undefined);
   const respond = (path = '/', status = 403, challenge = true) => emitter.emit('response', {
     url: () => new URL(path, 'https://chatgpt.com').href,
     request: () => ({ isNavigationRequest: () => path.startsWith('/') && new URL(path, 'https://chatgpt.com').pathname === '/' }),
@@ -29,6 +30,20 @@ function observedPage() {
   });
   return { page, respond, events, ...observation };
 }
+
+test('the usage view can show exhausted limits, but an actual usage request rejection still stops collection', async () => {
+  const { page, account, respond, dispose } = observedPage(true);
+  try {
+    const label = { or() { return this; }, filter() { return this; }, evaluateAll: async () => ['Rate limits', 'Usage limit reached'] };
+    page.getByText = (() => label) as unknown as Page['getByText'];
+    await assertAccess(page, account, { readingUsage: true });
+    label.evaluateAll = async () => ['Rate limit exceeded'];
+    await assert.rejects(assertAccess(page, account, { readingUsage: true }), AccessBlockedError);
+    label.evaluateAll = async () => [];
+    respond('/backend-api/wham/usage', 429, false);
+    await assert.rejects(assertAccess(page, account, { readingUsage: true }), AccessBlockedError);
+  } finally { dispose(); }
+});
 
 test('Cloudflare streaks count responses, not polls, and stop on the fifth response', async () => {
   const { page, account, respond, events, dispose } = observedPage();

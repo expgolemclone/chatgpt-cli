@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>ChatGPT · Usage</title>
+<style>
+:root{color-scheme:light;--bg:#f3f5f6;--ink:#182c32;--muted:#60717a;--line:#dce3e6;--card:#fff;--wash:#ebf5f3;--teal:#007e69;--low:#af6104;--zero:#c03939;--navy:#123b40}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI","Yu Gothic UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1600px;margin:auto;padding:28px clamp(14px,3.6vw,64px) 50px}
+header,.line,.toolbar,.number{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.line,.number{justify-content:space-between}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(24px,3vw,32px);font-weight:650;letter-spacing:-.75px}
+h2{font-size:18px}h3{font-size:14px;margin:18px 0 7px}
+.brand{font:700 11px/2 "Segoe UI",sans-serif;color:var(--teal);letter-spacing:2.4px}
+small,.muted,th,footer{font-size:12px;color:var(--muted)}
+small{display:block}
+.tag{display:inline-block;background:var(--wash);color:var(--teal);border-radius:6px;font-size:12px;font-weight:600;padding:3px 8px;white-space:nowrap}
+.low{color:var(--low)}.zero{color:var(--zero)}
+section,.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;margin-top:16px;overflow:hidden}
+section{padding:16px 20px}
+#stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line)}
+#stats>div{padding:15px 21px;background:var(--card)}
+#stats b{display:block;font-size:27px;letter-spacing:-.6px;font-weight:600}
+#stats>div:first-child{background:var(--navy);color:white}
+#stats>div:first-child small{color:#bbe6e2}
+#run{min-width:275px}
+progress{appearance:none;border:none;display:block;width:100%;height:6px;margin-top:8px;border-radius:6px;background:var(--line);overflow:hidden;accent-color:var(--teal)}
+progress::-webkit-progress-bar{background:var(--line)}
+progress::-webkit-progress-value{background:var(--teal);border-radius:6px}
+.low progress::-webkit-progress-value{background:var(--low)}
+.zero progress::-webkit-progress-value{background:var(--zero)}
+input,select,button{color:inherit;background:var(--card);font:inherit;border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+input{width:clamp(180px,32vw,430px)}
+button,summary,select{cursor:pointer}button:hover,button:focus-visible{background:var(--wash)}
+:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.toolbar{padding:15px 18px;gap:9px}
+.toolbar .muted{margin-left:auto}
+.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}
+th{background:var(--bg);font-weight:600;white-space:nowrap}
+td,th{padding:13px 14px;border-top:1px solid var(--line);vertical-align:middle}
+tbody tr.data:hover,tbody tr.active{background:var(--wash)}
+.data td:first-child,.data td:nth-child(2){max-width:290px;overflow-wrap:anywhere}
+.name{font-weight:600;text-align:left;padding:3px 0;border:none;background:none;overflow-wrap:anywhere}
+.name:before{content:"▸";color:var(--teal);margin-right:7px}
+.active .name:before{content:"▾"}
+.nowrap{white-space:nowrap}
+.meter{min-width:145px;max-width:240px}
+.meter+.meter{margin-top:12px}
+.meter b{font-size:16px}
+.meter progress{margin:4px 0}
+.stale .meter,.stale .balance{opacity:.6}
+.detail>td{padding:0}
+.inside{padding:18px 22px 24px;border-left:3px solid var(--teal);background:var(--bg)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px}
+.card{background:var(--card);border-radius:10px;border:1px solid var(--line);padding:14px 17px;min-width:0;overflow-wrap:anywhere}
+.card .line{padding:5px 0;border-bottom:1px solid var(--line)}
+.card .line:last-child{border-bottom:none}
+.card .line span:last-child{text-align:right;margin-left:auto;max-width:78%}
+details{overflow-wrap:anywhere}
+summary{font-weight:600;padding:9px 0}
+details+details{border-top:1px solid var(--line)}
+section>summary,section>details>summary{padding:0}
+pre{background:var(--card);white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--line);border-radius:8px;max-height:360px;overflow:auto;padding:12px;font:12px/1.5 Consolas,monospace}
+.chart{display:flex;gap:4px;align-items:end;height:90px;margin:10px 0;background:linear-gradient(transparent 49%,var(--line) 50%,transparent 51%)}
+.bar{flex:1;background:var(--teal);min-height:1px;border-radius:3px 3px 0 0}
+#notes p{margin:6px 0}
+#notes:empty,[hidden]{display:none!important}
+#profiles td{padding:7px}
+footer{margin-top:16px}
+@media(max-width:760px){main{padding:18px 12px}#stats{grid-template-columns:1fr 1fr}#stats>div{padding:10px 14px}#run,input{width:100%}.toolbar{padding:10px}.inside{padding:12px}td,th{padding:10px}.data td:first-child,.data td:nth-child(2){min-width:145px}}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#10181d;--card:#172329;--ink:#e4eeee;--muted:#a5b7be;--line:#2b3d45;--teal:#5fd4bb;--wash:#1c3738;--low:#ffbb62;--zero:#ff8585}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><div class="brand">CHATGPT &nbsp; / &nbsp; CODEX</div><h1>Usage <span class="muted">使用状況</span></h1></div>
+  <div id="run"><div class="line"><strong id="phase"></strong><small id="updated"></small></div><progress id="progress"></progress></div>
+</header>
+<div id="stats" class="panel"></div>
+<section id="notes"></section>
+<div class="panel">
+  <div class="toolbar">
+    <input type="search" id="query" aria-label="検索" placeholder="アカウント, ワークスペースを検索">
+    <select id="plan" aria-label="プラン"><option value="">全プラン</option></select>
+    <select id="period" aria-label="実績の集計期間">
+      <option value="30">実績 · 30日間</option><option value="7">実績 · 7日間</option>
+    </select>
+    <select id="order" aria-label="並べ替え">
+      <option value="account">アカウント順</option><option value="more">残量が多い順</option>
+      <option value="less">残量が少ない順</option><option value="reset">次のリセット順</option>
+      <option value="tokens">トークンが多い順</option><option value="turns">ターンが多い順</option>
+      <option value="workspace">ワークスペース順</option>
+    </select>
+    <span id="count" class="muted"></span>
+  </div>
+  <div class="scroll">
+    <table><thead><tr><th>アカウント / 詳細</th><th>ワークスペース</th><th>プラン</th><th>短期の残量</th><th>週間 / その他の残量</th><th>トークン / ターン</th><th>クレジット</th><th>リセット権</th><th>取得状況</th></tr></thead><tbody id="rows"></tbody></table>
+  </div>
+</div>
+<section><details id="profiles"><summary></summary><div class="scroll"><table>
+<thead><tr><th>専用 Edge</th><th>状態</th><th>確認したログイン</th><th>所属数</th><th>詳細</th></tr></thead><tbody></tbody>
+</table></div></details></section>
+<footer>ローカル専用 · 各行はアカウントと所属先の組み合わせです. 共有クレジットは合算しません. ー は未提供または未確認です. リセット後の残量は再取得で確認してください.</footer>
+</main>
+<script id="report" type="application/json"></script>
+<script>
+'use strict';
+const report = JSON.parse(document.getElementById('report').textContent);
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+};
+const fmt = v => v == null || v === '' ? 'ー' : typeof v === 'number' ? v.toLocaleString('ja-JP',{maximumFractionDigits:4})
+  : typeof v === 'boolean' ? v ? 'はい' : 'いいえ' : Array.isArray(v) ? v.map(fmt).join(' – ') : String(v);
+const date = t => t && Number.isFinite(new Date(t).getTime()) ? new Date(t).toLocaleString('ja-JP',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'}) : 'ー';
+function pair(key, value) {
+  const line = el('div',undefined,'line');
+  line.append(el('small',key),el('span',fmt(value)));
+  return line;
+}
+const labels = {previous:'前回値',waiting:'待機中',loading:'取得中',running:'巡回中',done:'取得済み',disabled:'無効',failed:'取得失敗',busy:'使用中',stopped:'中断'};
+const live = report.rows.filter(r => r.state === 'done');
+const complete = report.profiles.filter(p => !['waiting','running'].includes(p.state)).length;
+const errors = report.profiles.filter(p => p.notes.length || ['failed','busy','stopped'].includes(p.state));
+const incomplete=live.filter(r=>r.data.issues.length || r.data.details.admin?.status);
+const sharedBalances=new Map();
+for (const row of live) {
+  const balance=row.data.details.remaining_balance?.balance;
+  if(balance!=null && (!sharedBalances.has(row.space.id) || sharedBalances.get(row.space.id).time<row.data.time)) {
+    sharedBalances.set(row.space.id,{balance,time:row.data.time});
+  }
+}
+const overdue = !report.finished && Date.now()-report.updated > 360000;
+$('phase').textContent = (report.finished ? errors.length || report.notices.length || incomplete.length || report.unmatched.length ? '一部未取得' : '巡回完了' : overdue ? '更新停止' : '巡回中') + ' · ' + complete + ' / ' + report.profiles.length;
+$('updated').textContent = date(report.updated);
+$('progress').max = report.profiles.length || 1;
+$('progress').value = complete;
+function stat(label,value,cls) {
+  const div = el('div');
+  div.append(el('small',label),el('b',value,cls));
+  $('stats').append(div);
+}
+stat('取得済み / 検出した所属',live.length+' / '+report.rows.filter(r=>r.state!=='previous').length);
+stat('取得済みアカウント',new Set(live.map(r=>r.user.id)).size);
+stat('ワークスペース数 · 個人含む',new Set(live.map(r=>r.space.id)).size);
+stat('上限到達',live.filter(r=>r.data.usage.rate_limit?.limit_reached).length,'low');
+if (report.finished) $('updated').textContent+=' · '+Math.round((report.updated-report.started)/1000)+'秒';
+function block(title, content, open=false) {
+  const d=el('details');d.open=open;d.append(el('summary',title),content);return d;
+}
+for (const n of new Set(report.notices)) $('notes').append(el('p',n,'zero'));
+if (errors.length) $('notes').append(el('p','未取得または要確認のプロファイル '+errors.length+' 件. 下の巡回結果を確認してください.','low'));
+if (incomplete.length) $('notes').append(el('p','管理画面または詳細の一部を参照できない所属が '+incomplete.length+' 件あります.','low'));
+if (report.unmatched.length) {
+  const list=el('div');
+  for(const n of report.unmatched) list.append(el('p',n));
+  $('notes').append(block('台帳・履歴の未照合候補 · '+report.unmatched.length+' 件',list));
+}
+$('profiles').querySelector('summary').textContent = 'プロファイル別の巡回結果 · '+report.profiles.length+' 件';
+for(const p of report.profiles) {
+  const row = el('tr');
+  const memberships=report.rows.filter(r=>r.state!=='previous'&&r.profiles.includes(p.name));
+  const accounts=[...new Set(memberships.map(r=>r.user.email))];
+  const mismatch=accounts.length && p.name.includes('@') && !accounts.some(a=>a.toLowerCase()===p.name.toLowerCase());
+  const notes=mismatch ? ['プロファイル名とログインが異なります',...p.notes] : p.notes;
+  row.append(el('td',p.name),el('td',labels[p.state]),el('td',accounts.join(', ')||'ー'),
+    el('td',memberships.length||'ー'),el('td',notes.join(' · '),mismatch?'low':''));
+  $('profiles').querySelector('tbody').append(row);
+}
+const windows = row => Object.values(row.data?.usage.rate_limit ?? {}).filter(w=>w && typeof w==='object' && Number.isFinite(w.used_percent));
+const left = w => w.remaining_percent ?? 100-w.used_percent;
+const reset = w => w.reset_at ? w.reset_at*1000 : null;
+function duration(sec) {
+  if (sec == null) return '利用枠';
+  if (sec===604800) return '週間';
+  if (sec%86400===0) return sec/86400+'日';
+  return sec%3600===0 ? sec/3600+'時間' : Math.round(sec/60)+'分';
+}
+function meter(w) {
+  const pct=left(w);
+  const div=el('div',undefined,'meter '+(pct<=0?'zero':pct<=20?'low':''));
+  const head=el('div',undefined,'number');
+  head.append(el('small',duration(w.limit_window_seconds)),el('b',fmt(pct)+'%'));
+  const bar=el('progress');bar.max=100;bar.value=pct;bar.setAttribute('aria-label','残量');
+  div.append(head,bar);
+  if (reset(w)) {
+    const time=el('small',date(reset(w))+' · ','nowrap');
+    const span=el('span');span.dataset.until=reset(w);time.append(span);div.append(time);
+  }
+  return div;
+}
+function tick() {
+  for(const e of document.querySelectorAll('[data-until]')) {
+    const n=Math.ceil((Number(e.dataset.until)-Date.now())/1000);
+    e.textContent=n<=0?'再取得待ち':n>=86400?Math.floor(n/86400)+'日 '+Math.floor(n/3600)%24+'時間':n>=3600?Math.floor(n/3600)+'時間 '+Math.floor(n/60)%60+'分':Math.floor(n/60)+'分 '+n%60+'秒';
+  }
+}
+function group(title, lines) {
+  const panel=el('div',undefined,'card');
+  panel.append(el('strong',title));
+  for(const [k,v] of lines) panel.append(pair(k,v));
+  return panel;
+}
+const titles = {
+  'accounts/optimized/check':'ロール・シート', 'rate-limit-reset-credits':'リセット権', 'rate-limit-reset-credits/history':'リセット履歴',
+  'usage/credit-usage-events':'クレジット使用履歴', 'usage/chatpass/apps':'アプリごとの利用枠',
+  'usage/plan_limit_history':'期間別の利用率', 'usage/daily-token-usage-breakdown':'日別・モデル別の使用量',
+  'usage/daily-workspace-user-token-usage-breakdown':'日別トークン・クレジット',
+  'usage/thread_usage/query_v2':'チャット別の使用量', 'analytics/daily-workspace-usage-counts':'日別集計',
+  'analytics/daily-plugin-usage-metrics':'プラグイン', 'analytics/daily-skill-usage-metrics':'スキル',
+  'analytics/code-attribution':'コード利用状況', remaining_balance:'共有残高と期限', auto_top_up:'自動チャージ', admin:'管理画面の集計'
+};
+// Choose by requested date range, not by row count. Some days have no reported activity.
+function periodEntry(details,prefix) {
+  return Object.entries(details).find(([key])=>{
+    const [name,start,end]=key.split(' ');
+    return name===prefix && (Date.parse(end)-Date.parse(start))/86400000+1===Number($('period').value);
+  });
+}
+function activity(row) {
+  const entry=periodEntry(row.data?.details??{},'analytics/daily-workspace-usage-counts');
+  const days=entry?.[1].data??[];
+  const sum=key=>{
+    const values=days.map(day=>day.totals?.[key]).filter(Number.isFinite);
+    return values.length?values.reduce((a,b)=>a+b,0):null;
+  };
+  return {days,range:entry?.[0].split(' ').slice(1,3).join(' – '),tokens:sum('text_total_tokens'),turns:sum('turns')};
+}
+function detail(r,stats) {
+  const box=el('div',undefined,'inside');
+  const d=r.data, u=d?.usage ?? {}, x=d?.details ?? {};
+  const cards=el('div',undefined,'cards');
+  const sub=r.space.subscription;
+  cards.append(group('アカウントと所属',[
+    ['表示名',r.user.name],['ユーザー ID',r.user.id],['所属 ID',r.space.id],['プロファイル',r.profiles.join(', ')],
+    ['ロール',r.space.role],['シート',x['accounts/optimized/check']?.seat_type],['最終成功',date(d?.time)]
+  ]));
+  cards.append(group('契約と利用制限',[
+    ['契約',sub.subscription_plan],['プラン有効',sub.has_active_subscription],['更新日',sub.renews_at],['期限',sub.expires_at],
+    ['利用可否',u.rate_limit?.allowed],['上限到達',u.rate_limit?.limit_reached],['制限理由',u.rate_limit_reached_type?.type]
+  ]));
+  const limit=u.spend_control?.individual_limit;
+  const shared=sharedBalances.get(r.space.id);
+  cards.append(group('クレジットと支出',[
+    ['残高',u.credits?.balance],['共有残高',shared?.balance??x.remaining_balance?.balance],['共有残高の取得',date(shared?.time)],
+    ['無制限',u.credits?.unlimited],['利用可能なクレジット',u.credits?.has_credits],
+    ['支出制限到達',u.spend_control?.reached],['使用 / 上限',fmt(limit?.used)+' / '+fmt(limit?.limit)],
+    ['Local 推定',u.credits?.approx_local_messages],['Cloud 推定',u.credits?.approx_cloud_messages]
+  ]));
+  box.append(cards);
+  if(!d) return box;
+  if(d.issues.length) box.append(el('p',d.issues.join(' · '),'low'));
+  if(x.admin?.status) box.append(el('p',x.admin.status,'low'));
+  for (const w of windows(r)) {
+    box.append(pair(duration(w.limit_window_seconds)+'枠', '使用 '+fmt(w.used_percent)+'% · 残り '+fmt(left(w))+'% · リセット '+date(reset(w))));
+  }
+  const extra=[...(u.additional_rate_limits??[])];
+  if(u.code_review_rate_limit) extra.push({limit_name:'Code review',rate_limit:u.code_review_rate_limit});
+  for(const item of extra) {
+    const group=el('div',undefined,'line');
+    group.append(el('strong',item.limit_name??item.metered_feature));
+    for(const w of Object.values(item.rate_limit??{})) if(w && Number.isFinite(w.used_percent)) group.append(meter(w));
+    box.append(group);
+  }
+  for(const [name,m] of Object.entries(u.model_usage??{})) box.append(pair(name,m.available?'利用可能':m.available_at?'再開 '+date(m.available_at):'利用不可'));
+  const history=x['usage/plan_limit_history 7'];
+  if(history?.periods?.length) {
+    const table=el('table'),head=el('tr');
+    for(const label of ['利用枠','期間開始','期間終了','使用率','内訳']) head.append(el('th',label));
+    table.append(head);
+    for (const period of history.periods) {
+      const row=el('tr');
+      const split=(period.breakdowns??[]).map(part=>part.dimension+': '+(part.rows??[]).map(item=>
+        fmt(item.key)+' '+(item.basis_points==null?'ー':fmt(item.basis_points/100)+'%')).join(' / ')).join(' · ');
+      for (const value of [duration(period.window_minutes*60),date(period.starts_at),date(period.ends_at),
+          period.used_basis_points==null?'ー':fmt(period.used_basis_points/100)+'%',split]) row.append(el('td',value));
+      table.append(row);
+    }
+    const wrap=el('div',undefined,'scroll');wrap.append(table);
+    box.append(block('利用枠の履歴 · 7日間'+(history.approximate?' · 概算':''),wrap));
+  }
+  if(stats.days.length) {
+    const sorted=[...stats.days].sort((a,b)=>a.date.localeCompare(b.date));
+    const chartSet=el('div',undefined,'cards');
+    box.append(el('h3','日別実績 · '+stats.range),chartSet);
+    for(const [key,title] of [['turns','ターン'],['text_total_tokens','トークン'],['credits','クレジット使用量']]) {
+      const values=sorted.map(day=>day.totals?.[key]);
+      if(!values.some(Number.isFinite)) continue;
+      const graph=el('div',undefined,'card'),chart=el('div',undefined,'chart');
+      const max=Math.max(1,...values.filter(Number.isFinite));
+      for(const [i,n] of values.entries()) {
+        const bar=el('div',undefined,'bar');bar.style.height=(n??0)/max*100+'%';
+        bar.title=sorted[i].date+' · '+fmt(n);chart.append(bar);
+      }
+      graph.append(pair(title,values.reduce((sum,n)=>sum+(n??0),0)),chart);chartSet.append(graph);
+    }
+    const grid=el('table'),head=el('tr');
+    for(const h of ['日付','チャット','ターン','入力','キャッシュ入力','出力','合計','クレジット','モデル別ターン']) head.append(el('th',h));
+    grid.append(head);
+    for(const day of sorted.reverse()) {
+      const t=day.totals??{},tr=el('tr');
+      for(const v of [day.date,t.threads,t.turns,t.uncached_text_input_tokens,t.cached_text_input_tokens,t.text_output_tokens,t.text_total_tokens,t.credits,
+        (day.models??[]).map(m=>m.model+' '+fmt(m.turns)).join(' / ')]) tr.append(el('td',fmt(v)));
+      grid.append(tr);
+    }
+    const wrap=el('div',undefined,'scroll');wrap.append(grid);box.append(block('日別明細',wrap));
+  }
+  const breakdown=periodEntry(x,'usage/daily-workspace-user-token-usage-breakdown');
+  const modelDays=breakdown?.[1].data??stats.days;
+  if (modelDays.length) {
+    const models=new Map();
+    for(const day of modelDays) for(const m of day.models??[]) {
+      const key=[m.model,m.speed].filter(Boolean).join(' · ');
+      if (!models.has(key)) models.set(key,{});
+      const total=models.get(key);
+      for(const [k,n] of Object.entries(m)) if(Number.isFinite(n)) total[k]=(total[k]??0)+n;
+    }
+    if(models.size) {
+      const grid=el('table'),head=el('tr');
+      const fields=breakdown
+        ? ['uncached_text_input_tokens','cached_text_input_tokens','text_output_tokens','text_total_tokens','credits','on_demand_credits']
+        : ['turns','credits'];
+      for(const h of breakdown?['モデル / 速度','入力','キャッシュ入力','出力','合計','クレジット','従量課金']:['モデル','ターン','クレジット']) head.append(el('th',h));
+      grid.append(head);
+      for (const [key,t] of models) {
+        const tr=el('tr');
+        for(const v of [key,...fields.map(f=>t[f])]) tr.append(el('td',fmt(v)));
+        grid.append(tr);
+      }
+      const wrap=el('div',undefined,'scroll');wrap.append(grid);
+      const range=breakdown?.[0].split(' ').slice(1,3).join(' – ')??stats.range;
+      box.append(block('モデル別の実績 · '+range,wrap));
+    }
+  }
+  box.append(el('h3','使用状況の全項目'));
+  if(d.overview.length) box.append(block('画面上の概要',el('pre',d.overview.join('\n'))));
+  const entries = [['契約情報',sub],['使用枠と残高',u],...Object.entries(x).sort(([a],[b])=>a.localeCompare(b))];
+  for(const [key,value] of entries) {
+    const [name,...range]=key.split(' ');
+    const pre=el('pre');
+    const panel=block([titles[name]??name,...range].join(' '),pre);
+    panel.addEventListener('toggle',()=>{if(panel.open)pre.textContent=JSON.stringify(value,null,2)});
+    box.append(panel);
+  }
+  return box;
+}
+for(const p of [...new Set(report.rows.map(r=>r.space.plan).filter(Boolean))].sort()) $('plan').add(new Option(p,p));
+const state=history.state?.started===report.started?history.state:{};
+const controls=['plan','period','order','query'];
+for(const key of controls) if(state[key]) $(key).value=state[key];
+let expanded=state.row;
+const identity=r=>r.user.id+':'+r.space.id;
+function draw() {
+  const q=$('query').value.toLowerCase(), plan=$('plan').value, order=$('order').value;
+  const rows=report.rows.filter(r=>(!plan||r.space.plan===plan)&&[r.user.email,r.user.name,r.space.name,...r.profiles].join(' ').toLowerCase().includes(q));
+  const stats=new Map(rows.map(r=>[r,activity(r)]));
+  const score=r=>order==='turns'||order==='tokens'?stats.get(r)[order]??Infinity:
+    Math.min(...windows(r).map(w=>order==='reset'?reset(w)??Infinity:left(w)));
+  rows.sort((a,b)=>{
+    if(order==='workspace') return a.space.name.localeCompare(b.space.name);
+    if(order!=='account') {
+      const x=score(a),y=score(b);
+      if(x!==y) return x===Infinity?1:y===Infinity?-1:['more','turns','tokens'].includes(order)?y-x:x-y;
+    }
+    return a.user.email.localeCompare(b.user.email)||a.space.name.localeCompare(b.space.name);
+  });
+  $('count').textContent=rows.length+' 件';
+  $('rows').replaceChildren();
+  for(const r of rows) {
+    const id=identity(r);
+    const tr=el('tr',undefined,'data'+(r.state!=='done'?' stale':''));
+    const cell=(...items)=>{const td=el('td');td.append(...items);tr.append(td);return td};
+    const name=el('button',r.user.email,'name');name.setAttribute('aria-expanded',String(id===expanded));
+    name.onclick=()=>{expanded=expanded===id?null:id;draw()};
+    cell(name,el('small',r.user.name));
+    cell(el('strong',r.space.name),el('small',r.space.role||'ー'));
+    cell(el('span',r.space.plan||'ー','tag'));
+    const w=windows(r);
+    for(const set of [w.filter(v=>v.limit_window_seconds<604800),w.filter(v=>!(v.limit_window_seconds<604800))]) {
+      if(set.length) cell(...set.map(meter));else cell('ー');
+    }
+    const usage=stats.get(r);
+    cell(el('b',fmt(usage.tokens),'nowrap'),el('small',fmt(usage.turns)+' ターン','nowrap'));
+    const u=r.data?.usage??{},x=r.data?.details??{};
+    const shared=sharedBalances.get(r.space.id)?.balance??x.remaining_balance?.balance;
+    cell(el('b',u.credits?.unlimited?'無制限':fmt(shared??u.credits?.balance),'balance'),el('small',shared!=null?'共有':''));
+    cell(fmt(u.rate_limit_reset_credits?.available_count??x['rate-limit-reset-credits']?.available_count));
+    const bad=r.state==='failed'||r.data?.issues.length||x.admin?.status;
+    cell(el('span',bad&&r.state==='done'?'詳細一部未取得':labels[r.state],bad?'low':'nowrap'),el('small',(r.state!=='done'&&r.data?'前回 ':'')+date(r.data?.time),'nowrap'));
+    $('rows').append(tr);
+    if(expanded===id) {
+      tr.classList.add('active');
+      const sub=el('tr',undefined,'detail'),td=el('td');td.colSpan=9;td.append(detail(r,usage));sub.append(td);$('rows').append(sub);
+    }
+  }
+  if(!rows.length) {
+    const tr=el('tr'),td=el('td',!report.finished&&!report.rows.length?'アカウントと所属先を確認中です…':'該当するデータがありません');
+    td.colSpan=9;tr.append(td);$('rows').append(tr);
+  }
+  tick();
+}
+for(const key of controls) $(key).addEventListener('input',draw);
+draw();setInterval(tick,1000);
+if(!report.finished&&!overdue) {
+  const refresh=setInterval(()=>{
+    if(document.activeElement===$('query')||document.querySelector('.inside details[open]')) return;
+    clearInterval(refresh);
+    const state={started:report.started,row:expanded};
+    for(const key of controls) state[key]=$(key).value;
+    history.replaceState(state,'');
+    location.reload();
+  },3000);
+}
+</script>
+</body>
+</html>

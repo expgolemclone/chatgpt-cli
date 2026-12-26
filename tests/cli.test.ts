@@ -28,7 +28,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       assert.equal(unattendedPrune.status, 1, unattendedPrune.stderr);
       assert.match(unattendedPrune.stderr, /requires an interactive terminal/);
       assert.equal(existsSync(localAppData), false);
-      for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus'], ['profiles', 'browse', '--dry-run']]) {
+      for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus'], ['usage'], ['profiles', 'browse', '--dry-run']]) {
         const result = run(...args);
         assert.equal(result.status, 1, result.stdout + result.stderr);
         assert.match(result.stderr, /Run chatgpt-cli login/);
@@ -107,6 +107,28 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       rmSync(logs, { recursive: true });
     });
 
+    await t.test('usage keeps busy profiles visible and reuses an in-progress report without launching Edge', async () => {
+      const file = join(localAppData, 'chatgpt-cli', 'usage.html');
+      const collect = () => spawnSync(process.execPath, [cli, 'usage', '--no-open'], {
+        encoding: 'utf8', timeout: 10_000, env: { ...env, REPOMAP_ROOT: '' },
+      });
+      const releases = await Promise.all(profiles.map(p => acquirePathLock(p.path)));
+      try {
+        const first = collect();
+        assert.equal(first.status, 1, first.stderr);
+        assert.match(first.stdout, /2 unavailable profiles/);
+        const before = readFileSync(file, 'utf8');
+        assert.equal(before.match(/"state":"busy"/g)?.length, 2);
+        const unlock = await acquirePathLock(file);
+        try {
+          const second = collect();
+          assert.equal(second.status, 0, second.stderr);
+          assert.match(second.stdout, /already running/);
+          assert.equal(readFileSync(file, 'utf8'), before);
+        } finally { await unlock(); }
+      } finally { await Promise.all(releases.map(release => release())); }
+    });
+
     await t.test('elevated live commands stop before touching Edge, profiles, logs, or the ledger', () => {
       const elevated = join(temporary, 'elevated.mjs');
       writeFileSync(elevated, [
@@ -122,7 +144,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       writeFileSync(ledger, csv);
       for (const args of [
         ['profiles', 'check', '--profile', names[0]!], ['profiles', 'sync', ledger],
-        ['profiles', 'browse', '--all'], ['profiles', 'prune'], ['send'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
+        ['profiles', 'browse', '--all'], ['profiles', 'prune'], ['send'], ['usage'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
       ]) {
         const result = spawnSync(process.execPath, ['--import', pathToFileURL(elevated).href, cli, ...args],
           { encoding: 'utf8', timeout: 10_000, env });

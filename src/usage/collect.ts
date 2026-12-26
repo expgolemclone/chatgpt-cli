@@ -1,0 +1,310 @@
+import { dirname } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+import type { Locator, Page } from 'playwright';
+import { checkAccessCooldown, manualVerification } from '../browser/access.ts';
+import { AccessBlockedError, accessBlock, assertAccess, emailPattern, observeAccount } from '../browser/account.ts';
+import { launchProfile } from '../browser/chromium.ts';
+import { inspectPage } from '../browser/inspect.ts';
+import type { Profile } from '../browser/profiles.ts';
+import { observeUsage, source, type Capture, type Snapshot, type User, type Workspace } from './capture.ts';
+import { readAdminUsage } from './admin.ts';
+
+const origin = 'https://chatgpt.com';
+const usagePath = '/settings/usage';
+const personal = /^(?:個人(?:アカウント|用)?|Personal(?: account| workspace)?)$/i;
+const profileButton = /プロフィールメニューを開く|Open profile menu/i;
+const email = /[^\s@]+@[^\s@]+/;
+const normal = (s: string) => s.trim().toLowerCase();
+
+export interface Progress {
+  candidate(address: string): void;
+  discover(user: User, spaces: Workspace[]): void;
+  claim(user: User, space: Workspace): boolean;
+  save(user: User, space: Workspace, snapshot: Snapshot): void;
+  miss(user: User, space: Workspace, message: string): void;
+  note(message: string): void;
+}
+
+class VisitError extends Error {}
+export function failure(error: unknown): string {
+  if (error instanceof VisitError) return error.message;
+  if (error instanceof Error) {
+    if (error.name === 'TimeoutError') return '画面の読み込みがタイムアウト';
+    if (/has been closed|browser closed|page crashed/i.test(error.message)) return '読み込み中に専用 Edge が終了しました';
+    if (/net::ERR_/.test(error.message)) return '通信に失敗しました';
+    if (/^navigation_http_\d+$/.test(error.message)) return '画面の読み込み失敗 · HTTP ' + error.message.slice(-3);
+  }
+  return '取得失敗';
+}
+
+async function activate(element: Locator) {
+  await element.evaluate(el => (el as HTMLElement).click());
+}
+
+interface Choice { label: string; current: boolean; address: string }
+async function switcher(page: Page, user: User) {
+  const menus = page.locator('[role="menu"]:visible');
+  const profile = page.getByRole('button', { name: profileButton }).last();
+  if (new URL(page.url()).pathname === usagePath) {
+    await activate(page.locator('button[role=link]').filter({ hasText: /^(?:アプリに戻る|Back to (?:the )?app)$/i }).first());
+  }
+  await profile.waitFor({ state: 'visible', timeout: 12_000 });
+  if (!await menus.count()) {
+    await profile.dispatchEvent('pointerdown', { pointerType: 'mouse', button: 0 });
+    if (!await menus.first().waitFor({ state: 'visible', timeout: 500 }).then(() => true, () => false)) {
+      await activate(profile);
+    }
+  }
+  if (await menus.count() < 2) {
+    const trigger = menus.first().locator('[role=menuitem][aria-haspopup=menu]').filter({ hasNotText: /^(Help|ヘルプ)$/i }).first();
+    await activate(trigger);
+  }
+  const items = menus.nth(1).locator('[role=menuitem]');
+  await items.first().waitFor({ state: 'visible' });
+  const choices: Choice[] = (await items.evaluateAll(elements => elements.map(el => ({
+    label: (el as HTMLElement).innerText.trim(), current: el.getAttribute('aria-current') === 'true',
+  })))).map(item => ({ ...item, address: normal(item.label.match(email)?.[0] ?? '') }));
+  const addresses = [...new Set(choices.map(c => c.address).filter(Boolean))];
+  if (addresses.length && !addresses.includes(normal(user.email))) throw new VisitError('切替メニューのアカウントが不一致');
+  const choose = (matches: number[]) => {
+    if (matches.length !== 1) throw new VisitError('切替先を一意に識別できません');
+    const i = matches[0]!;
+    return { item: items.nth(i), ...choices[i]! };
+  };
+  return {
+    addresses,
+    account: (address: string) => choose(choices.flatMap((c, i) => c.address === address ? [i] : [])),
+    workspace: (space: Workspace) => choose(choices.flatMap((c, i) => {
+      if (c.address || /^(?:アカウントを追加|ワークスペースを作成|Add account|Create (?:a )?workspace)$/i.test(c.label)) return [];
+      return (space.structure === 'personal' ? personal.test(c.label) : c.label === space.name) ? [i] : [];
+    })),
+  };
+}
+
+type Selection = { user: User; space: Workspace; capture: Capture };
+
+async function readUsage(page: Page, c: Capture, guard: () => void): Promise<Snapshot> {
+  if (new URL(page.url()).pathname !== usagePath) {
+    if (new URL(page.url()).pathname !== '/') throw new VisitError('使用状況の画面を開けません');
+    await page.evaluate(() => { location.hash = 'settings/Usage'; });
+  }
+  const main = page.locator('main');
+  const analytics = main.getByRole('button', { name: /^(?:利用状況分析|分析|Analytics)$/i });
+  const onUsagePage = () => new URL(page.url()).pathname === usagePath;
+  const loading = /読み込(?:み中|んで)|\bloading\b/i;
+  const deadline = Date.now() + 10_000;
+  let lines: string[] = [];
+  // Read the overview after its asynchronous cards settle, before changing tabs.
+  while (Date.now() < deadline) {
+    guard();
+    if (onUsagePage() && c.ready && await main.count() === 1 &&
+        (c.has('rate-limit-reset-credits') || c.has('usage/plan_limit_history'))) {
+      lines = (await main.innerText()).split('\n').map(s => s.trim()).filter(Boolean);
+      if (lines.length && !lines.some(s => loading.test(s))) break;
+    }
+    await setTimeout(100);
+  }
+  if (!c.ready) throw new VisitError('本人と利用枠の照合が未完了');
+  const overview = lines.filter(s => !loading.test(s) && !/@|https?:|[•*]{3}|支払方法|payment method/i.test(s));
+  const hasAnalytics = onUsagePage() && await analytics.isVisible();
+  if (hasAnalytics) {
+    guard();
+    await activate(analytics);
+    const periods = main.locator('button').filter({ hasText: /^30\s*(?:日間|日|days|d)$/i });
+    if (await periods.first().waitFor({ state: 'attached', timeout: 1800 }).then(() => true, () => false)) {
+      await periods.evaluateAll(elements => elements.forEach(el => (el as HTMLElement).click()));
+    }
+  }
+  const clicked = Date.now();
+  while (Date.now() - clicked < 6500) {
+    guard();
+    if (!c.pending && Date.now() - Math.max(clicked, c.changed) > 250 &&
+        (c.has('analytics/daily-workspace-usage-counts') || Date.now() - clicked > 2000)) break;
+    await setTimeout(100);
+  }
+  const snapshot = c.snapshot(overview);
+  if (c.pending) snapshot.issues.push('詳細の読み込み未完了');
+  if (hasAnalytics && !c.has('analytics/daily-workspace-usage-counts')) snapshot.issues.push('日別実績を未取得');
+  if (!overview.length || lines.some(s => loading.test(s))) snapshot.issues.push('概要の読込未完了');
+  return snapshot;
+}
+
+/** One isolated, locked Edge profile. Only the site's own menus change account and workspace. */
+export async function collectProfile(profile: Profile, progress: Progress, stop: AbortController): Promise<void> {
+  const browser = await launchProfile(profile).catch(() => { throw new VisitError('専用 Edge を起動できません'); });
+  let collected = false;
+  try {
+    await collectSession(dirname(profile.path), browser, progress, stop.signal);
+    collected = true;
+  } catch (error) {
+    // Stop other workers before waiting for the owned browser to exit.
+    if (error instanceof AccessBlockedError) stop.abort();
+    throw error;
+  } finally {
+    try { await browser.close(); }
+    catch {
+      const message = '専用 Edge の終了を確認できません';
+      if (collected) throw new VisitError(message);
+      progress.note(message);
+    }
+  }
+}
+
+export async function collectSession(root: string, browser: Awaited<ReturnType<typeof launchProfile>>,
+  progress: Progress, signal: AbortSignal): Promise<void> {
+  const { page } = browser;
+  page.setDefaultTimeout(5000);
+  const options = { ...manualVerification(browser, event => {
+    if (event.phase === 'waiting' && event.verifyBy) progress.note('本人確認の期限 ' + event.verifyBy.toLocaleTimeString());
+  }), readingUsage: true, signal };
+  const { account, dispose } = observeAccount(page, origin, options.onChallenge, source);
+  const usage = observeUsage(page, origin);
+  const guard = () => {
+    signal.throwIfAborted();
+    checkAccessCooldown(root);
+    if (account.block || account.challengeLimit) throw accessBlock(account, 'usage', null)!;
+    if (new URL(page.url()).origin !== origin) throw new VisitError('ログインが必要です');
+  };
+  const selection = async (): Promise<Selection> => {
+    const result = await inspectPage(page, account, origin, options);
+    if (result.status === 'logged_out') throw new VisitError('未ログイン');
+    guard();
+    const capture = usage.current;
+    const deadline = Date.now() + 3000;
+    while (!(capture.active && capture.user) && Date.now() < deadline && result.status === 'logged_in') {
+      guard();
+      await setTimeout(100);
+    }
+    const { user, active } = capture;
+    if (!user || result.email_address !== user.email || !active) throw new VisitError('ログインまたは所属先を確認できません');
+    return { user, space: active, capture };
+  };
+  const change = async (entry: { item: Locator; label: string }, address: string, id?: string) => {
+    guard();
+    const before = usage.current;
+    if ((await entry.item.innerText()).trim() !== entry.label) throw new VisitError('切替メニューが変化しました');
+    const [navigation] = await Promise.all([
+      page.waitForEvent('framenavigated', {
+        predicate: frame => frame === page.mainFrame() && usage.current !== before, timeout: 20_000,
+      }),
+      activate(entry.item),
+    ]);
+    await navigation.waitForLoadState('domcontentloaded', { timeout: 20_000 });
+    const next = await selection();
+    if (normal(next.user.email) !== address || (id && next.space.id !== id)) throw new VisitError('切替先の照合に失敗');
+    return next;
+  };
+
+  const visit = async (first: Selection) => {
+    const { user } = first;
+    const address = normal(user.email);
+    const spaces = [first.space, ...first.capture.spaces.filter(s => s.id !== first.space.id)];
+    progress.discover(user, spaces);
+    let current = first;
+    let switched = false;
+    let menu: Awaited<ReturnType<typeof switcher>> | undefined;
+    try {
+      for (const space of spaces) {
+        if (space.disabled || !progress.claim(user, space)) continue;
+        guard();
+        if (space.id !== current.space.id) {
+          menu ??= await switcher(page, user);
+          if (!menu.workspace(current.space).current) throw new VisitError('選択中の所属先が不一致');
+          let target;
+          try { target = menu.workspace(space); } catch (error) {
+            progress.miss(user, space, failure(error));
+            continue;
+          }
+          switched = true;
+          menu = undefined;
+          current = await change(target, address, space.id);
+        }
+        if (current.user.id !== user.id) throw new VisitError('アカウントが変化しました');
+        let data;
+        try {
+          const [snapshot, admin] = await Promise.allSettled([
+            readUsage(page, current.capture, guard),
+            readAdminUsage(dirname(root), browser, current.space, guard),
+          ]);
+          if (admin.status === 'rejected') throw admin.reason;
+          if (snapshot.status === 'rejected') throw snapshot.reason;
+          data = snapshot.value;
+          if (admin.value) data.details.admin = admin.value;
+        } catch (error) {
+          guard();
+          if (error instanceof VisitError || error instanceof Error && error.name === 'TimeoutError') {
+            await assertAccess(page, account, options);
+            progress.miss(user, space, failure(error));
+            continue;
+          }
+          throw error;
+        }
+        await assertAccess(page, account, options);
+        guard();
+        if (current.capture !== usage.current || current.capture.selected !== space.id || !current.capture.ready ||
+            current.capture.user?.id !== user.id || account.identity?.email !== user.email) throw new VisitError('読込中にアカウントが変化しました');
+        // The second membership list can arrive after the initial identity and plan.
+        const more = current.capture.spaces.filter(s => !spaces.some(known => known.id === s.id));
+        if (more.length) {
+          progress.discover(user, more);
+          spaces.push(...more);
+        }
+        progress.save(user, current.space, data);
+      }
+      menu ??= await switcher(page, user);
+      return menu.addresses.filter(a => a !== address);
+    } finally {
+      if (switched && usage.current.selected !== first.space.id) {
+        try {
+          guard();
+          const back = menu ?? await switcher(page, user);
+          await change(back.workspace(first.space), address, first.space.id);
+        } catch (error) {
+          progress.note('元のワークスペースへの復元を確認できません');
+          throw error;
+        }
+      }
+    }
+  };
+
+  try {
+    signal.throwIfAborted();
+    checkAccessCooldown(root);
+    await page.goto(origin + usagePath, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    const initial = await selection();
+    const others = await visit(initial);
+    for (const address of others) if (emailPattern.test(address)) progress.candidate(address);
+    for (const other of others) {
+      guard();
+      const menu = await switcher(page, initial.user);
+      const entry = menu.account(other);
+      try {
+        const next = await change(entry, other);
+        await visit(next);
+      } finally {
+        if (usage.current.user?.id !== initial.user.id) {
+          try {
+            guard();
+            const user = usage.current.user;
+            if (!user) throw new VisitError('アカウント不明');
+            const back = await switcher(page, user);
+            const address = normal(initial.user.email);
+            const restored = await change(back.account(address), address);
+            if (restored.space.id !== initial.space.id) {
+              const choices = await switcher(page, restored.user);
+              await change(choices.workspace(initial.space), address, initial.space.id);
+            }
+          } catch (error) {
+            progress.note('元のアカウントへの復元を確認できません');
+            throw error;
+          }
+        }
+      }
+    }
+  } catch (error) {
+    throw accessBlock(account, 'usage', error) ?? error;
+  } finally {
+    usage.dispose();
+    dispose();
+  }
+}

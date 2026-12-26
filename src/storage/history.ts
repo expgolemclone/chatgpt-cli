@@ -8,6 +8,7 @@ type ProfileObservation = {
   name: string | undefined;
   result: 'eligible' | 'business-workspace' | 'account-mismatch';
   plan?: 'free' | 'plus';
+  accountId?: string;
 };
 export interface SendHistory {
   promptsById: Map<string, Map<string, number>>;
@@ -105,7 +106,9 @@ export function readSendHistory(directory: string, since = Infinity): SendHistor
       if (id !== undefined) {
         const latest = history.latestById.get(id);
         if (!latest || parsedTime > latest.time || (parsedTime === latest.time && result !== 'eligible')) {
-          history.latestById.set(id, { time: parsedTime, name: profileName, result, ...(observedPlan && { plan: observedPlan }) });
+          const accountId = 'accountId' in record && isAccountId(record.accountId) ? record.accountId : undefined;
+          history.latestById.set(id, { time: parsedTime, name: profileName, result,
+            ...(observedPlan && { plan: observedPlan }), ...(accountId && { accountId }) });
         }
       }
       if (record.event === 'sending') {

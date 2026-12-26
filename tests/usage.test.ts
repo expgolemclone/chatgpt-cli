@@ -1,13 +1,228 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import type { Page } from 'playwright';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { checkAccessCooldown } from '../src/browser/access.ts';
+import { launchProfile } from '../src/browser/chromium.ts';
 import type { Inspection } from '../src/browser/inspect.ts';
 import { createProfile, listProfiles } from '../src/browser/profiles.ts';
 import { pruneProfiles } from '../src/browser/prune.ts';
 import { readRegularFile, replaceRegularFile } from '../src/storage/files.ts';
+import { accountKey } from '../src/storage/history.ts';
+import { readAdminUsage } from '../src/usage/admin.ts';
+import { Capture, observeUsage, source, workspaces } from '../src/usage/capture.ts';
+import { collectSession } from '../src/usage/collect.ts';
+import { html, previous, tracker, type Report } from '../src/usage/report.ts';
 import { readLedger } from '../src/usage/ledger.ts';
 import { syncUsage } from '../src/usage/sync.ts';
+
+const fixtureUser = { id: 'A', email: 'a@example.test', name: '</script><script>throw 1</script>' };
+const personal = { account: { structure: 'personal', account_id: 'home', plan_type: 'free', is_deactivated: false } };
+const business = { account: { structure: 'workspace', account_id: 'org', plan_type: 'team', name: 'Demo' } };
+const mixed = { accounts: { default: personal, home: personal, org: business } };
+
+test('usage verifies both identities, retains independent periods, and removes sensitive fields', () => {
+  const c = new Capture();
+  c.accept('me', 'org', fixtureUser);
+  c.accept('accounts/check/v4', 'org', mixed);
+  c.accept('wham/accounts/check', 'org', { accounts: [{ id: 'org' }, { id: 'extra', is_deactivated: true }] });
+  assert.deepEqual(c.spaces.map(s => s.id), ['home', 'org', 'extra']);
+  c.accept('accounts/optimized/check', 'org', { account_user: { seat_type: 'standard', phone: 'SECRET' } });
+  const item = { user_id: 'A', account_id: 'org', email: fixtureUser.email, plan_type: 'team',
+    credits: { balance: '0', has_credits: false }, model_usage: { demo: { available: false } } };
+  for (const mismatch of [{ account_id: 'home' }, { email: 'b@example.test' }, { user_id: 'B' }]) {
+    c.accept('usage', 'org', { ...item, ...mismatch });
+    assert.throws(() => c.snapshot([]), /not verified/);
+  }
+  c.accept('usage', 'org', item, 7);
+  c.accept('usage', 'org', { ...item, credits: { balance: 'old' } }, 6);
+  c.failed('usage', 'org', 500, 5);
+  c.accept('auto_top_up', 'org', { payment_method: 'SECRET', is_enabled: true });
+  c.accept('usage/thread_usage/query_v2', 'org', { threads: [{
+    thread_id: 'SECRET', title: 'SECRET', weekly_limit_percent: 0.1, customField: 'SECRET', sessionToken: 'SECRET',
+    apiKey: 'SECRET', name: 'https://example.test/SECRET', groups: [{ model: 'demo', turns: 0 }],
+  }] });
+  c.accept('usage/other', 'home', { value: 'wrong workspace' });
+  const daily = 'https://chatgpt.com/backend-api/wham/analytics/daily-workspace-usage-counts?start_date=';
+  for (const date of ['2026-01-01', '2026-01-24']) {
+    const key = source(new URL(daily + date + '&workspace_user=SECRET'))!;
+    c.accept(key, 'org', { data: [{ date, totals: { text_total_tokens: 456, access_token: 'SECRET' } }] });
+  }
+  const snapshot = c.snapshot([]);
+  assert.equal(Object.keys(snapshot.details).filter(k => k.startsWith('analytics/')).length, 2);
+  assert.deepEqual(snapshot.usage.credits, { balance: '0', has_credits: false });
+  assert.match(JSON.stringify(snapshot), /text_total_tokens/);
+  assert.match(JSON.stringify(snapshot), /"model":"demo","turns":0/);
+  assert.equal(source(new URL('https://chatgpt.com/backend-api/wham/usage/threads/private-id')), undefined);
+  assert.doesNotMatch(JSON.stringify(snapshot), /SECRET|wrong workspace/);
+  c.accept('usage', 'org', { ...item, account_id: 'home' }, 8);
+  assert.equal(c.ready, false);
+});
+
+test('admin throttling is isolated from ChatGPT and stops new admin visits until Retry-After', async () => {
+  const f = fixture();
+  const browser = {
+    async openBackgroundTab() {
+      visits++;
+      const events = new EventEmitter();
+      return Object.assign(events, {
+        goto: async () => {
+          events.emit('response', {
+            url: () => 'https://admin.openai.com/api/workspaces/org/billing', status: () => 429,
+            headers: () => ({ 'retry-after': '7200' }),
+          });
+        },
+        close: async () => {},
+      }) as unknown as Page;
+    },
+  };
+  const owner = { ...workspaces(mixed)[1]!, role: 'account-owner' };
+  let visits = 0;
+  try {
+    assert.equal(await readAdminUsage(f.temporary, browser, { ...owner, role: 'standard-user' }, () => {}), undefined);
+    const started = Date.now();
+    const denied = await readAdminUsage(f.temporary, browser, owner, () => {});
+    assert.match(String(denied?.status), /429/);
+    assert.doesNotThrow(() => checkAccessCooldown(f.root));
+    assert.throws(() => checkAccessCooldown(join(f.temporary, 'admin-access'), started + 7_000_000), /cooldown/);
+    await readAdminUsage(f.temporary, browser, owner, () => {});
+    assert.equal(visits, 1);
+  } finally { f.dispose(); }
+});
+
+test('the switcher visits both logins, separates a shared team and restores each original workspace', async () => {
+  const f = fixture();
+  const changes: string[] = [];
+  const report: Report = { started: 1, updated: 2, finished: false, notices: [], rows: [],
+    profiles: [{ name: 'test', state: 'running', notes: [] }], unmatched: [] };
+  try {
+    const browser = await launchProfile(f.profiles[0]!);
+    try {
+      await browser.page.context().route('**/*', route => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.origin !== 'https://chatgpt.com') return route.abort();
+        if (req.isNavigationRequest()) {
+          const id = url.searchParams.get('login') ?? 'a';
+          const ws = url.searchParams.get('ws') ?? 'home-a';
+          const other = id === 'a' ? 'b' : 'a';
+          changes.push(id + ':' + ws);
+          return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html>
+            <main>Usage limits · 100% left</main>
+            <button role="link" onclick="history.replaceState(null,'','/')">Back to app</button>
+            <button aria-label="Open profile menu" onpointerdown="document.querySelector('#m').hidden=false">Menu</button>
+            <div role="menu" id="m" hidden><button role="menuitem" aria-haspopup="menu"
+              onclick="document.querySelector('#sub').hidden=false">Switch</button></div>
+            <div role="menu" id="sub" hidden>
+              <button role="menuitem">${id}@example.test</button>
+              <button role="menuitem" aria-current="${ws === 'org'}" onclick="location.href='/?login=${id}&ws=org'">Demo</button>
+              <button role="menuitem" aria-current="${ws !== 'org'}" onclick="location.href='/?login=${id}&ws=home-${id}'">Personal account</button>
+              <button role="menuitem" onclick="location.href='/?login=${other}&ws=home-${other}'">${other}@example.test</button>
+            </div>
+            <script>
+              window.onhashchange = () => history.replaceState(null, '', '/settings/usage');
+              for (const p of ['me','accounts/check/test','accounts/optimized/check','wham/usage',
+                'wham/rate-limit-reset-credits','wham/analytics/daily-workspace-usage-counts']) {
+                fetch('/backend-api/'+p,{ headers: {'chatgpt-account-id':'${ws}','test-login':'${id}'} });
+              }
+            </script>` });
+        }
+        const headers = req.headers();
+        const id = headers['test-login'];
+        const workspace = headers['chatgpt-account-id'];
+        const user = { id, email: id + '@example.test' };
+        if (url.pathname === '/backend-api/me') return route.fulfill({ json: user });
+        if (url.pathname.includes('/accounts/check/')) return route.fulfill({ json: { accounts: {
+          default: { account: { ...personal.account, account_id: 'home-' + id } }, org: business,
+        } } });
+        if (url.pathname === '/backend-api/wham/usage') return route.fulfill({ json: {
+          user_id: id, email: user.email, account_id: workspace, credits: { balance: id === 'a' ? '0' : '8' },
+        } });
+        return route.fulfill({ json: {} });
+      });
+      await collectSession(f.root, browser, tracker(report, report.profiles[0]!, new Map(), () => {}), new AbortController().signal);
+      assert.deepEqual(changes, ['a:home-a', 'a:org', 'a:home-a', 'b:home-b', 'b:org', 'b:home-b', 'a:home-a']);
+      assert.equal(report.rows.length, 4);
+      assert.deepEqual(report.rows.filter(r => r.space.id === 'org').map(r => r.data?.usage.credits),
+        [{ balance: '0' }, { balance: '8' }]);
+      assert.ok(report.rows.every(r => r.state === 'done'));
+
+      // The two ranges overlap and can contain the same number of active days.
+      const details = report.rows[0]!.data!.details;
+      for (const [start, turns] of [['01', 56], ['24', 0]] as const) {
+        details['analytics/daily-workspace-usage-counts 2026-01-' + start + ' 2026-01-30 day'] = {
+          data: [{ date: '2026-01-30', totals: { turns } }],
+        };
+      }
+      report.finished = true;
+      const { page } = browser;
+      await page.setContent(html(report));
+      await page.selectOption('#order', 'turns');
+      const first = page.locator('tr.data').first();
+      assert.match(await first.innerText(), /56 ターン/);
+      await page.selectOption('#period', '7');
+      assert.match(await first.innerText(), /0 ターン/);
+      assert.match(await page.locator('tr.data').last().innerText(), /ー ターン/);
+    } finally { await browser.close(); }
+  } finally { f.dispose(); }
+});
+
+test('a delayed response cannot cross navigation to another login on the same workspace', async () => {
+  const events = new EventEmitter();
+  const frame = {};
+  const page = Object.assign(events, { mainFrame: () => frame }) as unknown as Page;
+  const observation = observeUsage(page, 'https://chatgpt.com');
+  const request = { isNavigationRequest: () => false, url: () => 'https://chatgpt.com/backend-api/wham/usage',
+    headers: () => ({ 'chatgpt-account-id': 'org' }) };
+  let resolve!: (value: object) => void;
+  const promise = new Promise<object>(done => { resolve = done; });
+  events.emit('request', request);
+  events.emit('response', { request: () => request, ok: () => true, json: () => promise });
+  const first = observation.current;
+  events.emit('request', { isNavigationRequest: () => true, frame: () => frame, url: () => 'https://chatgpt.com/' });
+  const current = observation.current;
+  current.accept('me', 'org', fixtureUser);
+  current.accept('accounts/check/v4', 'org', mixed);
+  current.accept('accounts/optimized/check', 'org', {});
+  resolve({ user_id: 'A', email: fixtureUser.email, account_id: 'org' });
+  await promise;
+  assert.notEqual(first, current);
+  assert.equal(first.pending, 0);
+  assert.equal(current.ready, false);
+  observation.dispose();
+  assert.equal(events.listenerCount('request'), 0);
+});
+
+test('usage handles shared workspaces per login, coalesces duplicate profiles, and marks old values as stale', () => {
+  const report: Report = { started: 1, updated: 2, finished: false, notices: [], rows: [],
+    profiles: ['first', 'second'].map(name => ({ name, state: 'running', notes: [] })), unmatched: [] };
+  const candidates = new Map([[accountKey(fixtureUser.email), 'A'], [accountKey('other@example.test'), 'other']]);
+  const first = tracker(report, report.profiles[0]!, candidates, () => {});
+  const second = tracker(report, report.profiles[1]!, candidates, () => {});
+  const spaces = workspaces(mixed);
+  const org = spaces[1]!;
+  const userB = { id: 'B', email: 'b@example.test', name: 'B' };
+  first.discover(fixtureUser, spaces);
+  second.discover(fixtureUser, spaces);
+  second.discover(userB, [org]);
+  assert.equal(report.rows.length, 3);
+  assert.deepEqual(report.unmatched, ['other']);
+  assert.equal(first.claim(fixtureUser, org), true);
+  assert.equal(second.claim(fixtureUser, org), false);
+  assert.equal(second.claim(userB, org), true);
+  first.save(fixtureUser, org, { usage: {}, overview: [], details: {}, issues: [], time: 123 });
+  const output = html(report);
+  assert.ok(!output.includes(fixtureUser.name));
+  const saved = previous(output);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0]!.state, 'previous');
+  assert.equal(saved[0]!.data?.time, 123);
+  assert.equal(saved[0]!.user.name, fixtureUser.name);
+  assert.deepEqual(saved[0]!.profiles, ['first', 'second']);
+  assert.throws(() => previous('<html>private report</html>'), /Refusing/);
+});
 
 const fixtureCsv = 'kind,value,state\nemail,a@example.test,無料\nemail,other@example.test,不明\ncard,1234,使用済み\nphone,0123456789,使用中\n';
 const inspection = (email_address: string | null = 'a@example.test', state: Inspection['state'] = 'plus',

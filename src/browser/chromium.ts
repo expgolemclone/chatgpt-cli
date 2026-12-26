@@ -1,12 +1,13 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { isAbsolute, join } from 'node:path';
-import { unlinkSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
+import { mkdirSync, unlinkSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import type { Browser, Page } from 'playwright';
 import type { ChallengeEvent } from './account.ts';
 import { showOfferNotice } from './offer.ts';
-import { assertIdentity, type Profile } from './profiles.ts';
+import { assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
 import { readRegularFile } from '../storage/files.ts';
 
 export function edgeExecutable(): string {
@@ -25,12 +26,11 @@ export async function assertStandardUser(): Promise<void> {
   }
 }
 
-async function startBrowser(profile: Profile, arguments_: string[], detached: boolean): Promise<ChildProcess> {
-  assertIdentity(profile);
+async function startBrowser(directory: string, arguments_: string[], detached: boolean): Promise<ChildProcess> {
   const process = spawn(edgeExecutable(), [
     '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode',
     '--disable-features=msImplicitSignin,msEnableWebToBrowserSignIn,msEnableAADWebToBrowserSignIn,msSeamlessWebToBrowserSignIn,msEdgeOnRampImport,msEdgeFRESpartanImportAllowed,msEdgeContinuousMigrationUser',
-    `--user-data-dir=${profile.path}`, '--hide-crash-restore-bubble', ...arguments_,
+    `--user-data-dir=${directory}`, '--hide-crash-restore-bubble', ...arguments_,
   ], { stdio: 'ignore', detached, windowsHide: !detached });
   await once(process, 'spawn');
   return process;
@@ -39,7 +39,19 @@ async function startBrowser(profile: Profile, arguments_: string[], detached: bo
 /** Installed Edge, with no Playwright launch or remote-debugging flags. The user owns its lifetime. */
 export async function openProfile(profile: Profile, url: string): Promise<void> {
   await assertStandardUser();
-  const process = await startBrowser(profile, ['--new-window', url], true);
+  assertIdentity(profile);
+  const process = await startBrowser(profile.path, ['--new-window', url], true);
+  process.unref();
+}
+
+/** Keep local reports out of signed-in browsers and the login profile inventory. */
+export async function openUsageReport(file: string): Promise<void> {
+  await assertStandardUser();
+  const directory = join(dirname(file), 'report-profiles', 'usage');
+  assertProfileDirectory(directory, false);
+  mkdirSync(directory, { recursive: true });
+  assertProfileDirectory(directory, true);
+  const process = await startBrowser(directory, ['--new-window', pathToFileURL(file).href], true);
   process.unref();
 }
 
@@ -88,6 +100,7 @@ function showVerificationNotice(deadline: string): () => void {
 export async function launchProfile(profile: Profile, artifactsDir?: string): Promise<{
   page: Page; close: () => Promise<void>; onChallenge: (event: ChallengeEvent) => Promise<void>;
   onOffer: (text: string) => Promise<void>;
+  openBackgroundTab: () => Promise<Page>;
 }> {
   await assertStandardUser();
   assertIdentity(profile);
@@ -97,7 +110,8 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
     if (listeners(parseEndpoint(previous).port).length) throw new Error('Dedicated browser profile is already in use.');
     unlinkSync(marker);
   }
-  const process = await startBrowser(profile,
+  assertIdentity(profile);
+  const process = await startBrowser(profile.path,
     ['--no-startup-window', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0'], false);
   let browser: Browser | undefined;
   let dismissNotice: (() => void) | undefined;
@@ -178,7 +192,18 @@ export async function launchProfile(profile: Profile, artifactsDir?: string): Pr
           }
         };
         const onOffer = (text: string) => showOfferNotice(page, profile.name, text, setWindow);
-        return { page, close, onChallenge, onOffer };
+        const openBackgroundTab = async () => {
+          const [tab, target] = await Promise.all([
+            context.waitForEvent('page', { timeout: 10_000 }),
+            session.send('Target.createTarget', { url: 'about:blank', background: true, focus: false }),
+          ]);
+          const window = await session.send('Browser.getWindowForTarget', { targetId: target.targetId });
+          if (window.windowId !== windowId || window.bounds.windowState !== 'minimized' || tab.url() !== 'about:blank') {
+            throw new Error('Expected a background tab in the minimized Edge window.');
+          }
+          return tab;
+        };
+        return { page, close, onChallenge, onOffer, openBackgroundTab };
       }
       await setTimeout(100);
     }
