@@ -104,9 +104,9 @@ test('profile collection discovers only owned direct profiles and creates comple
     assert.equal(first.name, '未ログイン-001');
     assert.equal(second.name, '未ログイン-002');
     assert.notEqual(first.id, second.id);
-    assert.equal(readFileSync(join(first.path, '.gpt-usage-id'), 'utf8'), first.id);
+    assert.equal(readFileSync(join(first.path, '.chatgpt-cli-id'), 'utf8'), first.id);
     mkdirSync(join(root, 'archive'));
-    writeFileSync(join(root, 'archive', '.gpt-usage-id'), 'invalid archive identity');
+    writeFileSync(join(root, 'archive', '.chatgpt-cli-id'), 'invalid archive identity');
     mkdirSync(join(root, 'unmarked'));
     writeFileSync(join(root, '未ログイン-003'), 'occupied file');
     assert.equal(createProfile(root).name, '未ログイン-004');
@@ -120,9 +120,9 @@ test('profile collection discovers only owned direct profiles and creates comple
     symlinkSync(outside, link, 'junction');
     assert.throws(() => listProfiles(root), /unlinked/);
     rmSync(link);
-    writeFileSync(join(second.path, '.gpt-usage-id'), first.id!);
+    writeFileSync(join(second.path, '.chatgpt-cli-id'), first.id!);
     assert.throws(() => listProfiles(root), /Duplicate/);
-    writeFileSync(join(second.path, '.gpt-usage-id'), 'invalid');
+    writeFileSync(join(second.path, '.chatgpt-cli-id'), 'invalid');
     assert.throws(() => listProfiles(root), /Invalid/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
@@ -140,7 +140,7 @@ test('concurrent access blocks keep the longest cooldown and reject invalid meta
     await Promise.all([deferAccess(temporary, retryAt), deferAccess(temporary)]);
     assert.throws(() => checkAccessCooldown(temporary, retryAt - 1), /access_cooldown/);
     checkAccessCooldown(temporary, retryAt);
-    writeFileSync(join(temporary, '.gpt-usage-access.json'), '{}');
+    writeFileSync(join(temporary, '.chatgpt-cli-access.json'), '{}');
     assert.throws(() => claimAccess(temporary, now), /access_state_invalid/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });

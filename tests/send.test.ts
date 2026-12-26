@@ -42,7 +42,7 @@ function fixture() {
         trace('close', { profile: profile.name });
         if (process.env.FIXTURE_CLOSE_FAIL === profile.name) throw new Error('browser did not close');
         globalThis.fixtureClosedProfiles.add(profile.name);
-        if (process.env.FIXTURE_CHANGE_ID === profile.name) writeFileSync(join(profile.path, '.gpt-usage-id'), '0'.repeat(32));
+        if (process.env.FIXTURE_CHANGE_ID === profile.name) writeFileSync(join(profile.path, '.chatgpt-cli-id'), '0'.repeat(32));
       } };
     }
   `;
@@ -322,7 +322,7 @@ test('an access block from a concurrent send stops the open session before submi
       FIXTURE_RETRY_AT: String(retryAt), FIXTURE_CLOSE_FAIL: blocked.name,
     });
     assert.equal(second.status, 1);
-    const state = join(f.root, '.gpt-usage-access.json');
+    const state = join(f.root, '.chatgpt-cli-access.json');
     const cooldown = readFileSync(state, 'utf8');
     assert.equal(Date.parse(JSON.parse(cooldown).next_allowed_at), retryAt);
     rmSync(hold);
@@ -357,7 +357,7 @@ test('a usage limit after acceptance defers only that profile and verified accou
     const failure = records.find(r => r.event === 'profile-failed');
     assert.equal(failure.accountId, accountKey(email));
     assert.ok(Date.parse(failure.usageLimitedUntil) > Date.now());
-    assert.equal(existsSync(join(f.root, '.gpt-usage-access.json')), false);
+    assert.equal(existsSync(join(f.root, '.chatgpt-cli-access.json')), false);
 
     const preview = f.run(['send', '--dry-run']);
     assert.deepEqual(JSON.parse(preview.stdout).deferred, [{ name: limited.name, reason: 'usage-limit' }]);

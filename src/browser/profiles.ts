@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } f
 import { readRegularFile } from '../storage/files.ts';
 
 export interface Profile { name: string; path: string; id: string }
-const identityFile = '.gpt-usage-id';
+const identityFile = '.chatgpt-cli-id';
 const samePath = (a: string, b: string) => normalize(a).toLowerCase() === normalize(b).toLowerCase();
 export const containsPath = (parent: string, child: string) => {
   const difference = relative(parent.toLowerCase(), child.toLowerCase());

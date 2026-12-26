@@ -28,7 +28,7 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
   const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-edge-boundary-`);
   try {
     const profile = createProfile(join(temporary, 'profiles'));
-    const identity = join(profile.path, '.gpt-usage-id');
+    const identity = join(profile.path, '.chatgpt-cli-id');
     writeFileSync(identity, '0'.repeat(32));
     await assert.rejects(launchProfile(profile), /identity changed/);
     writeFileSync(identity, profile.id!);

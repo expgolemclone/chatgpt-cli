@@ -36,7 +36,7 @@ export async function availableForVisit(profile: Profile, previousEnd?: number):
 }
 
 export class AccessStateError extends Error {}
-const stateFile = '.gpt-usage-access.json';
+const stateFile = '.chatgpt-cli-access.json';
 
 function nextAccessTime(path: string): number {
   assertProfileDirectory(path, true);

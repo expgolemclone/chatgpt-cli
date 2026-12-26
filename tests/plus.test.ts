@@ -37,7 +37,7 @@ function fixture() {
     export { inspectProfiles } from ${JSON.stringify(inspectUrl)};
     export async function observeProfile(profile) {
       appendFileSync(process.env.TRACE, JSON.stringify({ event: 'inspect', name: profile.name }) + '\\n');
-      if (process.env.CHANGE_ID === profile.name) writeFileSync(join(profile.path, '.gpt-usage-id'), '0'.repeat(32));
+      if (process.env.CHANGE_ID === profile.name) writeFileSync(join(profile.path, '.chatgpt-cli-id'), '0'.repeat(32));
       return JSON.parse(process.env.INSPECTIONS || '{}')[profile.name] ||
         { status: 'unknown', email_address: null, state: '不明', reason: 'fixture' };
     }
@@ -75,7 +75,7 @@ export async function setTimeout(ms) {
   appendFileSync(process.env.TRACE, JSON.stringify({ event: 'sleep', ms }) + '\\n');
   if (process.env.BUSY_DURING_WAIT) process.env.IN_USE = process.env.BUSY_DURING_WAIT;
   if (process.env.BLOCK_DURING_WAIT) writeFileSync(
-    join(process.env.LOCALAPPDATA, 'chatgpt-cli', 'edge-profiles', '.gpt-usage-access.json'),
+    join(process.env.LOCALAPPDATA, 'chatgpt-cli', 'edge-profiles', '.chatgpt-cli-access.json'),
     JSON.stringify({ next_allowed_at: process.env.BLOCK_DURING_WAIT }));
 }` })};
         return Object.hasOwn(sources, url) ? { format: 'module', source: sources[url], shortCircuit: true } : next(url, context);

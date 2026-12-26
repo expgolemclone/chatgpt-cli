@@ -71,7 +71,7 @@ test('confirmed identity updates only its email row and moves browser data witho
     const renamed = join(f.root, 'a@example.test');
     assert.equal(results[0]!.profile.path, renamed);
     assert.equal(results[0]!.profile.name, 'a@example.test');
-    assert.equal(readFileSync(join(renamed, '.gpt-usage-id'), 'utf8'), first.id);
+    assert.equal(readFileSync(join(renamed, '.chatgpt-cli-id'), 'utf8'), first.id);
     assert.equal(readFileSync(join(renamed, 'cookies.txt'), 'utf8'), 'existing browser data');
     assert.equal(existsSync(first.path), false);
     assert.equal(existsSync(second.path), true);
@@ -125,7 +125,7 @@ test('collisions, invalid inspections, duplicate emails, and changed identities 
       if (scenario === 'duplicate') writeFileSync(f.ledger, fixtureCsv + 'email,A@example.test,plus\n');
       const before = readFileSync(f.ledger, 'utf8');
       await assert.rejects(syncUsage(f.root, f.ledger, first.name, async () => {
-        if (scenario === 'identity') writeFileSync(join(first.path, '.gpt-usage-id'), '0'.repeat(32));
+        if (scenario === 'identity') writeFileSync(join(first.path, '.chatgpt-cli-id'), '0'.repeat(32));
         if (scenario === 'invalid-state') return { ...inspection(), state: 'pro' } as unknown as Inspection;
         if (scenario === 'invalid-status') return { ...inspection(), status: 'invalid' } as unknown as Inspection;
         return inspection(scenario.includes('@') || scenario === 'invalid' ? scenario : 'a@example.test');

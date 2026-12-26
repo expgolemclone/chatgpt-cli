@@ -22,7 +22,7 @@ test('prune fails closed for linked directories, archive roots, and changed prof
     await assert.rejects(pruneProfiles(linked, confirm, neverInspect).next(), /unlinked/);
     await assert.rejects(pruneProfiles(join(root, 'archive'), confirm, neverInspect).next(), /Archived profiles/);
     await assert.rejects(pruneProfiles(root, async () => {
-      writeFileSync(join(profile.path, '.gpt-usage-id'), '0'.repeat(32));
+      writeFileSync(join(profile.path, '.chatgpt-cli-id'), '0'.repeat(32));
       return true;
     }, async () => ({ status: 'logged_out', email_address: null, state: '不明', reason: 'fixture' })).next(), /identity changed/);
     assert.equal(existsSync(profile.path), true);

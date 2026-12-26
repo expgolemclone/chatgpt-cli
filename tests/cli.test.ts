@@ -55,11 +55,11 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       const single = run('send', '--dry-run', '--profile', 'FREE ONE');
       assert.equal(single.status, 0, single.stderr);
       assert.deepEqual(JSON.parse(single.stdout).profiles.map((profile: { name: string }) => profile.name), [names[0]]);
-      for (const name of [profiles[0]!.path, 'free', 'unmarked', 'archive', '../gpt-usage']) {
+      for (const name of [profiles[0]!.path, 'free', 'unmarked', 'archive', '../chatgpt-cli']) {
         assert.match(run('send', '--dry-run', '--profile', name).stderr, /No profile named/);
       }
       assert.equal(existsSync(logs), false);
-      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
+      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.chatgpt-cli-id']);
     });
 
     await t.test('browse requires explicit live scope and reproduces a read-only preview for one profile', () => {
@@ -80,7 +80,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
         assert.deepEqual(JSON.parse(single.stdout).profiles, [{ name, pages }]);
       }
       assert.equal(existsSync(logs), false);
-      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
+      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.chatgpt-cli-id']);
     });
 
     await t.test('preview uses attempted history without modifying logs', () => {
@@ -131,7 +131,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
         assert.equal(result.stdout, '');
       }
       assert.equal(existsSync(logs), false);
-      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.gpt-usage-id']);
+      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.chatgpt-cli-id']);
       assert.equal(readFileSync(ledger, 'utf8'), csv);
     });
   } finally {
@@ -379,7 +379,7 @@ test('image shares server blocks with pending and new commands, but not ordinary
     for (const profile of [a, b]) writeFileSync(join(profile.path, 'Local State'), '{}');
     const quota = await start(image(b.name), { IMAGE_LIMIT: '1' }).done;
     assert.match(quota.stderr, /account usage limit/i);
-    assert.equal(existsSync(join(root, '.gpt-usage-access.json')), false);
+    assert.equal(existsSync(join(root, '.chatgpt-cli-access.json')), false);
 
     writeFileSync(hold, '1');
     const pending = start(image(a.name), { HOLD_FILE: hold, SIGNAL_FILE: signal });
