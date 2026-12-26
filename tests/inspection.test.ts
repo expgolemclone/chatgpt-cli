@@ -93,7 +93,7 @@ test('login routes and allowed origins recognize ChatGPT and OpenAI auth pages w
 });
 
 test('profile collection discovers only owned direct profiles and creates complete fresh identities', () => {
-  const temporary = mkdtempSync('C:/dev/tmp/gpt-collection-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-collection-`);
   try {
     const root = join(temporary, 'profiles');
     assert.deepEqual(listProfiles(root), []);
@@ -128,7 +128,7 @@ test('profile collection discovers only owned direct profiles and creates comple
 });
 
 test('concurrent access blocks keep the longest cooldown and reject invalid metadata', async () => {
-  const temporary = mkdtempSync('C:/dev/tmp/gpt-cooldown-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-cooldown-`);
   try {
     const now = Date.now();
     claimAccess(temporary, now);

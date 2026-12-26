@@ -9,7 +9,7 @@ export function readRegularFile(path: string): string | undefined {
 }
 
 export function replaceRegularFile(path: string, contents: string, expected = readRegularFile(path)): void {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-file-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-file-`);
   try {
     const staged = join(temporary, 'contents');
     writeFileSync(staged, contents, { flag: 'wx' });

@@ -9,7 +9,7 @@ const line = (event: string, time: string, promptId?: string) =>
   JSON.stringify({ event, time, promptId, profile: fixtureProfile.name });
 
 test('history uses latest attempted sends, including failures and uncertain outcomes', () => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-prompt-history-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-prompt-history-`);
   try {
     const logs = join(temporary, 'logs');
     assert.deepEqual([...promptHistoryFor(readSendHistory(logs), fixtureProfile)], []);
@@ -40,7 +40,7 @@ test('history uses latest attempted sends, including failures and uncertain outc
 });
 
 test('malformed logs and invalid sending events fail instead of silently losing history', () => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-prompt-history-invalid-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-prompt-history-invalid-`);
   try {
     const file = join(temporary, 'broken.jsonl');
     for (const contents of ['{', line('sending', 'bad time', 'id'),
@@ -53,7 +53,7 @@ test('malformed logs and invalid sending events fail instead of silently losing 
 });
 
 test('prompt history is isolated by identity and imports only matching legacy names', () => {
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-prompt-identities-');
+  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-prompt-identities-`);
   const first = { name: 'renamed@example.test', id: 'a'.repeat(32), path: join(directory, 'renamed') };
   const second = { name: 'other@example.test', id: 'b'.repeat(32), path: join(directory, 'other') };
   const event = (fields: Record<string, unknown>) => JSON.stringify({ event: 'sending', time: '2026-01-01T00:00:00Z', ...fields });
@@ -76,7 +76,7 @@ test('prompt history is isolated by identity and imports only matching legacy na
 });
 
 test('verified account history is shared across profiles without guessing unnamed legacy profiles', () => {
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-account-history-');
+  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-account-history-`);
   const email = 'same@example.test';
   const unnamed = { name: 'temporary', id: 'a'.repeat(32), path: join(directory, 'temporary') };
   const event = (fields: Record<string, unknown>) => JSON.stringify({ time: '2026-01-01T00:00:00Z', ...fields });

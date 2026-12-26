@@ -103,7 +103,7 @@ export async function generateImage(profile: Profile, promptFile: string, destin
       if (!releaseOutput) throw new ImageError('Another image command is using this output path.');
       if (lstatSync(output, { throwIfNoEntry: false })) throw new ImageError(hint);
       hint = 'Check that the dedicated browser profile is closed and available to the current user.';
-      const artifacts = await mkdtemp(resolve('C:/dev/tmp/chatgpt-image-'));
+      const artifacts = await mkdtemp(resolve(`${process.env.DEV_ROOT}/tmp/chatgpt-image-`));
       try {
         const browser = await launchProfile(profile, artifacts);
         try {

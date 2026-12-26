@@ -15,7 +15,7 @@ const accessUrl = new URL('../src/browser/access.ts', import.meta.url).href;
 const profilesUrl = new URL('../src/browser/profiles.ts', import.meta.url).href;
 
 function fixture() {
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-plus-');
+  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-plus-`);
   const localAppData = join(directory, 'localappdata');
   const base = join(localAppData, 'chatgpt-cli');
   const root = join(base, 'edge-profiles');

@@ -15,7 +15,7 @@ const inspection = (email_address: string | null = 'a@example.test', state: Insp
 const unknown = () => inspection(null, '不明', 'unknown', 'fixture');
 
 function fixture() {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-usage-test-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-usage-test-`);
   const root = join(temporary, 'profiles');
   const ledger = join(temporary, 'private-data', 'ledger.csv');
   mkdirSync(join(temporary, 'private-data'));

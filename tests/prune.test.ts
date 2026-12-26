@@ -10,7 +10,7 @@ import { pruneProfiles } from '../src/browser/prune.ts';
 import { acquirePathLock, isLockedError } from '../src/storage/lock.ts';
 
 test('prune fails closed for linked directories, archive roots, and changed profile identities', async () => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-prune-safety-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-prune-safety-`);
   try {
     const root = join(temporary, 'profiles');
     const profile = createProfile(root);
@@ -31,7 +31,7 @@ test('prune fails closed for linked directories, archive roots, and changed prof
 });
 
 test('prune requires confirmation for each signed-out profile, never for signed-in or uncertain profiles', async () => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-prune-decisions-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-prune-decisions-`);
   try {
     for (const [name, status, confirmed] of [
       ['signed-in', 'logged_in', true], ['uncertain', 'unknown', true],
@@ -70,7 +70,7 @@ test('prune requires confirmation for each signed-out profile, never for signed-
 });
 
 test('CLI inspects once and applies the current confirmation without opening a browser', () => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-prune-cli-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-prune-cli-`);
   try {
     const preload = join(temporary, 'preload.mjs');
     const inspection = `

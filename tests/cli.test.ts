@@ -13,7 +13,7 @@ import { createNamedProfile } from './fixtures/profiles.ts';
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 
 test('the standalone CLI discovers dedicated Edge profiles and validates each command before side effects', async t => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-cli-test-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-cli-test-`);
   const localAppData = join(temporary, 'localappdata');
   const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
@@ -140,7 +140,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
 });
 
 test('dedicated directories reject normal browser data, files, and links', () => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-dedicated-dir-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-dedicated-dir-`);
   try {
     const local = process.env.LOCALAPPDATA!;
     const normalEdge = join(local, 'Microsoft', 'Edge', 'User Data');
@@ -161,7 +161,7 @@ test('dedicated directories reject normal browser data, files, and links', () =>
 });
 
 function parallelCli() {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-cli-parallel-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-cli-parallel-`);
   const localAppData = join(temporary, 'localappdata');
   const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const trace = join(temporary, 'trace.jsonl');

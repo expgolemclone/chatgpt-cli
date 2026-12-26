@@ -103,7 +103,7 @@ export function createProfile(root: string): Profile {
   while (occupied.has(`未ログイン-${String(number).padStart(3, '0')}`)) number++;
   const name = `未ログイン-${String(number).padStart(3, '0')}`;
   const profile = { name, path: join(root, name), id: randomUUID().replaceAll('-', '') };
-  const temporary = mkdtempSync('C:/dev/tmp/gpt-profile-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-profile-`);
   try {
     writeFileSync(join(temporary, identityFile), profile.id, { flag: 'wx' });
     mkdirSync(root, { recursive: true });

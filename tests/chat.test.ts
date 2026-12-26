@@ -10,7 +10,7 @@ import { createProfile } from '../src/browser/profiles.ts';
 import { AccountMismatchError, LoginRequiredError, ProfileNotReadyError, runChat } from '../src/chat.ts';
 
 test('Edge keeps reasoning at minimum across chats, including a late reset and a Free offer', async () => {
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-instant-');
+  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-instant-`);
   try {
     const browser = await launchProfile(createProfile(directory));
     try {

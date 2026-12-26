@@ -25,7 +25,7 @@ test('CDP endpoint metadata accepts only a loopback browser path and valid port'
 });
 
 test('changed identities and linked CDP metadata cannot launch or redirect inspection', async () => {
-  const temporary = mkdtempSync('C:/dev/tmp/gpt-edge-boundary-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-edge-boundary-`);
   try {
     const profile = createProfile(join(temporary, 'profiles'));
     const identity = join(profile.path, '.gpt-usage-id');
@@ -66,7 +66,7 @@ test('Edge restricts only the browse phase, then allows submissions in the same 
   const paths = ['/first', '/redirect', '/missing', '/file', '/last'];
   const origin = `http://127.0.0.1:${address.port}`;
   const urls = paths.map(path => origin + path);
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-startup-');
+  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-startup-`);
   try {
     const profile = createProfile(directory);
     const first = await launchProfile(profile);
@@ -91,7 +91,7 @@ test('Edge restricts only the browse phase, then allows submissions in the same 
 });
 
 test('verification prompts once per interactive challenge and ends the notice on recovery or close', async t => {
-  const directory = mkdtempSync('C:/dev/tmp/chatgpt-verification-');
+  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-verification-`);
   const notices: string[] = [];
   try {
     const browser = await launchProfile(createProfile(directory));
@@ -153,7 +153,7 @@ test('an offer only restores Edge on review and minimizes it before resuming', a
 
 for (const exits of [true, false]) {
   test(`owned Edge process cleanup tolerates taskkill errors only after exit: exits=${exits}`, async t => {
-    const temporary = mkdtempSync('C:/dev/tmp/gpt-browser-cleanup-');
+    const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-browser-cleanup-`);
     const profile = createProfile(join(temporary, 'profiles'));
     const child = new ChildProcess();
     Object.defineProperty(child, 'pid', { value: 32123 });

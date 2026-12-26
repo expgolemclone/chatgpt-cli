@@ -58,7 +58,7 @@ test('Windows parsing rejects ordinary profiles, ambiguous switches, URL lookali
 });
 
 test('a non-Edge executable with the selected directory is not treated as a running profile', async () => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-process-executable-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-process-executable-`);
   const profile = createProfile(join(temporary, 'profiles'));
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)',
     '--', '--user-data-dir=' + profile.path], { stdio: 'ignore' });
@@ -75,7 +75,7 @@ test('a non-Edge executable with the selected directory is not treated as a runn
 });
 
 test('a growing or failed native inventory does not return an incomplete result', () => {
-  const temporary = mkdtempSync('C:/dev/tmp/chatgpt-process-inventory-');
+  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-process-inventory-`);
   try {
     const profile = createProfile(join(temporary, 'profiles'));
     const script = [
