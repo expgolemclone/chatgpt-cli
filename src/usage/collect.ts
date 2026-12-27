@@ -22,6 +22,7 @@ export interface Progress {
   claim(user: User, space: Workspace): boolean;
   save(user: User, space: Workspace, snapshot: Snapshot): void;
   miss(user: User, space: Workspace, message: string): void;
+  verification(deadline?: Date): void;
   note(message: string): void;
 }
 
@@ -155,7 +156,8 @@ export async function collectSession(root: string, browser: Awaited<ReturnType<t
   const { page } = browser;
   page.setDefaultTimeout(5000);
   const options = { ...manualVerification(browser, event => {
-    if (event.phase === 'waiting' && event.verifyBy) progress.note('本人確認の期限 ' + event.verifyBy.toLocaleTimeString());
+    if (event.phase === 'waiting' && event.verifyBy) progress.verification(event.verifyBy);
+    if (event.phase === 'cleared') progress.verification();
   }), readingUsage: true, signal };
   const { account, dispose } = observeAccount(page, origin, options.onChallenge, source);
   const usage = observeUsage(page, origin);
@@ -249,7 +251,13 @@ export async function collectSession(root: string, browser: Awaited<ReturnType<t
           progress.discover(user, more);
           spaces.push(...more);
         }
-        progress.save(user, current.space, data);
+        // Some switches only return the compact Codex list. Preserve the full membership
+        // observed for this same login and workspace earlier in the current visit.
+        const active = current.capture.active!;
+        const samePlan = active.subscription.plan_type === space.subscription.plan_type;
+        const complete = samePlan && !Object.hasOwn(active.subscription, 'has_active_subscription') &&
+          Object.hasOwn(space.subscription, 'has_active_subscription');
+        progress.save(user, complete ? space : active, data);
       }
       menu ??= await switcher(page, user);
       return menu.addresses.filter(a => a !== address);
@@ -302,6 +310,7 @@ export async function collectSession(root: string, browser: Awaited<ReturnType<t
       }
     }
   } catch (error) {
+    if (signal.aborted && !account.block && !account.challengeLimit) signal.throwIfAborted();
     throw accessBlock(account, 'usage', error) ?? error;
   } finally {
     usage.dispose();

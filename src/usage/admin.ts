@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Page, Response } from 'playwright';
-import { checkAccessCooldown, deferAccess } from '../browser/access.ts';
+import { AccessStateError, checkAccessCooldown, deferAccess } from '../browser/access.ts';
 import { assertProfileDirectory } from '../browser/profiles.ts';
 import type { Fields, Workspace } from './capture.ts';
 
@@ -63,8 +63,8 @@ export async function readAdminUsage(base: string, browser: { openBackgroundTab(
     }
     return result;
   } catch (error) {
-    const status = error instanceof Error && error.message.startsWith('access_cooldown_until_')
-      ? '管理画面はアクセス制限中 · ' + error.message.slice('access_cooldown_until_'.length)
+    const status = error instanceof AccessStateError && error.retryAt
+      ? '管理画面はアクセス制限中 · ' + new Date(error.retryAt).toLocaleString('ja-JP')
       : '管理画面を読み込めません';
     return { ...result, status };
   } finally {

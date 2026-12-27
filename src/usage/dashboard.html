@@ -129,9 +129,21 @@ function pair(key, value) {
 }
 const labels = {previous:'前回値',waiting:'待機中',loading:'取得中',running:'巡回中',done:'取得済み',disabled:'無効',failed:'取得失敗',busy:'使用中',stopped:'中断'};
 const live = report.rows.filter(r => r.state === 'done');
-const complete = report.profiles.filter(p => !['waiting','running'].includes(p.state)).length;
+const complete = report.profiles.filter(p => !['waiting','running','stopped'].includes(p.state)).length;
+const verifying = report.profiles.filter(p => p.state==='running' && p.verifyBy && p.verifyBy>Date.now());
 const errors = report.profiles.filter(p => p.notes.length || ['failed','busy','stopped'].includes(p.state));
 const incomplete=live.filter(r=>r.data.issues.length || r.data.details.admin?.status);
+const windows = row => Object.values(row.data?.usage.rate_limit ?? {}).filter(w=>w && typeof w==='object' && Number.isFinite(w.used_percent));
+const left = w => w.remaining_percent ?? 100-w.used_percent;
+function overviewDifferences(row) {
+  const values=(row.data?.overview??[]).flatMap(line=>{
+    const hit=/^(?:残り\s*([\d.]+)%|([\d.]+)%\s*(?:remaining|left))$/i.exec(line);
+    return hit?[Number(hit[1]??hit[2])]:[];
+  });
+  const limits=windows(row);
+  return values.length===limits.length ? limits.flatMap((w,i)=>values[i]===left(w)?[]:[{window:w,overview:values[i]}]) : [];
+}
+const differences=new Map(report.rows.map(r=>[r,overviewDifferences(r)]));
 const sharedBalances=new Map();
 for (const row of live) {
   const balance=row.data.details.remaining_balance?.balance;
@@ -140,7 +152,10 @@ for (const row of live) {
   }
 }
 const overdue = !report.finished && Date.now()-report.updated > 360000;
-$('phase').textContent = (report.finished ? errors.length || report.notices.length || incomplete.length || report.unmatched.length ? '一部未取得' : '巡回完了' : overdue ? '更新停止' : '巡回中') + ' · ' + complete + ' / ' + report.profiles.length;
+const phase = report.finished
+  ? report.retryAt>Date.now() ? 'アクセス制限中' : errors.length || report.notices.length || incomplete.length || report.unmatched.length ? '一部未取得' : '巡回完了'
+  : overdue ? '更新停止' : verifying.length ? '本人確認待ち' : '巡回中';
+$('phase').textContent = phase + ' · 巡回 ' + complete + ' / ' + report.profiles.length;
 $('updated').textContent = date(report.updated);
 $('progress').max = report.profiles.length || 1;
 $('progress').value = complete;
@@ -149,21 +164,35 @@ function stat(label,value,cls) {
   div.append(el('small',label),el('b',value,cls));
   $('stats').append(div);
 }
-stat('取得済み / 検出した所属',live.length+' / '+report.rows.filter(r=>r.state!=='previous').length);
-stat('取得済みアカウント',new Set(live.map(r=>r.user.id)).size);
-stat('ワークスペース数 · 個人含む',new Set(live.map(r=>r.space.id)).size);
+function totals(key) {
+  const count=rows=>new Set(rows.map(r=>r[key].id)).size;
+  return count(live)+' / '+count(report.rows);
+}
+stat('所属 · 今回取得 / 一覧全体',live.length+' / '+report.rows.length);
+stat('アカウント · 今回取得 / 一覧全体',totals('user'));
+stat('ワークスペース · 個人含む',totals('space'));
 stat('上限到達',live.filter(r=>r.data.usage.rate_limit?.limit_reached).length,'low');
 if (report.finished) $('updated').textContent+=' · '+Math.round((report.updated-report.started)/1000)+'秒';
 function block(title, content, open=false) {
   const d=el('details');d.open=open;d.append(el('summary',title),content);return d;
 }
+if (report.retryAt) $('notes').append(el('p',report.retryAt>Date.now()
+  ? '最新の保存値を表示しています. 再開可能時刻 '+date(report.retryAt)
+  : 'アクセス制限による中断. 更新するには //usage を再実行してください.','zero'));
+if (verifying.length) {
+  $('notes').append(el('strong','専用 Edge で本人確認を完了してください. 確認後に収集を再開します.'));
+  for (const p of verifying) $('notes').append(el('p',p.name+' · 期限 '+date(p.verifyBy),'low'));
+}
+const previous=report.rows.filter(r=>r.state!=='done'&&r.data).length;
+if (previous) $('notes').append(el('p','前回値を表示中の所属 '+previous+' 件. 今回の集計には含めていません.','low'));
 for (const n of new Set(report.notices)) $('notes').append(el('p',n,'zero'));
 if (errors.length) $('notes').append(el('p','未取得または要確認のプロファイル '+errors.length+' 件. 下の巡回結果を確認してください.','low'));
 if (incomplete.length) $('notes').append(el('p','管理画面または詳細の一部を参照できない所属が '+incomplete.length+' 件あります.','low'));
+if (report.rows.some(r=>differences.get(r).length)) $('notes').append(el('p','概要と残量が異なる行には使用状況の最新応答を表示しています. 詳細で両方の値を確認できます.','low'));
 if (report.unmatched.length) {
   const list=el('div');
   for(const n of report.unmatched) list.append(el('p',n));
-  $('notes').append(block('台帳・履歴の未照合候補 · '+report.unmatched.length+' 件',list));
+  $('notes').append(block('台帳・履歴などの今回未照合候補 · '+report.unmatched.length+' 件',list));
 }
 $('profiles').querySelector('summary').textContent = 'プロファイル別の巡回結果 · '+report.profiles.length+' 件';
 for(const p of report.profiles) {
@@ -172,12 +201,10 @@ for(const p of report.profiles) {
   const accounts=[...new Set(memberships.map(r=>r.user.email))];
   const mismatch=accounts.length && p.name.includes('@') && !accounts.some(a=>a.toLowerCase()===p.name.toLowerCase());
   const notes=mismatch ? ['プロファイル名とログインが異なります',...p.notes] : p.notes;
-  row.append(el('td',p.name),el('td',labels[p.state]),el('td',accounts.join(', ')||'ー'),
+  row.append(el('td',p.name),el('td',verifying.includes(p)?'本人確認待ち':labels[p.state]),el('td',accounts.join(', ')||'ー'),
     el('td',memberships.length||'ー'),el('td',notes.join(' · '),mismatch?'low':''));
   $('profiles').querySelector('tbody').append(row);
 }
-const windows = row => Object.values(row.data?.usage.rate_limit ?? {}).filter(w=>w && typeof w==='object' && Number.isFinite(w.used_percent));
-const left = w => w.remaining_percent ?? 100-w.used_percent;
 const reset = w => w.reset_at ? w.reset_at*1000 : null;
 function duration(sec) {
   if (sec == null) return '利用枠';
@@ -260,6 +287,9 @@ function detail(r,stats) {
   if(!d) return box;
   if(d.issues.length) box.append(el('p',d.issues.join(' · '),'low'));
   if(x.admin?.status) box.append(el('p',x.admin.status,'low'));
+  for (const {window:w,overview} of differences.get(r)) {
+    box.append(el('p',duration(w.limit_window_seconds)+'枠の残量 · 概要 '+fmt(overview)+'% / 最新応答 '+fmt(left(w))+'%','low'));
+  }
   for (const w of windows(r)) {
     box.append(pair(duration(w.limit_window_seconds)+'枠', '使用 '+fmt(w.used_percent)+'% · 残り '+fmt(left(w))+'% · リセット '+date(reset(w))));
   }
@@ -353,7 +383,10 @@ function detail(r,stats) {
   }
   return box;
 }
-for(const p of [...new Set(report.rows.map(r=>r.space.plan).filter(Boolean))].sort()) $('plan').add(new Option(p,p));
+const planNames=new Map(['Free','Plus','Business','Pro','Enterprise'].map(name=>[name.toLowerCase(),name]));
+planNames.set('team','Business');
+const planName=space=>planNames.get(space.plan.toLowerCase())??space.plan;
+for(const p of [...new Set(report.rows.map(r=>planName(r.space)).filter(Boolean))].sort()) $('plan').add(new Option(p,p));
 const state=history.state?.started===report.started?history.state:{};
 const controls=['plan','period','order','query'];
 for(const key of controls) if(state[key]) $(key).value=state[key];
@@ -361,7 +394,7 @@ let expanded=state.row;
 const identity=r=>r.user.id+':'+r.space.id;
 function draw() {
   const q=$('query').value.toLowerCase(), plan=$('plan').value, order=$('order').value;
-  const rows=report.rows.filter(r=>(!plan||r.space.plan===plan)&&[r.user.email,r.user.name,r.space.name,...r.profiles].join(' ').toLowerCase().includes(q));
+  const rows=report.rows.filter(r=>(!plan||planName(r.space)===plan)&&[r.user.email,r.user.name,r.space.name,...r.profiles].join(' ').toLowerCase().includes(q));
   const stats=new Map(rows.map(r=>[r,activity(r)]));
   const score=r=>order==='turns'||order==='tokens'?stats.get(r)[order]??Infinity:
     Math.min(...windows(r).map(w=>order==='reset'?reset(w)??Infinity:left(w)));
@@ -383,7 +416,7 @@ function draw() {
     name.onclick=()=>{expanded=expanded===id?null:id;draw()};
     cell(name,el('small',r.user.name));
     cell(el('strong',r.space.name),el('small',r.space.role||'ー'));
-    cell(el('span',r.space.plan||'ー','tag'));
+    cell(el('span',planName(r.space)||'ー','tag'));
     const w=windows(r);
     for(const set of [w.filter(v=>v.limit_window_seconds<604800),w.filter(v=>!(v.limit_window_seconds<604800))]) {
       if(set.length) cell(...set.map(meter));else cell('ー');
@@ -395,7 +428,9 @@ function draw() {
     cell(el('b',u.credits?.unlimited?'無制限':fmt(shared??u.credits?.balance),'balance'),el('small',shared!=null?'共有':''));
     cell(fmt(u.rate_limit_reset_credits?.available_count??x['rate-limit-reset-credits']?.available_count));
     const bad=r.state==='failed'||r.data?.issues.length||x.admin?.status;
-    cell(el('span',bad&&r.state==='done'?'詳細一部未取得':labels[r.state],bad?'low':'nowrap'),el('small',(r.state!=='done'&&r.data?'前回 ':'')+date(r.data?.time),'nowrap'));
+    const status=cell(el('span',bad&&r.state==='done'?'詳細一部未取得':labels[r.state],bad?'low':'nowrap'),
+      el('small',(r.state!=='done'&&r.data?'前回 ':'')+date(r.data?.time),'nowrap'));
+    if (differences.get(r).length) status.append(el('small','概要と残量差あり','low'));
     $('rows').append(tr);
     if(expanded===id) {
       tr.classList.add('active');

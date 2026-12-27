@@ -123,7 +123,7 @@ test('the switcher visits both logins, separates a shared team and restores each
             </div>
             <script>
               window.onhashchange = () => history.replaceState(null, '', '/settings/usage');
-              for (const p of ['me','accounts/check/test','accounts/optimized/check','wham/usage',
+              for (const p of ['me','accounts/check/test','accounts/optimized/check','wham/accounts/check','wham/usage',
                 'wham/rate-limit-reset-credits','wham/analytics/daily-workspace-usage-counts']) {
                 fetch('/backend-api/'+p,{ headers: {'chatgpt-account-id':'${ws}','test-login':'${id}'} });
               }
@@ -135,8 +135,12 @@ test('the switcher visits both logins, separates a shared team and restores each
         const user = { id, email: id + '@example.test' };
         if (url.pathname === '/backend-api/me') return route.fulfill({ json: user });
         if (url.pathname.includes('/accounts/check/')) return route.fulfill({ json: { accounts: {
-          default: { account: { ...personal.account, account_id: 'home-' + id } }, org: business,
+          default: { account: { ...personal.account, account_id: 'home-' + id } },
+          ...(workspace !== 'org' && { org: { ...business, entitlement: { has_active_subscription: true } } }),
         } } });
+        if (url.pathname.endsWith('/wham/accounts/check')) {
+          return route.fulfill({ json: { accounts: [{ ...business.account, id: 'org' }] } });
+        }
         if (url.pathname === '/backend-api/wham/usage') return route.fulfill({ json: {
           user_id: id, email: user.email, account_id: workspace, credits: { balance: id === 'a' ? '0' : '8' },
         } });
@@ -148,6 +152,7 @@ test('the switcher visits both logins, separates a shared team and restores each
       assert.deepEqual(report.rows.filter(r => r.space.id === 'org').map(r => r.data?.usage.credits),
         [{ balance: '0' }, { balance: '8' }]);
       assert.ok(report.rows.every(r => r.state === 'done'));
+      assert.ok(report.rows.filter(r => r.space.id === 'org').every(r => r.space.subscription.has_active_subscription));
 
       // The two ranges overlap and can contain the same number of active days.
       const details = report.rows[0]!.data!.details;
@@ -199,7 +204,17 @@ test('usage handles shared workspaces per login, coalesces duplicate profiles, a
   const report: Report = { started: 1, updated: 2, finished: false, notices: [], rows: [],
     profiles: ['first', 'second'].map(name => ({ name, state: 'running', notes: [] })), unmatched: [] };
   const candidates = new Map([[accountKey(fixtureUser.email), 'A'], [accountKey('other@example.test'), 'other']]);
-  const first = tracker(report, report.profiles[0]!, candidates, () => {});
+  const current = report.profiles[0]!;
+  let updates = 0;
+  const first = tracker(report, current, candidates, force => { if (force) updates++; });
+  first.verification(new Date(1234));
+  first.verification(new Date(1234));
+  assert.equal(updates, 1);
+  assert.equal(current.verifyBy, 1234);
+  first.verification();
+  assert.equal(updates, 2);
+  assert.equal(current.verifyBy, undefined);
+  assert.deepEqual(current.notes, []);
   const second = tracker(report, report.profiles[1]!, candidates, () => {});
   const spaces = workspaces(mixed);
   const org = spaces[1]!;

@@ -20,9 +20,10 @@ interface Row {
 interface Visit {
   name: string; state: 'waiting' | 'running' | 'done' | 'busy' | 'failed' | 'stopped';
   notes: string[];
+  verifyBy?: number;
 }
 export interface Report {
-  started: number; updated: number; finished: boolean;
+  started: number; updated: number; finished: boolean; retryAt?: number;
   profiles: Visit[]; rows: Row[]; unmatched: string[]; notices: string[];
 }
 
@@ -32,16 +33,20 @@ export function html(report: Report): string {
   return template.replace(marker, () => marker + JSON.stringify(report).replaceAll('<', '\\u003c'));
 }
 
-export function previous(contents?: string): Row[] {
-  if (!contents) return [];
+function parseReport(contents: string): Report {
   const start = contents.indexOf(marker);
   if (start !== -1) {
     const from = start + marker.length;
     const data = JSON.parse(contents.slice(from, contents.indexOf('</script>', from))) as Report;
-    if (Array.isArray(data.rows)) return data.rows.filter(r => r.data && r.user?.id && r.space?.id)
-      .map(r => ({ ...r, state: 'previous' }));
+    if (Array.isArray(data.rows) && Array.isArray(data.profiles) && Array.isArray(data.notices)) return data;
   }
   throw new Error('Refusing to overwrite an unrecognized usage.html.');
+}
+
+export function previous(contents?: string): Row[] {
+  if (!contents) return [];
+  return parseReport(contents).rows.filter(r => r.data && r.user?.id && r.space?.id)
+    .map(r => ({ ...r, state: 'previous' }));
 }
 
 async function inventory(base: string, profiles: Profile[], notices: string[]) {
@@ -68,7 +73,7 @@ async function inventory(base: string, profiles: Profile[], notices: string[]) {
   return candidates;
 }
 
-export function tracker(report: Report, visit: Visit, candidates: Map<string, string>, update: () => void): Progress {
+export function tracker(report: Report, visit: Visit, candidates: Map<string, string>, update: (force?: boolean) => void): Progress {
   const lookup = (user: User, space: Workspace) =>
     report.rows.find(r => r.user.id === user.id && r.space.id === space.id)!;
   return {
@@ -110,8 +115,25 @@ export function tracker(report: Report, visit: Visit, candidates: Map<string, st
       visit.notes.push(space.name + ': ' + message);
       update();
     },
+    verification(deadline) {
+      if (visit.verifyBy === deadline?.getTime()) return;
+      if (deadline) visit.verifyBy = deadline.getTime();
+      else delete visit.verifyBy;
+      update(true);
+    },
     note(message) { visit.notes.push(message); },
   };
+}
+
+function finish(report: Report) {
+  for (const visit of report.profiles) {
+    if (visit.state === 'waiting' || visit.state === 'running') visit.state = 'stopped';
+    delete visit.verifyBy;
+  }
+  report.rows = report.rows.filter(r => r.state !== 'previous' ||
+    report.profiles.some(p => p.state !== 'done' && r.profiles.includes(p.name)));
+  for (const row of report.rows) if (row.state === 'waiting' || row.state === 'loading') row.state = 'failed';
+  report.finished = true;
 }
 
 export async function usageReport(root: string, open: boolean): Promise<void> {
@@ -128,10 +150,26 @@ export async function usageReport(root: string, open: boolean): Promise<void> {
   }
   try {
     let contents = readRegularFile(file);
+    // During a shared cooldown, show the saved report without resetting collection times or visiting Edge profiles.
+    const started = Date.now();
     const report: Report = {
-      started: Date.now(), updated: 0, finished: false, rows: previous(contents),
+      started, updated: started, finished: false, rows: [],
       profiles: profiles.map(p => ({ name: p.name, state: 'waiting', notes: [] })), unmatched: [], notices: [],
     };
+    try { checkAccessCooldown(root); }
+    catch (error) {
+      if (!(error instanceof AccessStateError) || !error.retryAt) throw error;
+      if (open || !contents) {
+        const saved = contents ? parseReport(contents) : report;
+        if (!saved.finished) finish(saved);
+        saved.retryAt = error.retryAt;
+        replaceRegularFile(file, html(saved), contents);
+        if (open) await openUsageReport(file);
+      }
+      console.log(file);
+      throw error;
+    }
+    report.rows = previous(contents);
     const update = (force = false) => {
       if (!force && Date.now() - report.updated < 1500) return;
       report.updated = Date.now();
@@ -155,10 +193,12 @@ export async function usageReport(root: string, open: boolean): Promise<void> {
     const queue = profiles.map((p, index) => ({
       index, size: report.rows.filter(r => r.profiles.includes(p.name)).length,
     })).sort((a, b) => b.size - a.size);
-    let index = 0;
     async function worker() {
-      while (!stop.signal.aborted && index < profiles.length) {
-        const i = queue[index++]!.index;
+      while (!stop.signal.aborted && queue.length) {
+        // Let the worker waiting for verification resume the queue when it is safe.
+        if (report.profiles.some(p => p.verifyBy)) return;
+        const next = queue.shift()!;
+        const i = next.index;
         const profile = profiles[i]!;
         const visit = report.profiles[i]!;
         visit.state = 'running';
@@ -174,8 +214,12 @@ export async function usageReport(root: string, open: boolean): Promise<void> {
           checkAccessCooldown(profile.path);
           stop.signal.throwIfAborted();
           if (browserHeadroom() < 1.5 * gib) {
-            visit.state = 'stopped';
-            report.notices.push('メモリ不足のため新しい Edge の起動を中止しました');
+            // This worker retires before any navigation. Another can take the profile after closing its Edge.
+            visit.state = 'waiting';
+            queue.unshift(next);
+            if (!report.profiles.some(p => p.state === 'running')) {
+              report.notices.push('メモリ不足のため新しい Edge の起動を中止しました');
+            }
             return;
           }
           await collectProfile(profile, tracker(report, visit, candidates, update), stop);
@@ -185,24 +229,28 @@ export async function usageReport(root: string, open: boolean): Promise<void> {
           if (error instanceof AccessBlockedError) {
             visit.notes.push('アクセス制限で停止しました');
             const until = await deferAccess(root, error.retryAt);
-            report.notices.push('アクセス制限で停止. 再開可能時刻 ' + until);
+            report.retryAt = Math.max(report.retryAt ?? 0, Date.parse(until));
           } else if (error instanceof AccessStateError) {
-            visit.notes.push(error.message);
-            try { checkAccessCooldown(root); } catch { stop.abort(); report.notices.push(error.message); }
+            visit.notes.push(error.retryAt ? 'アクセス制限中 · ' + new Date(error.retryAt).toLocaleString('ja-JP') : 'アクセス状態を確認できません');
+            try { checkAccessCooldown(root); } catch (shared) {
+              stop.abort();
+              if (shared instanceof AccessStateError && shared.retryAt) report.retryAt = shared.retryAt;
+              else report.notices.push('アクセス状態を確認できません');
+            }
           } else if (stop.signal.aborted) visit.state = 'stopped';
           else visit.notes.push(failure(error));
         } finally {
+          if (visit.verifyBy) {
+            visit.notes.push('本人確認が完了しませんでした');
+            delete visit.verifyBy;
+          }
           await unlock?.();
           update();
         }
       }
     }
     const results = await Promise.allSettled(Array.from({ length: workers }, worker));
-    for (const v of report.profiles) if (v.state === 'waiting' || v.state === 'running') v.state = 'stopped';
-    report.rows = report.rows.filter(r => r.state !== 'previous' ||
-      report.profiles.some(p => p.state !== 'done' && r.profiles.includes(p.name)));
-    for (const row of report.rows) if (row.state === 'waiting' || row.state === 'loading') row.state = 'failed';
-    report.finished = true;
+    finish(report);
     update(true);
     const rejected = results.find(r => r.status === 'rejected');
     if (rejected) throw rejected.reason;
@@ -213,6 +261,7 @@ export async function usageReport(root: string, open: boolean): Promise<void> {
     console.log(`${users} accounts, ${done.length}/${report.rows.length} memberships, ${failed} unavailable profiles, ` +
       `${partial} with incomplete details, ${report.unmatched.length} unconfirmed candidates, ` +
       `${Math.round((report.updated - report.started) / 1000)}s.`);
+    if (report.retryAt) console.error('Access restricted until ' + new Date(report.retryAt).toLocaleString() + '.');
     if (failed || report.rows.some(r => r.state === 'failed')) process.exitCode = 1;
   } finally {
     await release();

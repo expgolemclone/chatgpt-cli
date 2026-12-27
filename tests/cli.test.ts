@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { claimAccess } from '../src/browser/access.ts';
 import { assertDedicatedDirectory, createProfile, listProfiles } from '../src/browser/profiles.ts';
 import { pruneProfiles } from '../src/browser/prune.ts';
 import { acquirePathLock } from '../src/storage/lock.ts';
@@ -127,6 +128,16 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
           assert.equal(readFileSync(file, 'utf8'), before);
         } finally { await unlock(); }
       } finally { await Promise.all(releases.map(release => release())); }
+    });
+
+    await t.test('a shared cooldown preserves the last report and stops usage before touching Edge', () => {
+      const file = join(localAppData, 'chatgpt-cli', 'usage.html');
+      const before = readFileSync(file, 'utf8');
+      claimAccess(root);
+      const blocked = run('usage', '--no-open');
+      assert.equal(blocked.status, 1);
+      assert.match(blocked.stderr, /access_cooldown_until_/);
+      assert.equal(readFileSync(file, 'utf8'), before);
     });
 
     await t.test('elevated live commands stop before touching Edge, profiles, logs, or the ledger', () => {

@@ -35,7 +35,14 @@ export async function availableForVisit(profile: Profile, previousEnd?: number):
   return !isProfileRunning(profile);
 }
 
-export class AccessStateError extends Error {}
+export class AccessStateError extends Error {
+  readonly retryAt?: number;
+
+  constructor(retryAt?: number) {
+    super(retryAt === undefined ? 'access_state_invalid' : 'access_cooldown_until_' + new Date(retryAt).toISOString());
+    if (retryAt !== undefined) this.retryAt = retryAt;
+  }
+}
 const stateFile = '.chatgpt-cli-access.json';
 
 function nextAccessTime(path: string): number {
@@ -44,9 +51,9 @@ function nextAccessTime(path: string): number {
   if (document === undefined) return 0;
   let next: unknown;
   try { next = (JSON.parse(document) as { next_allowed_at?: unknown }).next_allowed_at; }
-  catch { throw new AccessStateError('access_state_invalid'); }
+  catch { throw new AccessStateError(); }
   if (typeof next !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(next) || !Number.isFinite(Date.parse(next))) {
-    throw new AccessStateError('access_state_invalid');
+    throw new AccessStateError();
   }
   return Date.parse(next);
 }
@@ -59,7 +66,7 @@ function writeAccessState(path: string, nextAllowed: number): string {
 
 export function checkAccessCooldown(path: string, now = Date.now()): void {
   const next = nextAccessTime(path);
-  if (now < next) throw new AccessStateError('access_cooldown_until_' + new Date(next).toISOString());
+  if (now < next) throw new AccessStateError(next);
 }
 
 export function claimAccess(path: string, now = Date.now()): void {
