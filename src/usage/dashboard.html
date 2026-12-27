@@ -87,7 +87,9 @@ footer{margin-top:16px}
 <div class="panel">
   <div class="toolbar">
     <input type="search" id="query" aria-label="検索" placeholder="アカウント, ワークスペースを検索">
-    <select id="plan" aria-label="プラン"><option value="">全プラン</option></select>
+    <select id="plan" aria-label="プラン">
+      <option value="exclude-free">Free 以外</option><option value="all">全プラン</option>
+    </select>
     <select id="period" aria-label="実績の集計期間">
       <option value="30">実績 · 30日間</option><option value="7">実績 · 7日間</option>
     </select>
@@ -394,7 +396,11 @@ let expanded=state.row;
 const identity=r=>r.user.id+':'+r.space.id;
 function draw() {
   const q=$('query').value.toLowerCase(), plan=$('plan').value, order=$('order').value;
-  const rows=report.rows.filter(r=>(!plan||planName(r.space)===plan)&&[r.user.email,r.user.name,r.space.name,...r.profiles].join(' ').toLowerCase().includes(q));
+  const rows=report.rows.filter(r=>{
+    const name=planName(r.space);
+    if (plan==='exclude-free' ? name==='Free' : plan!=='all' && name!==plan) return false;
+    return [r.user.email,r.user.name,r.space.name,...r.profiles].join(' ').toLowerCase().includes(q);
+  });
   const stats=new Map(rows.map(r=>[r,activity(r)]));
   const score=r=>order==='turns'||order==='tokens'?stats.get(r)[order]??Infinity:
     Math.min(...windows(r).map(w=>order==='reset'?reset(w)??Infinity:left(w)));

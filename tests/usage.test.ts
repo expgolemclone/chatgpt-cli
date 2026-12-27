@@ -164,6 +164,12 @@ test('the switcher visits both logins, separates a shared team and restores each
       report.finished = true;
       const { page } = browser;
       await page.setContent(html(report));
+      const plans = page.locator('tr.data .tag');
+      assert.deepEqual(await plans.allTextContents(), ['Business', 'Business']);
+      await page.selectOption('#plan', 'Free');
+      assert.deepEqual(await plans.allTextContents(), ['Free', 'Free']);
+      await page.selectOption('#plan', 'all');
+      assert.equal(await plans.count(), 4);
       await page.selectOption('#order', 'turns');
       const first = page.locator('tr.data').first();
       assert.match(await first.innerText(), /56 ターン/);
