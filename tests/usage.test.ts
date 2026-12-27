@@ -180,6 +180,69 @@ test('the switcher visits both logins, separates a shared team and restores each
   } finally { f.dispose(); }
 });
 
+test('remaining tokens use the tighter current allowance per member, independent of filters and credits', async () => {
+  const f = fixture();
+  try {
+    const browser = await launchProfile(f.profiles[0]!);
+    try {
+      const { page } = browser;
+      const time = Date.UTC(2026, 0, 30);
+      await page.clock.install({ time: time - 60_000 });
+      await page.clock.pauseAt(time);
+      const window = (seconds: number, used: number, until = 60) =>
+        ({ limit_window_seconds: seconds, used_percent: used, reset_at: time / 1000 + until });
+      const member = (id: string, plan: string, rate_limit: object): Report['rows'][number] => ({
+        user: { ...fixtureUser, id, email: id + '@example.test' },
+        space: { ...workspaces(mixed)[1]!, plan }, state: 'done', profiles: [],
+        data: { time, issues: [], overview: [], details: { remaining_balance: { balance: 999 } },
+          usage: { plan_type: plan, rate_limit, rate_limit_reset_credits: { available_count: 2 } } },
+      });
+      const standard = { primary_window: window(18000, 90, 2), secondary_window: window(604800, 0) };
+      const report: Report = { started: time, updated: time, finished: true, profiles: [], unmatched: [], notices: [], rows: [
+        member('a', 'team', standard),
+        member('b', 'team', { primary_window: window(18000, 0, 90), secondary_window: window(604800, 0, 90), limit_reached: true }),
+        member('c', 'plus', { primary_window: window(18000, 0), secondary_window: window(604800, 99) }),
+        member('d', 'prolite', { primary_window: window(604800, 99) }),
+        { ...member('e', 'team', standard), state: 'failed' },
+        member('f', 'plus', { primary_window: window(18000, 0) }),
+        member('g', 'free', standard),
+      ] };
+      await page.setContent(html(report));
+      const total = page.locator('#available');
+      const amounts = page.locator('tr.data td:nth-child(4) b');
+      assert.equal(await total.textContent(), '約 960万');
+      assert.deepEqual(await amounts.allTextContents(), ['約 600万', '約 220万', '約 140万', '0', 'ー', 'ー']);
+      await page.selectOption('#plan', 'Plus');
+      assert.deepEqual(await amounts.allTextContents(), ['約 140万', 'ー']);
+      await page.clock.fastForward(2000);
+      assert.equal(await total.textContent(), '約 740万');
+      await page.selectOption('#plan', 'Business');
+      assert.match(await page.locator('#by-plan').innerText(), /Business Standard\s+0/);
+      assert.deepEqual(await amounts.allTextContents(), ['0', 'ー', 'ー']);
+      assert.equal(await page.locator('tr.data td:nth-child(4) small').innerText(), '再取得待ち');
+      await page.clock.fastForward(60_000);
+      assert.equal(await total.textContent(), '0');
+      await page.clock.fastForward(30_000);
+      assert.equal(await total.textContent(), 'ー');
+
+      // Only the 7-day model mix should affect the projection, not the displayed activity period.
+      const row = member('h', 'team', { primary_window: window(18000, 0, 300), secondary_window: window(604800, 0, 300) });
+      const daily = (input: number, cached: number) => ({ data: ['2026-01-28', '2026-01-29'].map(date => ({
+        date, models: [{ model: 'gpt-6.3-astra', uncached_text_input_tokens: input, cached_text_input_tokens: cached, text_output_tokens: 0 }],
+      })) });
+      row.data!.details = {
+        'usage/daily-workspace-user-token-usage-breakdown 2026-01-01 2026-01-30 day': daily(0, 20_000_000),
+        'usage/daily-workspace-user-token-usage-breakdown 2026-01-24 2026-01-30 day': daily(20_000_000, 0),
+      };
+      await page.goto('about:blank');
+      await page.setContent(html({ ...report, rows: [row] }));
+      assert.equal(await total.textContent(), '約 214万');
+      await page.selectOption('#period', '7');
+      assert.equal(await total.textContent(), '約 214万');
+    } finally { await browser.close(); }
+  } finally { f.dispose(); }
+});
+
 test('a delayed response cannot cross navigation to another login on the same workspace', async () => {
   const events = new EventEmitter();
   const frame = {};

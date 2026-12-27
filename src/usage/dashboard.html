@@ -25,8 +25,11 @@ section{padding:16px 20px}
 #stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line)}
 #stats>div{padding:15px 21px;background:var(--card)}
 #stats b{display:block;font-size:27px;letter-spacing:-.6px;font-weight:600}
-#stats>div:first-child{background:var(--navy);color:white}
-#stats>div:first-child small{color:#bbe6e2}
+#stats>#capacity{grid-column:1/-1;background:var(--navy);color:white}
+#capacity small{color:#bbe6e2}
+#capacity b{font-size:32px}
+#by-plan{display:flex;gap:12px 24px;flex-wrap:wrap}
+#by-plan b{font-size:20px}
 #run{min-width:275px}
 progress{appearance:none;border:none;display:block;width:100%;height:6px;margin-top:8px;border-radius:6px;background:var(--line);overflow:hidden;accent-color:var(--teal)}
 progress::-webkit-progress-bar{background:var(--line)}
@@ -82,7 +85,16 @@ footer{margin-top:16px}
   <div><div class="brand">CHATGPT &nbsp; / &nbsp; CODEX</div><h1>Usage <span class="muted">使用状況</span></h1></div>
   <div id="run"><div class="line"><strong id="phase"></strong><small id="updated"></small></div><progress id="progress"></progress></div>
 </header>
-<div id="stats" class="panel"></div>
+<div id="stats" class="panel">
+  <div id="capacity" class="line">
+    <div>
+      <small>今すぐ使える推定トークン合計 · 全体</small>
+      <b id="available"></b>
+      <small id="basis"></small>
+    </div>
+    <div id="by-plan"></div>
+  </div>
+</div>
 <section id="notes"></section>
 <div class="panel">
   <div class="toolbar">
@@ -94,6 +106,7 @@ footer{margin-top:16px}
       <option value="30">実績 · 30日間</option><option value="7">実績 · 7日間</option>
     </select>
     <select id="order" aria-label="並べ替え">
+      <option value="estimate">推定残りトークンが多い順</option>
       <option value="more">残量が多い順</option><option value="less">残量が少ない順</option>
       <option value="account">アカウント順</option><option value="reset">次のリセット順</option>
       <option value="tokens">トークンが多い順</option><option value="turns">ターンが多い順</option>
@@ -102,7 +115,7 @@ footer{margin-top:16px}
     <span id="count" class="muted"></span>
   </div>
   <div class="scroll">
-    <table><thead><tr><th>アカウント / 詳細</th><th>ワークスペース</th><th>プラン</th><th>短期の残量</th><th>週間 / その他の残量</th><th>トークン / ターン</th><th>クレジット</th><th>リセット権</th><th>取得状況</th></tr></thead><tbody id="rows"></tbody></table>
+    <table><thead><tr><th>アカウント / 詳細</th><th>ワークスペース</th><th>プラン</th><th>推定残りトークン</th><th>短期の残量</th><th>週間 / その他の残量</th><th>実績トークン / ターン</th><th>クレジット</th><th>リセット権</th><th>取得状況</th></tr></thead><tbody id="rows"></tbody></table>
   </div>
 </div>
 <section><details id="profiles"><summary></summary><div class="scroll"><table>
@@ -249,11 +262,102 @@ const titles = {
   'analytics/code-attribution':'コード利用状況', remaining_balance:'共有残高と期限', auto_top_up:'自動チャージ', admin:'管理画面の集計'
 };
 // Choose by requested date range, not by row count. Some days have no reported activity.
-function periodEntry(details,prefix) {
+function periodEntry(details,prefix,days=Number($('period').value)) {
   return Object.entries(details).find(([key])=>{
     const [name,start,end]=key.split(' ');
-    return name===prefix && (Date.parse(end)-Date.parse(start))/86400000+1===Number($('period').value);
+    return name===prefix && (Date.parse(end)-Date.parse(start))/86400000+1===days;
   });
+}
+
+// GPT-6.3 Astra Standard estimates, not hard token caps. Plus and Business Standard
+// share the same local-message range. The observed weekly / five-hour ratio is 6.4.
+// https://learn.chatgpt.com/docs/pricing and openai/codex issues 68261, 70858, 68496, 67942.
+const standard={five:22e6,week:140e6};
+const allowances=new Map([
+  ['plus',{name:'Plus',...standard}],
+  ['team',{name:'Business Standard',...standard}],
+  ['prolite',{name:'Pro $100',week:600e6}],
+  ['pro',{name:'Pro $200',week:1400e6}],
+  ['promax',{name:'Pro $500',week:3300e6}],
+]);
+const model='gpt-6.3-astra';
+const members=new Map();
+for (const r of live) {
+  const sub=r.space.subscription;
+  if (r.space.disabled || sub.is_view_only) continue;
+  const type=(r.data.usage.plan_type||sub.plan_type||r.space.plan).toLowerCase();
+  const plan=allowances.get(type==='business'?'team':type);
+  if (!plan) continue;
+  if (type==='team'||type==='business') {
+    const seat=r.data.details['accounts/optimized/check']?.seat_type;
+    if (sub.is_usage_based_seat_enabled || seat && !['default','standard'].includes(seat)) continue;
+  }
+  members.set(r,plan);
+}
+
+// Scale the reference workload by the last 7 days of per-member token mix.
+// Standard input : cached input : output is 1 : 0.05 : 5. Never add overlapping ranges.
+function workloadScale() {
+  let tokens=0,weighted=0;
+  const dates=new Set();
+  for (const r of members.keys()) {
+    const entry=periodEntry(r.data.details,'usage/daily-workspace-user-token-usage-breakdown',7);
+    for (const day of entry?.[1].data??[]) for (const m of day.models??[]) {
+      if (!day.date || m.model!==model) continue;
+      const {uncached_text_input_tokens:input,cached_text_input_tokens:cached,text_output_tokens:output}=m;
+      if (![input,cached,output].every(n=>Number.isFinite(n)&&n>=0) || input+cached+output<=0) continue;
+      dates.add(day.date);
+      tokens+=input+cached+output;
+      weighted+=input+cached*0.05+output*5;
+    }
+  }
+  // The base estimates used 0.09712 input-equivalent tokens per raw token.
+  return dates.size>=2 && tokens>=standard.five ? 0.09712*tokens/weighted : 1;
+}
+const scale=workloadScale();
+const compact=new Intl.NumberFormat('ja-JP',{notation:'compact',maximumSignificantDigits:3});
+const estimateText=n=>n==null?'ー':n===0?'0':'約 '+compact.format(n);
+const remaining=(w,max)=>max*Math.max(0,Math.min(100,left(w)))/100;
+const estimates=new Map(); // 0 means exhausted, null means expired, absent means unconfirmed.
+let nextExpiry=0;
+function refreshEstimates(now) {
+  estimates.clear();
+  nextExpiry=Infinity;
+  const totals=new Map();
+  let total=0,expired=0;
+  for (const [r,plan] of members) {
+    if (!totals.has(plan.name)) totals.set(plan.name,null);
+    const limits=windows(r);
+    const week=limits.find(w=>w.limit_window_seconds===604800);
+    const five=limits.find(w=>w.limit_window_seconds===18000);
+    if (!week || plan.five && !five) continue;
+    const required=plan.five?[five,week]:[week];
+    if (!required.every(w=>Number.isFinite(left(w)) && Number.isFinite(reset(w)))) continue;
+    const until=Math.min(...required.map(reset));
+    if (until<=now) {
+      estimates.set(r,null);
+      expired++;
+      continue;
+    }
+    nextExpiry=Math.min(nextExpiry,until);
+    const usage=r.data.usage,limit=usage.rate_limit;
+    const blocked=limit.limit_reached || limit.allowed===false || usage.model_usage?.[model]?.available===false;
+    const available=Math.min(remaining(week,plan.week),plan.five?remaining(five,plan.five):Infinity);
+    const tokens=blocked?0:Math.round(scale*available);
+    estimates.set(r,tokens);
+    totals.set(plan.name,(totals.get(plan.name)??0)+tokens);
+    total+=tokens;
+  }
+  const count=estimates.size-expired;
+  $('available').textContent=estimateText(count?total:null);
+  $('basis').textContent='GPT-6.3 Astra Standard 換算 · キャッシュ入力込み · '+(scale===1?'参考値':'直近7日の実績で補正')+
+    ' · 集計 '+count+' / '+report.rows.length+' 所属'+(expired?' · 再取得待ち '+expired+' 件':'');
+  $('by-plan').replaceChildren();
+  for (const [name,n] of totals) {
+    const item=el('div');
+    item.append(el('small',name),el('b',estimateText(n)));
+    $('by-plan').append(item);
+  }
 }
 function activity(row) {
   const entry=periodEntry(row.data?.details??{},'analytics/daily-workspace-usage-counts');
@@ -394,7 +498,9 @@ const controls=['plan','period','order','query'];
 for(const key of controls) if(state[key]) $(key).value=state[key];
 let expanded=state.row;
 const identity=r=>r.user.id+':'+r.space.id;
-function draw() {
+function draw(openDetail) {
+  const now=Date.now();
+  if(now>=nextExpiry) refreshEstimates(now);
   const q=$('query').value.toLowerCase(), plan=$('plan').value, order=$('order').value;
   const rows=report.rows.filter(r=>{
     const name=planName(r.space);
@@ -402,13 +508,14 @@ function draw() {
     return [r.user.email,r.user.name,r.space.name,...r.profiles].join(' ').toLowerCase().includes(q);
   });
   const stats=new Map(rows.map(r=>[r,activity(r)]));
-  const score=r=>order==='turns'||order==='tokens'?stats.get(r)[order]??Infinity:
+  const score=r=>order==='estimate'?estimates.get(r)??Infinity:
+    order==='turns'||order==='tokens'?stats.get(r)[order]??Infinity:
     Math.min(...windows(r).map(w=>order==='reset'?reset(w)??Infinity:left(w)));
   rows.sort((a,b)=>{
     if(order==='workspace') return a.space.name.localeCompare(b.space.name);
     if(order!=='account') {
       const x=score(a),y=score(b);
-      if(x!==y) return x===Infinity?1:y===Infinity?-1:['more','turns','tokens'].includes(order)?y-x:x-y;
+      if(x!==y) return x===Infinity?1:y===Infinity?-1:['estimate','more','turns','tokens'].includes(order)?y-x:x-y;
     }
     return a.user.email.localeCompare(b.user.email)||a.space.name.localeCompare(b.space.name);
   });
@@ -423,6 +530,9 @@ function draw() {
     cell(name,el('small',r.user.name));
     cell(el('strong',r.space.name),el('small',r.space.role||'ー'));
     cell(el('span',planName(r.space)||'ー','tag'));
+    const estimate=estimates.get(r);
+    const budget=cell(el('b',estimateText(estimate),'nowrap'));
+    if (estimate===null) budget.append(el('small','再取得待ち','low'));
     const w=windows(r);
     for(const set of [w.filter(v=>v.limit_window_seconds<604800),w.filter(v=>!(v.limit_window_seconds<604800))]) {
       if(set.length) cell(...set.map(meter));else cell('ー');
@@ -440,17 +550,22 @@ function draw() {
     $('rows').append(tr);
     if(expanded===id) {
       tr.classList.add('active');
-      const sub=el('tr',undefined,'detail'),td=el('td');td.colSpan=9;td.append(detail(r,usage));sub.append(td);$('rows').append(sub);
+      if (openDetail) { $('rows').append(openDetail); continue; }
+      const sub=el('tr',undefined,'detail'),td=el('td');td.colSpan=tr.cells.length;td.append(detail(r,usage));sub.append(td);$('rows').append(sub);
     }
   }
   if(!rows.length) {
     const tr=el('tr'),td=el('td',!report.finished&&!report.rows.length?'アカウントと所属先を確認中です…':'該当するデータがありません');
-    td.colSpan=9;tr.append(td);$('rows').append(tr);
+    td.colSpan=10;tr.append(td);$('rows').append(tr);
   }
   tick();
 }
-for(const key of controls) $(key).addEventListener('input',draw);
-draw();setInterval(tick,1000);
+for(const key of controls) $(key).addEventListener('input',()=>draw());
+draw();
+setInterval(()=>{
+  if(Date.now()>=nextExpiry) draw($('rows').querySelector('tr.detail'));
+  else tick();
+},1000);
 if(!report.finished&&!overdue) {
   const refresh=setInterval(()=>{
     if(document.activeElement===$('query')||document.querySelector('.inside details[open]')) return;
