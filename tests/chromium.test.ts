@@ -1,18 +1,15 @@
 import assert from 'node:assert/strict';
 import childProcess, { ChildProcess } from 'node:child_process';
-import { EventEmitter, once } from 'node:events';
-import { createServer } from 'node:http';
+import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough } from 'node:stream';
 import { chromium, type Browser, type Page } from 'playwright';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { visitPages } from '../src/browser/browse.ts';
 import { launchProfile, parseEndpoint } from '../src/browser/chromium.ts';
 import { showOfferNotice } from '../src/browser/offer.ts';
 import { createProfile } from '../src/browser/profiles.ts';
-import { isProfileRunning } from '../src/browser/processes.ts';
 
 test('CDP endpoint metadata accepts only a loopback browser path and valid port', () => {
   assert.deepEqual(parseEndpoint('12345\n/devtools/browser/abc-123\n'),
@@ -43,51 +40,6 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
     writeFileSync(marker, '12345\nhttps://outside.invalid/');
     await assert.rejects(launchProfile(profile), /Invalid browser CDP endpoint/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
-});
-
-test('Edge restricts only the browse phase, then allows submissions in the same tab and reopens cleanly', async t => {
-  const requested: string[] = [];
-  const server = createServer((request, response) => {
-    requested.push(request.url!);
-    if (request.url === '/chat') return response.writeHead(200, { 'content-type': 'text/html' }).end(
-      '<script>document.title = "Ready"</script>');
-    if (request.url === '/submit' && request.method === 'POST') return response.writeHead(204).end();
-    if (request.url === '/redirect') return response.writeHead(302, { location: '/unplanned' }).end();
-    if (request.url === '/missing') return response.writeHead(404).end();
-    if (request.url === '/file') return response.writeHead(200, { 'content-type': 'application/pdf' }).end();
-    response.writeHead(200, { 'content-type': 'text/html' }).end(
-      '<title>Article</title><script>location.href="/script"</script><iframe src="/frame"></iframe><img src="/image">');
-  });
-  server.listen(0, '127.0.0.1');
-  t.after(() => { server.close(); });
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  const paths = ['/first', '/redirect', '/missing', '/file', '/last'];
-  const origin = `http://127.0.0.1:${address.port}`;
-  const urls = paths.map(path => origin + path);
-  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-startup-`);
-  try {
-    const profile = createProfile(directory);
-    const first = await launchProfile(profile);
-    try {
-      assert.equal(isProfileRunning(profile), true);
-      assert.deepEqual(await visitPages(first.page, urls), [urls[0], urls.at(-1)]);
-      assert.equal(await first.page.title(), 'Article');
-      assert.deepEqual(requested, paths);
-      await first.page.goto(origin + '/chat');
-      assert.equal(await first.page.title(), 'Ready');
-      assert.equal(await first.page.evaluate(async () => (await fetch('/submit', { method: 'POST' })).status), 204);
-      await assert.rejects(visitPages(first.page, urls, async () => { throw new Error('cooldown'); }), /cooldown/);
-      await first.page.goto(origin + '/chat');
-      assert.equal(await first.page.title(), 'Ready');
-    } finally { await first.close(); }
-
-    const next = await launchProfile(profile);
-    try {
-      assert.deepEqual(next.page.context().pages().map(page => page.url()), ['about:blank']);
-    } finally { await next.close(); }
-  } finally { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
 });
 
 test('verification prompts once per interactive challenge and ends the notice on recovery or close', async t => {

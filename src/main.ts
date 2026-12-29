@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { lstatSync } from 'node:fs';
-import { createInterface } from 'node:readline/promises';
 import { parseArgs, type ParseArgsOptionDescriptor } from 'node:util';
 import { assertStandardUser, openProfile } from './browser/chromium.ts';
 import type { Inspection } from './browser/inspect.ts';
@@ -8,13 +7,10 @@ import { createProfile, listProfiles, profileRoot, type Profile } from './browse
 
 const flags = {
   profile: { type: 'string', metavar: 'NAME', description: 'Use one name from chatgpt-cli profiles.' },
-  all: { type: 'boolean', description: 'Browse all available dedicated Edge profiles.' },
   'no-open': { type: 'boolean', description: 'Write the dashboard without opening its Edge window.' },
   'dry-run': { type: 'boolean', description: 'Preview the plan without opening browsers or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview with unchanged inputs.' },
-  'with-browse': { type: 'boolean', description: 'Visit 3-5 public pages once per profile before opening ChatGPT.' },
   reference: { type: 'string', multiple: true, metavar: 'IMAGE', description: 'Attach a local PNG, JPEG, or WebP. Repeat for more images.' },
-  notify: { type: 'boolean', description: 'Show an error dialog when opening fails.' },
   help: { type: 'boolean', short: 'h', description: 'Show this help.' },
 } as const;
 
@@ -40,27 +36,6 @@ function describeInspection(inspection: Inspection): string {
   if (inspection.status === 'unknown') return `Could not confirm sign-in (${inspection.reason}).`;
   const plan = inspection.state === 'plus' ? 'Plus' : inspection.state === '無料' ? 'Free' : 'unknown plan';
   return `Signed in as ${inspection.email_address} (${plan}).`;
-}
-
-async function confirmDeletion(profile: Profile): Promise<boolean> {
-  const terminal = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
-  const cancel = new AbortController();
-  const onClose = () => cancel.abort();
-  terminal.once('close', onClose);
-  const timeout = setTimeout(() => cancel.abort(), 60_000);
-  try {
-    const answer = await terminal.question(
-      `Signed out ${profile.name}. Delete the entire Edge profile? Type delete within 60 seconds to confirm: `,
-      { signal: cancel.signal });
-    return answer.trim() === 'delete';
-  } catch (error) {
-    if (cancel.signal.aborted) throw new Error('Confirmation timed out or input closed. Remaining profiles were not contacted.');
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-    terminal.off('close', onClose);
-    terminal.close();
-  }
 }
 
 const commands: Record<string, Command> = {
@@ -98,7 +73,7 @@ const commands: Record<string, Command> = {
     },
   },
   open: {
-    description: 'Open dedicated Edge profiles at ChatGPT Usage, or open one Plus profile.',
+    description: 'Open dedicated Edge profiles at ChatGPT Usage.',
     options: { profile: flags.profile },
     async run(root, { profile: name }) {
       const profiles = listProfiles(root, name);
@@ -121,19 +96,6 @@ const commands: Record<string, Command> = {
         }
       }
     },
-    subcommands: {
-      plus: {
-        description: 'Open one profile after confirming its current personal Plus plan.',
-        options: { notify: flags.notify },
-        notes: 'Checks closed Edge profiles only. Waits 30-50 seconds between visits, including before reopening the verified profile.',
-        async run(root) {
-          await assertStandardUser();
-          const { openPlusProfile } = await import('./browser/plus.ts');
-          const profile = await openPlusProfile(root);
-          console.log(`Opened ${profile.name}.`);
-        },
-      },
-    },
   },
   usage: {
     description: 'Collect ChatGPT and Codex usage for every signed-in account and workspace into one local HTML dashboard.',
@@ -150,28 +112,13 @@ const commands: Record<string, Command> = {
     },
   },
   profiles: {
-    description: 'List profile names, or browse, check, sync, or prune them.',
+    description: 'List profile names or check one profile.',
     notes: 'Only marked profiles in the dedicated Edge collection are used.',
     run(root) {
       const profiles = listProfiles(root);
       console.log(profiles.length ? profiles.map(profile => profile.name).join('\n') : noProfiles);
     },
     subcommands: {
-      browse: {
-        description: 'Visit 3-5 public pages per dedicated Edge profile without using search engines.',
-        options: { profile: flags.profile, all: flags.all, 'dry-run': flags['dry-run'], seed: flags.seed },
-        notes: [
-          'Use --profile NAME or --all to browse. --dry-run alone previews all profiles.',
-          'The same --seed and profile collection reproduce the preview. Sites are drawn without replacement while enough topics remain.',
-          'Visits change Edge browsing history. In-use profiles, redirects and unavailable pages are skipped.',
-        ].join('\n'),
-        async run(root, { profile: name, all, 'dry-run': dryRun, seed }) {
-          if (all && name) throw new Error('Use either --profile NAME or --all, not both.');
-          if (!dryRun && !all && !name) throw new Error('Use --profile NAME or --all to browse, or --dry-run to preview.');
-          const { browse } = await import('./browser/browse.ts');
-          await browse(root, name, seed, dryRun);
-        },
-      },
       check: {
         description: 'Check one profile for sign-in and its personal plan.',
         options: { profile: flags.profile },
@@ -192,46 +139,13 @@ const commands: Record<string, Command> = {
           }
         },
       },
-      sync: {
-        description: 'Update a private CSV and name confirmed profiles after their email address.',
-        args: ['ACCOUNTS.csv'],
-        options: { profile: flags.profile },
-        notes: 'Use an existing CSV with kind,value,state columns and a non-elevated terminal. Close the selected browser profiles first.',
-        async run(root, { profile: name }, [ledger]) {
-          await assertStandardUser();
-          const { syncUsage } = await import('./usage/sync.ts');
-          const results = await syncUsage(root, ledger!, name);
-          if (!results.length) console.log(noProfiles);
-          for (const result of results) {
-            const updates = [result.updated && 'Ledger updated.', result.renamed && 'Profile renamed.'].filter(Boolean);
-            console.log([`${result.profile.name}: ${describeInspection(result)}`, ...updates].join(' '));
-          }
-        },
-      },
-      prune: {
-        description: 'Check profiles and ask before deleting each signed-out profile.',
-        notes: 'Use a non-elevated interactive terminal and close dedicated browser windows. Each profile is checked once; confirming deletion does not contact ChatGPT again.',
-        async run(root) {
-          await assertStandardUser();
-          if (!process.stdin.isTTY || !process.stdout.isTTY) {
-            throw new Error('Prune requires an interactive terminal for per-profile confirmation.');
-          }
-          const { pruneProfiles } = await import('./browser/prune.ts');
-          for await (const { profile, status, action, reason } of pruneProfiles(root, confirmDeletion)) {
-            const label = action === 'deleted' ? 'Deleted' : 'Kept';
-            const state = status === 'logged_in' ? 'signed in' : status === 'logged_out' ? 'signed out' : 'unknown';
-            console.log(`${label} ${profile.name} (${state}: ${reason}).`);
-          }
-        },
-      },
     },
   },
   send: {
     description: 'Send fictional enterprise case studies to signed-in Free and Plus profiles.',
-    options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed, 'with-browse': flags['with-browse'] },
+    options: { 'dry-run': flags['dry-run'], profile: flags.profile, seed: flags.seed },
     notes: [
       'Start with --dry-run. Close dedicated Edge profile windows before sending.',
-      '--with-browse changes Edge history before live account checks. Unavailable pages are skipped. If none load, that profile will not send.',
       'Each profile gets 5 sessions of 5 questions on engineering, data systems, Codex, API costs, and ChatGPT Business. Visits and submissions are spaced by at least 30 seconds plus jitter.',
       'Confirmed signed-out profiles are deleted, including their browser data. In-use and uncertain profiles are kept.',
       'Only personal Free and Plus accounts without an active Business, Team or Enterprise workspace are eligible, even with --profile.',
@@ -244,9 +158,9 @@ const commands: Record<string, Command> = {
       'HTTP 403/429 and request throttling stop all sends. Cloudflare verification stops all sends if unresolved or challenged five times in a row.',
       'Shared access blocks last at least 30 minutes, longer if requested by the server.',
     ].join('\n'),
-    async run(root, { profile: name, seed, 'dry-run': dryRun, 'with-browse': withBrowse }) {
+    async run(root, { profile: name, seed, 'dry-run': dryRun }) {
       const { send } = await import('./send.ts');
-      await send(root, name, seed, dryRun, withBrowse);
+      await send(root, name, seed, dryRun);
     },
   },
   image: {
@@ -339,14 +253,8 @@ async function main([first, ...args]: string[]): Promise<void> {
   await command.run(profileRoot(), values, positionals);
 }
 
-const arguments_ = process.argv.slice(2);
-main(arguments_).catch(async error => {
+main(process.argv.slice(2)).catch(error => {
   const message = error instanceof Error ? error.message : String(error);
   console.error(message);
   process.exitCode = 1;
-  if (process.platform === 'win32' && arguments_[0] === 'open' && arguments_[1] === 'plus' && arguments_.includes('--notify')) {
-    const { default: koffi } = await import('koffi');
-    const messageBox = koffi.load('user32.dll').func('int __stdcall MessageBoxW(void *owner, str16 text, str16 caption, uint32 type)');
-    messageBox(null, message, 'ChatGPT Plus', 0x10 | 0x10000);
-  }
 });

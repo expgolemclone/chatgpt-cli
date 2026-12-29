@@ -6,7 +6,6 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { claimAccess } from '../src/browser/access.ts';
 import { assertDedicatedDirectory, createProfile, listProfiles } from '../src/browser/profiles.ts';
-import { pruneProfiles } from '../src/browser/prune.ts';
 import { acquirePathLock } from '../src/storage/lock.ts';
 import { generateSessions, type Prompt } from '../src/prompts/generate.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
@@ -25,11 +24,8 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
   try {
     await t.test('an empty collection is read-only', () => {
       assert.match(run('profiles').stdout, /No dedicated profiles/);
-      const unattendedPrune = run('profiles', 'prune');
-      assert.equal(unattendedPrune.status, 1, unattendedPrune.stderr);
-      assert.match(unattendedPrune.stderr, /requires an interactive terminal/);
       assert.equal(existsSync(localAppData), false);
-      for (const args of [['send'], ['send', '--dry-run'], ['open', 'plus'], ['usage'], ['profiles', 'browse', '--dry-run']]) {
+      for (const args of [['send'], ['send', '--dry-run'], ['usage']]) {
         const result = run(...args);
         assert.equal(result.status, 1, result.stdout + result.stderr);
         assert.match(result.stderr, /Run chatgpt-cli login/);
@@ -58,27 +54,6 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       assert.deepEqual(JSON.parse(single.stdout).profiles.map((profile: { name: string }) => profile.name), [names[0]]);
       for (const name of [profiles[0]!.path, 'free', 'unmarked', 'archive', '../chatgpt-cli']) {
         assert.match(run('send', '--dry-run', '--profile', name).stderr, /No profile named/);
-      }
-      assert.equal(existsSync(logs), false);
-      for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.chatgpt-cli-id']);
-    });
-
-    await t.test('browse requires explicit live scope and reproduces a read-only preview for one profile', () => {
-      const browse = (...args: string[]) => run('profiles', 'browse', ...args);
-      assert.match(browse().stderr, /--profile NAME or --all/);
-      assert.match(browse('--all', '--profile', names[0]!).stderr, /not both/);
-      assert.match(browse('--profile', 'unmarked').stderr, /No profile named/);
-      const preview = JSON.parse(browse('--dry-run').stdout) as {
-        seed: string; profiles: { name: string; pages: { topic: string; url: string }[] }[];
-      };
-      assert.deepEqual(preview.profiles.map(p => p.name), names);
-      const domains = preview.profiles.flatMap(profile => profile.pages.map(p => new URL(p.url).hostname));
-      assert.equal(new Set(domains).size, domains.length);
-      for (const { name, pages } of preview.profiles) {
-        assert.ok(pages.length >= 3 && pages.length <= 5);
-        assert.equal(new Set(pages.map(p => p.topic)).size, pages.length);
-        const single = browse('--dry-run', '--profile', name.toUpperCase(), '--seed', preview.seed);
-        assert.deepEqual(JSON.parse(single.stdout).profiles, [{ name, pages }]);
       }
       assert.equal(existsSync(logs), false);
       for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.chatgpt-cli-id']);
@@ -140,7 +115,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       assert.equal(readFileSync(file, 'utf8'), before);
     });
 
-    await t.test('elevated live commands stop before touching Edge, profiles, logs, or the ledger', () => {
+    await t.test('elevated live commands stop before touching Edge, profiles, or logs', () => {
       const elevated = join(temporary, 'elevated.mjs');
       writeFileSync(elevated, [
         'import koffi from ' + JSON.stringify(import.meta.resolve('koffi')) + ';',
@@ -150,12 +125,9 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
         '  return () => 1;',
         '} } : load(name);',
       ].join('\n'));
-      const ledger = join(temporary, 'ledger.csv');
-      const csv = 'kind,value,state\n';
-      writeFileSync(ledger, csv);
       for (const args of [
-        ['profiles', 'check', '--profile', names[0]!], ['profiles', 'sync', ledger],
-        ['profiles', 'browse', '--all'], ['profiles', 'prune'], ['send'], ['usage'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
+        ['profiles', 'check', '--profile', names[0]!],
+        ['send'], ['usage'], ['image', 'brief.txt', 'new.png', '--profile', names[0]!],
       ]) {
         const result = spawnSync(process.execPath, ['--import', pathToFileURL(elevated).href, cli, ...args],
           { encoding: 'utf8', timeout: 10_000, env });
@@ -165,7 +137,6 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       }
       assert.equal(existsSync(logs), false);
       for (const profile of profiles) assert.deepEqual(readdirSync(profile.path), ['.chatgpt-cli-id']);
-      assert.equal(readFileSync(ledger, 'utf8'), csv);
     });
   } finally {
     rmSync(temporary, { recursive: true, force: true });
@@ -295,7 +266,7 @@ function parallelCli() {
   return { temporary, root, trace, start, waitFor };
 }
 
-test('parallel login, open, browse, profiles check, and image commands coordinate per profile without global blocking', async () => {
+test('parallel login, open, profiles check, and image commands coordinate per profile without global blocking', async () => {
   const { temporary, root, trace, start, waitFor } = parallelCli();
   let releaseLocked: (() => Promise<void>) | undefined;
   try {
@@ -334,9 +305,6 @@ test('parallel login, open, browse, profiles check, and image commands coordinat
     assert.equal(openAll.status, 0, openAll.stderr);
     assert.doesNotMatch(openAll.stdout, /busy|plus-a|plus-b/);
     assert.match(openAll.stdout, /未ログイン-001/);
-    const browse = await start(['profiles', 'browse', '--all'], { IN_USE: JSON.stringify(logins) }).done;
-    assert.equal(browse.status, 0, browse.stderr);
-    assert.match(browse.stdout, /0 pages visited, 5 profiles skipped/);
 
     rmSync(holdB);
     const resB = await imgB.done;
@@ -379,36 +347,16 @@ test('parallel login, open, browse, profiles check, and image commands coordinat
   }
 });
 
-test('a rejected Plus inspection preserves Retry-After on navigation failure and prevents pruning', async () => {
-  const { temporary, root, trace, start } = parallelCli();
-  try {
-    createNamedProfile(root, 'a');
-    createNamedProfile(root, 'b');
-    const retry = new Date(Date.now() + 2 * 60 * 60_000).toUTCString();
-    const until = new Date(retry).toISOString();
-    const denied = await start(['open', 'plus'], { RETRY_AFTER: retry }).done;
-    assert.equal(denied.status, 1);
-    assert.ok(denied.stderr.includes(until), denied.stderr);
-    const events = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(events, [{ event: 'launch', name: 'a' }, { event: 'close', name: 'a' }]);
-    const prune = pruneProfiles(root, async () => assert.fail('unexpected confirmation'),
-      async () => assert.fail('should not contact a profile'));
-    await assert.rejects(prune.next(), error => error instanceof Error && error.message.includes(until));
-    assert.equal(listProfiles(root).length, 2);
-  } finally { rmSync(temporary, { recursive: true, force: true }); }
-});
-
 test('image shares server blocks with pending and new commands, but not ordinary open', async () => {
   const { temporary, root, trace, start, waitFor } = parallelCli();
   const a = createNamedProfile(root, 'a'), b = createNamedProfile(root, 'b');
-  const brief = join(temporary, 'brief.txt'), ledger = join(temporary, 'ledger.csv');
+  const brief = join(temporary, 'brief.txt');
   const hold = join(temporary, 'hold'), signal = join(temporary, 'ready');
   const image = (name: string) => ['image', brief, join(temporary, name + '.png'), '--profile', name];
   const retryAt = Date.now() + 2 * 60 * 60_000;
   const until = new Date(retryAt).toISOString();
   try {
     writeFileSync(brief, 'fixture');
-    writeFileSync(ledger, 'kind,value,state\n');
     for (const profile of [a, b]) writeFileSync(join(profile.path, 'Local State'), '{}');
     const quota = await start(image(b.name), { IMAGE_LIMIT: '1' }).done;
     assert.match(quota.stderr, /account usage limit/i);
@@ -428,14 +376,13 @@ test('image shares server blocks with pending and new commands, but not ordinary
     }
 
     const visits = readFileSync(trace, 'utf8');
-    for (const args of [['send'], ['open', 'plus'], ['login'], ['login', '--profile', b.name],
-      ['profiles', 'check', '--profile', a.name], ['profiles', 'sync', ledger], image(a.name)]) {
+    for (const args of [['send'], ['login'], ['login', '--profile', b.name],
+      ['profiles', 'check', '--profile', a.name], image(a.name)]) {
       const result = await start(args).done;
       assert.equal(result.status, 1, args.join(' '));
       assert.ok(result.stderr.includes(until), result.stderr);
     }
     assert.equal(readFileSync(trace, 'utf8'), visits);
-    assert.equal(readFileSync(ledger, 'utf8'), 'kind,value,state\n');
     assert.equal(listProfiles(root).length, 2);
     for (const args of [['open'], ['open', '--profile', a.name]]) {
       const result = await start(args).done;

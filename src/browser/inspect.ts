@@ -1,13 +1,11 @@
-import { lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { Page } from 'playwright';
-import { AccessStateError, availableForVisit, checkAccessCooldown, claimAccess, deferAccess, manualVerification } from './access.ts';
+import { AccessStateError, checkAccessCooldown, claimAccess, deferAccess, manualVerification } from './access.ts';
 import { AccountUsageLimitError, accessBlock, assertAccess, emailPattern, isAllowedOrigin, isLoginSurface, observeAccount,
   type AccessOptions, type Account } from './account.ts';
 import { launchProfile } from './chromium.ts';
-import { assertDedicatedDirectory, assertIdentity, type Profile } from './profiles.ts';
-import { tryAcquirePathLock, waitForPathLock } from '../storage/lock.ts';
+import { assertIdentity, type Profile } from './profiles.ts';
 
 export interface Inspection {
   status: 'logged_in' | 'logged_out' | 'unknown';
@@ -136,37 +134,3 @@ export async function inspectProfile(profile: Profile, options: AccessOptions & 
 }
 
 export const profileInUse = result('unknown', 'profile_in_use');
-
-/** Keep each profile locked from inspection through the action based on its result. */
-export async function* inspectProfiles<T>(
-  profiles: Profile[],
-  inspect: (profile: Profile) => Promise<Inspection>,
-  apply: (profile: Profile, inspection: Inspection) => Promise<T>,
-  contention: 'skip' | 'wait' = 'skip',
-) {
-  let finished: number | undefined;
-  for (const profile of profiles) {
-    assertDedicatedDirectory(profile.path, false);
-    if (!lstatSync(profile.path, { throwIfNoEntry: false })) continue;
-    const root = dirname(profile.path);
-    const release = contention === 'wait' ? await waitForPathLock(profile.path) : await tryAcquirePathLock(profile.path);
-    let outcome: T;
-    try {
-      if (contention === 'skip' && !lstatSync(profile.path, { throwIfNoEntry: false })) continue;
-      const available = release && await availableForVisit(profile, finished);
-      if (available) checkAccessCooldown(root);
-      const inspection = available ? await inspect(profile) : profileInUse;
-      if (inspection.reason !== 'profile_in_use') finished = Date.now();
-      if (!['logged_in', 'logged_out', 'unknown'].includes(inspection.status) ||
-          !['無料', 'plus', '不明'].includes(inspection.state)) throw new Error('Invalid profile inspection.');
-      if (/http_(403|429)|access_cooldown|access_blocked|access_state_invalid/.test(inspection.reason)) {
-        throw new Error('Access rejected or cooling down. Remaining profiles were not contacted. ' + inspection.reason);
-      }
-      if (available) checkAccessCooldown(root);
-      outcome = await apply(profile, inspection);
-    } finally {
-      await release?.();
-    }
-    yield outcome;
-  }
-}

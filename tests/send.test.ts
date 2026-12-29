@@ -27,13 +27,6 @@ function fixture() {
     const trace = (event, data = {}) => appendFileSync(process.env.TRACE, JSON.stringify({ event, ...data }) + '\\n');
     export async function assertStandardUser() {}
     export async function openProfile() { throw new Error('Unexpected manual Edge open'); }
-    export async function visitPages(page, urls, afterVisit) {
-      for (const url of urls) {
-        trace('visit', { profile: page.name, url });
-        await afterVisit();
-      }
-      return process.env.FIXTURE_NO_PAGES === page.name ? [] : urls.slice(1);
-    }
     export async function launchProfile(profile) {
       trace('launch', { profile: profile.name });
       if (process.env.FIXTURE_LAUNCH_FAIL === profile.name) throw new Error('browser did not launch');
@@ -107,8 +100,7 @@ function fixture() {
     import { registerHooks } from 'node:module';
     registerHooks({
       resolve(specifier, context, next) {
-        if (specifier === './browser/chromium.ts' || specifier === './chromium.ts' ||
-            (specifier === './browser/browse.ts' && context.parentURL === ${JSON.stringify(sendUrl)})) {
+        if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') {
           return { url: 'fixture:edge', shortCircuit: true };
         }
         if (specifier === './browser/processes.ts' || specifier === './processes.ts') return { url: 'fixture:processes', shortCircuit: true };
@@ -158,45 +150,6 @@ async function waitFor(path: string) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
 }
-
-test('send browses the previewed pages once before the first chat and retires only a profile with no loaded pages', () => {
-  const f = fixture();
-  try {
-    const unavailable = createNamedProfile(f.root, 'a-unavailable');
-    const ready = createNamedProfile(f.root, 'b-ready');
-    const deferred = createNamedProfile(f.root, 'c-deferred');
-    mkdirSync(f.logs);
-    writeFileSync(join(f.logs, 'old.jsonl'), JSON.stringify({ time: new Date().toISOString(), event: 'profile-skipped',
-      profile: deferred.name, profileId: deferred.id, reason: 'business-workspace' }));
-    const args = ['send', '--with-browse', '--seed', 'browse'];
-    const dryRun = f.run([...args, '--dry-run']);
-    assert.equal(dryRun.status, 0, dryRun.stderr);
-    const preview = JSON.parse(dryRun.stdout);
-    const single = f.run(['profiles', 'browse', '--dry-run', '--seed', 'browse', '--profile', ready.name]);
-    assert.equal(single.status, 0, single.stderr);
-    const standalone = JSON.parse(single.stdout);
-    assert.deepEqual(preview.profiles.map((p: { name: string }) => p.name), [unavailable.name, ready.name]);
-    assert.deepEqual(preview.profiles[1].pages, standalone.profiles[0].pages);
-    assert.deepEqual(f.traces(), []);
-    assert.deepEqual(readdirSync(f.logs), ['old.jsonl']);
-
-    const result = f.run(args, { FIXTURE_NO_PAGES: unavailable.name, TRACE_PACING: '1' });
-    assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stdout, /1 completed, 1 failed, 1 skipped/);
-    const traces = f.traces();
-    assert.deepEqual(traces.filter(t => t.event === 'visit').map(t => t.url),
-      preview.profiles.flatMap((p: { pages: { url: string }[] }) => p.pages.map(item => item.url)));
-    for (const [index, item] of traces.entries()) {
-      if (item.event === 'visit') assert.ok(traces[index + 1]!.ms! >= 29_000);
-    }
-    const events = f.records(['old.jsonl']);
-    assert.deepEqual(events.filter(r => r.event === 'browse-started').map(r => r.profile), [unavailable.name, ready.name]);
-    const initial = events.filter(r => r.profile === ready.name).slice(0, 4);
-    assert.deepEqual(initial.map(r => r.event), ['browse-started', 'browse-completed', 'session-started', 'sending']);
-    assert.equal(initial[1].visited, preview.profiles[1].pages.length - 1);
-    assert.deepEqual(events.filter(r => r.event === 'sending').map(r => r.profile), Array(25).fill(ready.name));
-  } finally { f.dispose(); }
-});
 
 test('expired business observations are checked again, and confirmed signed-out profiles are deleted', () => {
   const f = fixture();

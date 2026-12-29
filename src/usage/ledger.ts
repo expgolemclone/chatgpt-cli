@@ -1,21 +1,12 @@
-import { dirname, resolve } from 'node:path';
+import { dirname } from 'node:path';
 import { parse } from 'csv-parse/sync';
-import { stringify } from 'csv-stringify/sync';
 import { emailPattern } from '../browser/account.ts';
-import { assertProfileDirectory, containsPath } from '../browser/profiles.ts';
-import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
+import { assertProfileDirectory } from '../browser/profiles.ts';
+import { readRegularFile } from '../storage/files.ts';
 
 export interface LedgerRow { kind: string; value: string; state: string }
-export interface Ledger { contents: string; rows: LedgerRow[] }
+export interface Ledger { rows: LedgerRow[] }
 const columns = ['kind', 'value', 'state'];
-
-export function resolveLedgerPath(root: string, ledgerPath: string): string {
-  const ledgerFile = resolve(ledgerPath);
-  if (containsPath(root, ledgerFile)) {
-    throw new Error('The ledger must be outside the browser profile collection.');
-  }
-  return ledgerFile;
-}
 
 export function readLedger(path: string): Ledger {
   assertProfileDirectory(dirname(path), true);
@@ -36,12 +27,5 @@ export function readLedger(path: string): Ledger {
     }
     return { kind, value, state };
   });
-  return { contents, rows };
-}
-
-export function writeLedger(path: string, ledger: Ledger): void {
-  assertProfileDirectory(dirname(path), true);
-  const contents = stringify([columns, ...ledger.rows.map(row => [row.kind, row.value, row.state])]);
-  replaceRegularFile(path, contents, ledger.contents);
-  ledger.contents = contents;
+  return { rows };
 }

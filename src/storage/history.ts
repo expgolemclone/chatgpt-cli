@@ -25,11 +25,6 @@ const isProfileId = (id: unknown): id is string => typeof id === 'string' && /^[
 const isAccountId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id);
 export const accountKey = (email: string): string => createHash('sha256').update(email.toLowerCase()).digest('hex');
 
-export function profilePlanHint(history: SendHistory, profile: Profile): 'plus' | 'free' | 'unknown' {
-  const plan = history.latestById.get(profile.id)?.plan;
-  return plan === 'plus' ? 'plus' : plan === 'free' ? 'free' : 'unknown';
-}
-
 export function promptHistoryFor(history: SendHistory, profile: Profile): Map<string, number> {
   const prompts = new Map(history.promptsByLegacyName.get(profile.name.toLowerCase()));
   for (const [id, time] of history.promptsById.get(profile.id) ?? []) {
