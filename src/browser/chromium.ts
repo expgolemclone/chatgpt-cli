@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { dirname, isAbsolute, join } from 'node:path';
 import { mkdirSync, unlinkSync } from 'node:fs';
@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import type { Browser, Page } from 'playwright';
 import type { ChallengeEvent } from './account.ts';
-import { showOfferNotice } from './offer.ts';
+import { showOfferNotice, showVerificationNotice } from './notice.ts';
 import { assertIdentity, assertProfileDirectory, type Profile } from './profiles.ts';
 import { readRegularFile } from '../storage/files.ts';
 
@@ -75,25 +75,6 @@ async function waitForExit(process: ChildProcess, milliseconds: number): Promise
   const deadline = Date.now() + milliseconds;
   while (running(process) && Date.now() < deadline) await setTimeout(50);
   return !running(process);
-}
-
-// Shortcuts can run without a console. Keep Edge minimized until the user chooses to open it.
-function showVerificationNotice(deadline: string): () => void {
-  const notice = execFile('mise.exe', ['exec', '--', 'pwsh', '-NoProfile', '-NonInteractive', '-Command', `
-    $ErrorActionPreference = 'Stop'
-    Add-Type -AssemblyName System.Windows.Forms
-    $icon = [Windows.Forms.NotifyIcon]::new()
-    try {
-      $icon.Icon = [Drawing.SystemIcons]::Information
-      $icon.Text = 'chatgpt-cli: 専用 Edge で本人確認 ${deadline} まで'
-      $icon.Visible = $true
-      $icon.ShowBalloonTip(15000, 'chatgpt-cli', '${deadline} までに専用 Edge を開いて Cloudflare の本人確認をしてください. 確認後に処理を再開します.', 'Info')
-      [void][Console]::ReadLine()
-    } finally { $icon.Dispose() }
-  `], { windowsHide: true }, error => {
-    if (error) console.error('Could not display the verification notice.');
-  });
-  return () => notice.stdin?.end();
 }
 
 /** Directly start the installed browser, then attach only to its owned CDP listener. */

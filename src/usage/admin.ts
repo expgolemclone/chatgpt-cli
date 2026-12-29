@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import type { Page, Response } from 'playwright';
-import { AccessStateError, checkAccessCooldown, deferAccess } from '../browser/access.ts';
+import { AccessStateError, checkAccessCooldown, deferAccess, parseRetryAfter } from '../browser/access.ts';
 import { assertProfileDirectory } from '../browser/profiles.ts';
 import type { Fields, Workspace } from './capture.ts';
 
@@ -9,7 +10,7 @@ const admin = 'https://admin.openai.com';
 
 /** The owner console is separate from a member's allowance. Never request its APIs or read payment details. */
 export async function readAdminUsage(base: string, browser: { openBackgroundTab(): Promise<Page> }, space: Workspace,
-  guard: () => void): Promise<Fields | undefined> {
+  guard: () => void, signal: AbortSignal): Promise<Fields | undefined> {
   if (space.structure !== 'workspace' || !['account-owner', 'account-admin'].includes(space.role)) return;
   const result: Fields = {};
   if (!/^[a-z0-9-]+$/i.test(space.id)) return { status: '所属 ID 未確認' };
@@ -25,16 +26,14 @@ export async function readAdminUsage(base: string, browser: { openBackgroundTab(
     const status = response.status();
     const headers = response.headers();
     if (status === 429 || headers['cf-mitigated'] === 'challenge' || status === 403 && headers['retry-after']) {
-      const retry = headers['retry-after'] ?? '';
-      const retryAt = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
-      block = { status, retryAt: Math.max(block?.retryAt ?? 0, Number.isFinite(retryAt) ? retryAt : 0) };
+      block = { status, retryAt: Math.max(block?.retryAt ?? 0, parseRetryAfter(headers['retry-after'])) };
     } else if ((status === 401 || status === 403) && (url.pathname.startsWith(path) ||
         /billing|credits|analytics|observability/.test(url.pathname))) denied = status;
   };
   try {
     for (const section of ['billing', 'analytics/credits', 'analytics']) {
       guard();
-      if (existsSync(directory)) checkAccessCooldown(directory);
+      if (lstatSync(directory, { throwIfNoEntry: false })) checkAccessCooldown(directory);
       if (!page) {
         page = await browser.openBackgroundTab();
         page.on('response', watch);
@@ -55,7 +54,7 @@ export async function readAdminUsage(base: string, browser: { openBackgroundTab(
           result[section] = [...new Set(lines)];
           break;
         }
-        await page.waitForTimeout(200);
+        await setTimeout(200, undefined, { signal });
       }
       if (block) return { ...result, status: '管理画面のアクセス制限 · HTTP ' + block.status };
       if (denied) return { ...result, status: '管理画面を参照できません · HTTP ' + denied };
@@ -63,6 +62,7 @@ export async function readAdminUsage(base: string, browser: { openBackgroundTab(
     }
     return result;
   } catch (error) {
+    signal.throwIfAborted();
     const status = error instanceof AccessStateError && error.retryAt
       ? '管理画面はアクセス制限中 · ' + new Date(error.retryAt).toLocaleString('ja-JP')
       : '管理画面を読み込めません';

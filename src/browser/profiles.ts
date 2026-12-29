@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path';
-import { readRegularFile } from '../storage/files.ts';
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { absoluteDirectory, readRegularFile } from '../storage/files.ts';
 
 export interface Profile { name: string; path: string; id: string }
 const identityFile = '.chatgpt-cli-id';
@@ -11,11 +11,9 @@ export const containsPath = (parent: string, child: string) => {
   return difference === '' || (difference !== '..' && !difference.startsWith(`..${sep}`) && !isAbsolute(difference));
 };
 
-const absolute = (path: string) => isAbsolute(path) && parse(path).root.length > 1;
-
 function localAppData(): string {
   const path = process.env.LOCALAPPDATA;
-  if (!path || !absolute(path)) throw new Error('LOCALAPPDATA must be an absolute directory.');
+  if (!path || !absoluteDirectory(path)) throw new Error('LOCALAPPDATA must be an absolute directory.');
   return resolve(path);
 }
 
@@ -24,7 +22,7 @@ export function profileRoot(): string {
 }
 
 export function assertDedicatedDirectory(path: string, required: boolean): void {
-  if (!absolute(path)) throw new Error('Dedicated profile directories must be absolute.');
+  if (!absoluteDirectory(path)) throw new Error('Dedicated profile directories must be absolute.');
   const local = localAppData();
   if (containsPath(path, local) || (containsPath(local, path) && !containsPath(profileRoot(), path))) {
     throw new Error('Only dedicated Edge profiles can be used under LOCALAPPDATA.');
@@ -103,11 +101,12 @@ export function createProfile(root: string): Profile {
   while (occupied.has(`未ログイン-${String(number).padStart(3, '0')}`)) number++;
   const name = `未ログイン-${String(number).padStart(3, '0')}`;
   const profile = { name, path: join(root, name), id: randomUUID().replaceAll('-', '') };
-  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-profile-`);
+  mkdirSync(root, { recursive: true });
+  assertProfileDirectory(root, true);
+  // Stage outside the inventory so a concurrent listing cannot select a half-installed profile.
+  const temporary = mkdtempSync(join(dirname(root), '.chatgpt-profile-'));
   try {
     writeFileSync(join(temporary, identityFile), profile.id, { flag: 'wx' });
-    mkdirSync(root, { recursive: true });
-    assertProfileDirectory(root, true);
     // Atomic installation; a collision fails without overwriting or merging browser data.
     if (lstatSync(profile.path, { throwIfNoEntry: false })) throw new Error('Profile directory already exists.');
     renameSync(temporary, profile.path);

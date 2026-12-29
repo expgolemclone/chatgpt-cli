@@ -1,5 +1,6 @@
 import { setTimeout } from 'node:timers/promises';
 import type { Page, Request, Response } from 'playwright';
+import { parseRetryAfter } from './access.ts';
 
 interface HttpBlock { status: number; path: string; retryAt?: number }
 export class AccessBlockedError extends Error {
@@ -143,9 +144,16 @@ export function parsePlan(value: unknown, selectedId?: string): Pick<Plan, 'pers
   return result;
 }
 
-/** Observe only normal application responses. Keep neither bodies nor credentials. */
+interface UsageObserver {
+  source(url: URL): string | undefined;
+  request(request: Request, url: URL): void;
+  failed(request: Request): void;
+  response(response: Response, json: () => Promise<unknown>): Promise<void>;
+}
+
+/** Observe normal application responses once. Only usage collection needs the additional data. */
 export function observeAccount(page: Page, origin: string, onChallenge?: AccessOptions['onChallenge'],
-  usageSource?: (url: URL) => string | undefined): { account: Account; dispose: () => void } {
+  usage?: UsageObserver): { account: Account; dispose: () => void } {
   const account: Account = {};
   let identityRevision = 0;
   const pendingPlans: Request[] = [];
@@ -157,6 +165,7 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
   let latestIdentityRequest: Request | undefined;
   const onRequest = (request: Request) => {
     const target = new URL(request.url());
+    usage?.request(request, target);
     if (target.origin !== origin) return;
     if (target.pathname.startsWith(planPath)) {
       const previous = pendingPlans.at(-1);
@@ -179,6 +188,7 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
     }
   };
   const onRequestFailed = (request: Request) => {
+    usage?.failed(request);
     const index = pendingPlans.indexOf(request);
     if (index < 0) return;
     // The app can cancel a duplicate GET when its concurrent check wins. Never
@@ -212,7 +222,7 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
       delete account.identity;
       delete account.plan;
     }
-    const usageRequest = sameOrigin && usageSource?.(target) !== undefined;
+    const usageRequest = sameOrigin && usage?.source(target) !== undefined;
     if (mainDocument || identityRequest || planRequest || chatRequest || usageRequest) {
       const headers = response.headers();
       const challenged = headers['cf-mitigated'] === 'challenge';
@@ -232,17 +242,18 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
         if (!account.challenges?.size) consecutiveChallenges = 0;
       }
       if ((status === 403 || status === 429) && (!challenged || headers['retry-after'])) {
-        const retry = headers['retry-after']?.trim() ?? '';
-        const until = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
-        const retryAt = Math.max(account.block?.retryAt ?? 0, new Date(until).getTime() || 0);
+        const retryAt = Math.max(account.block?.retryAt ?? 0, parseRetryAfter(headers['retry-after']));
         account.block = { status, path: target.pathname, retryAt };
       }
     }
+    let body: Promise<unknown> | undefined;
+    const json = () => body ??= response.json();
+    if (usageRequest) void usage?.response(response, json);
     if (identityRequest && request === latestIdentityRequest) {
       const revision = identityRevision;
       const identity: Identity = { status, settled: status !== 200, validJson: false, email: null };
       account.identity = identity;
-      if (status === 200) void response.json().then((value: unknown) => {
+      if (status === 200) void json().then(value => {
         if (identityRevision === revision) Object.assign(identity, parseIdentity(value));
       }).catch(() => {}).finally(() => { identity.settled = true; });
     }
@@ -254,7 +265,7 @@ export function observeAccount(page: Page, origin: string, onChallenge?: AccessO
       const plan: Plan = { status, settled: status !== 200, personal: '不明', sending: 'unknown' };
       if (pendingPlans.length) overlappingPlan = plan;
       else account.plan = plan;
-      if (status === 200) void response.json().then((value: unknown) => {
+      if (status === 200) void json().then(value => {
         Object.assign(plan, parsePlan(value, request.headers()['chatgpt-account-id']));
       }).catch(() => {}).finally(() => { plan.settled = true; });
     }

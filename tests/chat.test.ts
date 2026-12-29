@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Page } from 'playwright';
 import { AccessBlockedError, AccountUsageLimitError, assertAccess, type ChallengeEvent } from '../src/browser/account.ts';
+import { tempRoot } from '../src/storage/files.ts';
 import { launchProfile } from '../src/browser/chromium.ts';
 import { visibleOffer } from '../src/browser/offer.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 import { AccountMismatchError, LoginRequiredError, ProfileNotReadyError, runChat } from '../src/chat.ts';
 
 test('Edge keeps reasoning at minimum across chats, including a late reset and a Free offer', async () => {
-  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-instant-`);
+  const directory = mkdtempSync(join(tempRoot(), 'chatgpt-instant-'));
   try {
     const browser = await launchProfile(createProfile(directory));
     try {

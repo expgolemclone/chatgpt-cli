@@ -15,7 +15,6 @@
     "test": "tsc && node --test --test-concurrency=1 tests/*.test.ts"
   },
   "dependencies": {
-    "csv-parse": "7.0.3",
     "koffi": "3.3.5",
     "playwright": "1.64.1",
     "proper-lockfile": "4.1.2"

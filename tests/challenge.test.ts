@@ -3,9 +3,9 @@ import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import type { Frame, Page } from 'playwright';
 import { AccessBlockedError, CloudflareChallengeError, assertAccess, observeAccount, type ChallengeEvent } from '../src/browser/account.ts';
-import { manualVerification } from '../src/browser/access.ts';
+import { manualVerification } from '../src/browser/notice.ts';
 import { runChat } from '../src/chat.ts';
-import { source } from '../src/usage/capture.ts';
+import { observeUsage } from '../src/usage/capture.ts';
 
 const challengeLimit = (error: unknown) => error instanceof CloudflareChallengeError && /5 consecutive times/.test(error.message);
 
@@ -21,7 +21,8 @@ function observedPage(readingUsage = false) {
     getByText: () => locator, getByRole: () => locator, getByTestId: () => locator, locator: () => locator,
   }) as unknown as Page;
   const events: ChallengeEvent[] = [];
-  const observation = observeAccount(page, 'https://chatgpt.com', event => { events.push(event); }, readingUsage ? source : undefined);
+  const observe = readingUsage ? observeUsage : observeAccount;
+  const observation = observe(page, 'https://chatgpt.com', event => { events.push(event); });
   const respond = (path = '/', status = 403, challenge = true) => emitter.emit('response', {
     url: () => new URL(path, 'https://chatgpt.com').href,
     request: () => ({ isNavigationRequest: () => path.startsWith('/') && new URL(path, 'https://chatgpt.com').pathname === '/' }),

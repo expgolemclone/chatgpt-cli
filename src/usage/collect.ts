@@ -1,12 +1,13 @@
 import { dirname } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { Locator, Page } from 'playwright';
-import { checkAccessCooldown, manualVerification } from '../browser/access.ts';
-import { AccessBlockedError, accessBlock, assertAccess, emailPattern, observeAccount } from '../browser/account.ts';
+import { checkAccessCooldown } from '../browser/access.ts';
+import { AccessBlockedError, accessBlock, assertAccess, emailPattern } from '../browser/account.ts';
+import { manualVerification } from '../browser/notice.ts';
 import { launchProfile } from '../browser/chromium.ts';
 import { inspectPage } from '../browser/inspect.ts';
 import type { Profile } from '../browser/profiles.ts';
-import { observeUsage, source, type Capture, type Snapshot, type User, type Workspace } from './capture.ts';
+import { observeUsage, type Capture, type Snapshot, type User, type Workspace } from './capture.ts';
 import { readAdminUsage } from './admin.ts';
 
 const origin = 'https://chatgpt.com';
@@ -84,7 +85,7 @@ async function switcher(page: Page, user: User) {
 
 type Selection = { user: User; space: Workspace; capture: Capture };
 
-async function readUsage(page: Page, c: Capture, guard: () => void): Promise<Snapshot> {
+async function readUsage(page: Page, c: Capture, guard: () => void, signal: AbortSignal): Promise<Snapshot> {
   if (new URL(page.url()).pathname !== usagePath) {
     if (new URL(page.url()).pathname !== '/') throw new VisitError('使用状況の画面を開けません');
     await page.evaluate(() => { location.hash = 'settings/Usage'; });
@@ -103,7 +104,7 @@ async function readUsage(page: Page, c: Capture, guard: () => void): Promise<Sna
       lines = (await main.innerText()).split('\n').map(s => s.trim()).filter(Boolean);
       if (lines.length && !lines.some(s => loading.test(s))) break;
     }
-    await setTimeout(100);
+    await setTimeout(100, undefined, { signal });
   }
   if (!c.ready) throw new VisitError('本人と利用枠の照合が未完了');
   const overview = lines.filter(s => !loading.test(s) && !/@|https?:|[•*]{3}|支払方法|payment method/i.test(s));
@@ -121,7 +122,7 @@ async function readUsage(page: Page, c: Capture, guard: () => void): Promise<Sna
     guard();
     if (!c.pending && Date.now() - Math.max(clicked, c.changed) > 250 &&
         (c.has('analytics/daily-workspace-usage-counts') || Date.now() - clicked > 2000)) break;
-    await setTimeout(100);
+    await setTimeout(100, undefined, { signal });
   }
   const snapshot = c.snapshot(overview);
   if (c.pending) snapshot.issues.push('詳細の読み込み未完了');
@@ -151,16 +152,17 @@ export async function collectProfile(profile: Profile, progress: Progress, stop:
   }
 }
 
-export async function collectSession(root: string, browser: Awaited<ReturnType<typeof launchProfile>>,
-  progress: Progress, signal: AbortSignal): Promise<void> {
+type BrowserSession = Awaited<ReturnType<typeof launchProfile>>;
+
+function observeSession(root: string, browser: BrowserSession, progress: Progress, signal: AbortSignal) {
   const { page } = browser;
   page.setDefaultTimeout(5000);
   const options = { ...manualVerification(browser, event => {
     if (event.phase === 'waiting' && event.verifyBy) progress.verification(event.verifyBy);
     if (event.phase === 'cleared') progress.verification();
   }), readingUsage: true, signal };
-  const { account, dispose } = observeAccount(page, origin, options.onChallenge, source);
-  const usage = observeUsage(page, origin);
+  const usage = observeUsage(page, origin, options.onChallenge);
+  const { account } = usage;
   const guard = () => {
     signal.throwIfAborted();
     checkAccessCooldown(root);
@@ -175,10 +177,12 @@ export async function collectSession(root: string, browser: Awaited<ReturnType<t
     const deadline = Date.now() + 3000;
     while (!(capture.active && capture.user) && Date.now() < deadline && result.status === 'logged_in') {
       guard();
-      await setTimeout(100);
+      await setTimeout(100, undefined, { signal });
     }
     const { user, active } = capture;
-    if (!user || result.email_address !== user.email || !active) throw new VisitError('ログインまたは所属先を確認できません');
+    if (capture !== usage.current || !user || result.email_address !== user.email || !active) {
+      throw new VisitError('ログインまたは所属先を確認できません');
+    }
     return { user, space: active, capture };
   };
   const change = async (entry: { item: Locator; label: string }, address: string, id?: string) => {
@@ -196,91 +200,127 @@ export async function collectSession(root: string, browser: Awaited<ReturnType<t
     if (normal(next.user.email) !== address || (id && next.space.id !== id)) throw new VisitError('切替先の照合に失敗');
     return next;
   };
+  return { root, browser, page, progress, options, usage, guard, selection, change };
+}
 
-  const visit = async (first: Selection) => {
-    const { user } = first;
-    const address = normal(user.email);
-    const spaces = [first.space, ...first.capture.spaces.filter(s => s.id !== first.space.id)];
-    progress.discover(user, spaces);
-    let current = first;
-    let switched = false;
-    let menu: Awaited<ReturnType<typeof switcher>> | undefined;
-    try {
-      for (const space of spaces) {
-        if (space.disabled || !progress.claim(user, space)) continue;
-        guard();
-        if (space.id !== current.space.id) {
-          menu ??= await switcher(page, user);
-          if (!menu.workspace(current.space).current) throw new VisitError('選択中の所属先が不一致');
-          let target;
-          try { target = menu.workspace(space); } catch (error) {
-            progress.miss(user, space, failure(error));
-            continue;
-          }
-          switched = true;
-          menu = undefined;
-          current = await change(target, address, space.id);
+type Session = ReturnType<typeof observeSession>;
+
+async function readMembership(session: Session, current: Selection): Promise<Snapshot | undefined> {
+  const { root, browser, page, options, usage, progress, guard } = session;
+  const { user, space, capture } = current;
+  const [snapshot, admin] = await Promise.allSettled([
+    readUsage(page, capture, guard, options.signal),
+    readAdminUsage(dirname(root), browser, space, guard, options.signal),
+  ]);
+  guard();
+  await assertAccess(page, usage.account, options);
+  guard();
+  if (admin.status === 'rejected') throw admin.reason;
+  if (snapshot.status === 'rejected') {
+    const error = snapshot.reason;
+    if (error instanceof VisitError || error instanceof Error && error.name === 'TimeoutError') {
+      progress.miss(user, space, failure(error));
+      return;
+    }
+    throw error;
+  }
+  if (capture !== usage.current || capture.selected !== space.id || !capture.ready ||
+      capture.user?.id !== user.id || usage.account.identity?.email !== user.email) {
+    throw new VisitError('読込中にアカウントが変化しました');
+  }
+  if (admin.value) snapshot.value.details.admin = admin.value;
+  return snapshot.value;
+}
+
+async function visitAccount(session: Session, first: Selection) {
+  const { page, progress, guard, change, usage } = session;
+  const { user } = first;
+  const address = normal(user.email);
+  const spaces = [first.space, ...first.capture.spaces.filter(s => s.id !== first.space.id)];
+  progress.discover(user, spaces);
+  let current = first;
+  let switched = false;
+  let menu: Awaited<ReturnType<typeof switcher>> | undefined;
+  try {
+    for (const space of spaces) {
+      if (space.disabled || !progress.claim(user, space)) continue;
+      guard();
+      if (space.id !== current.space.id) {
+        menu ??= await switcher(page, user);
+        if (!menu.workspace(current.space).current) throw new VisitError('選択中の所属先が不一致');
+        let target;
+        try { target = menu.workspace(space); } catch (error) {
+          progress.miss(user, space, failure(error));
+          continue;
         }
-        if (current.user.id !== user.id) throw new VisitError('アカウントが変化しました');
-        let data;
-        try {
-          const [snapshot, admin] = await Promise.allSettled([
-            readUsage(page, current.capture, guard),
-            readAdminUsage(dirname(root), browser, current.space, guard),
-          ]);
-          if (admin.status === 'rejected') throw admin.reason;
-          if (snapshot.status === 'rejected') throw snapshot.reason;
-          data = snapshot.value;
-          if (admin.value) data.details.admin = admin.value;
-        } catch (error) {
-          guard();
-          if (error instanceof VisitError || error instanceof Error && error.name === 'TimeoutError') {
-            await assertAccess(page, account, options);
-            progress.miss(user, space, failure(error));
-            continue;
-          }
-          throw error;
-        }
-        await assertAccess(page, account, options);
-        guard();
-        if (current.capture !== usage.current || current.capture.selected !== space.id || !current.capture.ready ||
-            current.capture.user?.id !== user.id || account.identity?.email !== user.email) throw new VisitError('読込中にアカウントが変化しました');
-        // The second membership list can arrive after the initial identity and plan.
-        const more = current.capture.spaces.filter(s => !spaces.some(known => known.id === s.id));
-        if (more.length) {
-          progress.discover(user, more);
-          spaces.push(...more);
-        }
-        // Some switches only return the compact Codex list. Preserve the full membership
-        // observed for this same login and workspace earlier in the current visit.
-        const active = current.capture.active!;
-        const samePlan = active.subscription.plan_type === space.subscription.plan_type;
-        const complete = samePlan && !Object.hasOwn(active.subscription, 'has_active_subscription') &&
-          Object.hasOwn(space.subscription, 'has_active_subscription');
-        progress.save(user, complete ? space : active, data);
+        switched = true;
+        menu = undefined;
+        current = await change(target, address, space.id);
       }
-      menu ??= await switcher(page, user);
-      return menu.addresses.filter(a => a !== address);
-    } finally {
-      if (switched && usage.current.selected !== first.space.id) {
-        try {
-          guard();
-          const back = menu ?? await switcher(page, user);
-          await change(back.workspace(first.space), address, first.space.id);
-        } catch (error) {
-          progress.note('元のワークスペースへの復元を確認できません');
-          throw error;
-        }
+      if (current.user.id !== user.id) throw new VisitError('アカウントが変化しました');
+      const data = await readMembership(session, current);
+      if (!data) continue;
+      // The second membership list can arrive after the initial identity and plan.
+      const more = current.capture.spaces.filter(s => !spaces.some(known => known.id === s.id));
+      if (more.length) {
+        progress.discover(user, more);
+        spaces.push(...more);
+      }
+      // Some switches only return the compact Codex list. Preserve the full membership
+      // observed for this same login and workspace earlier in the current visit.
+      const active = current.capture.active!;
+      const samePlan = active.subscription.plan_type === space.subscription.plan_type;
+      const complete = samePlan && !Object.hasOwn(active.subscription, 'has_active_subscription') &&
+        Object.hasOwn(space.subscription, 'has_active_subscription');
+      progress.save(user, complete ? space : active, data);
+    }
+    menu ??= await switcher(page, user);
+    return menu.addresses.filter(a => a !== address);
+  } finally {
+    if (switched && usage.current.selected !== first.space.id) {
+      try {
+        guard();
+        const back = menu ?? await switcher(page, user);
+        await change(back.workspace(first.space), address, first.space.id);
+      } catch (error) {
+        progress.note('元のワークスペースへの復元を確認できません');
+        throw error;
       }
     }
-  };
+  }
+}
 
+async function restoreAccount(session: Session, initial: Selection) {
+  const { usage, guard, page, progress, change } = session;
+  const user = usage.current.user;
+  if (user?.id === initial.user.id) return;
+  try {
+    guard();
+    if (!user) throw new VisitError('アカウント不明');
+    const back = await switcher(page, user);
+    const address = normal(initial.user.email);
+    const restored = await change(back.account(address), address);
+    if (restored.user.id !== initial.user.id) throw new VisitError('切替先の照合に失敗');
+    if (restored.space.id !== initial.space.id) {
+      const choices = await switcher(page, restored.user);
+      await change(choices.workspace(initial.space), address, initial.space.id);
+    }
+  } catch (error) {
+    progress.note('元のアカウントへの復元を確認できません');
+    throw error;
+  }
+}
+
+export async function collectSession(root: string, browser: BrowserSession, progress: Progress, signal: AbortSignal): Promise<void> {
+  const session = observeSession(root, browser, progress, signal);
+  const { page, usage, selection, change, guard } = session;
+  const { account } = usage;
   try {
     signal.throwIfAborted();
     checkAccessCooldown(root);
     await page.goto(origin + usagePath, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     const initial = await selection();
-    const others = await visit(initial);
+    const others = await visitAccount(session, initial);
     for (const address of others) if (emailPattern.test(address)) progress.candidate(address);
     for (const other of others) {
       guard();
@@ -288,25 +328,9 @@ export async function collectSession(root: string, browser: Awaited<ReturnType<t
       const entry = menu.account(other);
       try {
         const next = await change(entry, other);
-        await visit(next);
+        await visitAccount(session, next);
       } finally {
-        if (usage.current.user?.id !== initial.user.id) {
-          try {
-            guard();
-            const user = usage.current.user;
-            if (!user) throw new VisitError('アカウント不明');
-            const back = await switcher(page, user);
-            const address = normal(initial.user.email);
-            const restored = await change(back.account(address), address);
-            if (restored.space.id !== initial.space.id) {
-              const choices = await switcher(page, restored.user);
-              await change(choices.workspace(initial.space), address, initial.space.id);
-            }
-          } catch (error) {
-            progress.note('元のアカウントへの復元を確認できません');
-            throw error;
-          }
-        }
+        await restoreAccount(session, initial);
       }
     }
   } catch (error) {
@@ -314,6 +338,5 @@ export async function collectSession(root: string, browser: Awaited<ReturnType<t
     throw accessBlock(account, 'usage', error) ?? error;
   } finally {
     usage.dispose();
-    dispose();
   }
 }

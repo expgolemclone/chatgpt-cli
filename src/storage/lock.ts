@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import lockfile from 'proper-lockfile';
+import { tempRoot } from './files.ts';
 
 export const isLockedError = (error: unknown): boolean =>
   error instanceof Error && 'code' in error && error.code === 'ELOCKED';
@@ -10,7 +11,7 @@ export function acquirePathLock(path: string): Promise<() => Promise<void>> {
   const target = resolve(path).toLowerCase();
   const key = createHash('sha256').update(target).digest('hex');
   return lockfile.lock(target, {
-    lockfilePath: join('C:/dev/tmp', 'chatgpt-cli-' + key + '.lock'),
+    lockfilePath: join(tempRoot(), 'chatgpt-cli-' + key + '.lock'),
     realpath: false,
     stale: 120_000,
     update: 10_000,

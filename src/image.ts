@@ -3,13 +3,15 @@ import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm } from 'node:f
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { crc32 } from 'node:zlib';
 import type { Locator } from 'playwright';
-import { AccessStateError, checkAccessCooldown, deferAccess, manualVerification } from './browser/access.ts';
+import { AccessStateError, checkAccessCooldown, deferAccess } from './browser/access.ts';
 import { AccessBlockedError, AccountUsageLimitError, emailPattern } from './browser/account.ts';
 import { launchProfile } from './browser/chromium.ts';
 import { humanClick } from './browser/human.ts';
+import { manualVerification } from './browser/notice.ts';
 import { isProfileRunning } from './browser/processes.ts';
 import { assertIdentity, type Profile } from './browser/profiles.ts';
-import { ProfileNotReadyError, runChat } from './chat.ts';
+import { ProfileNotReadyError, runChat, type Chat } from './chat.ts';
+import { tempRoot } from './storage/files.ts';
 import { tryAcquirePathLock, waitForPathLock } from './storage/lock.ts';
 
 class ImageError extends Error {}
@@ -68,6 +70,55 @@ async function downloadImage(turn: Locator, output: string, artifacts: string): 
   } finally { clearTimeout(timer); }
 }
 
+async function attachReferences(chat: Chat, references: string[]) {
+  const { attachments, page, form, guard, hasRequiredPlan, turns, options, actionOptions, waitUntil, readyTimeoutMs } = chat;
+  const names = references.map(file => basename(file));
+  const readyAttachments = async () => await attachments.count() === names.length &&
+    (!names.length || await form.locator('img[alt]').evaluateAll((nodes, expected) => {
+      const loaded = nodes.filter((node): node is HTMLImageElement =>
+        node instanceof HTMLImageElement && node.complete && node.naturalWidth > 0);
+      // The upload UI can add "(1)" before the extension when reusing a filename.
+      const matched = expected.map(name => loaded.filter(img =>
+        img.alt === name || img.alt.replace(/ ?\(\d+\)(?=\.[^.]+$)/, '') === name));
+      return matched.every(matches => matches.length === 1) && new Set(matched.flat()).size === expected.length;
+    }, names));
+  if (references.length) {
+    await guard();
+    if (!hasRequiredPlan() || new URL(page.url()).pathname !== '/' || await turns.count() !== 0) {
+      throw new ProfileNotReadyError('The verified new chat changed before attaching references.');
+    }
+    options.beforeRequest?.();
+    try {
+      const input = form.getByLabel(/^(?:Attach files?|ファイルを添付)$/i);
+      await input.setInputFiles(references, actionOptions);
+      await waitUntil(readyAttachments, readyTimeoutMs, 'Reference previews');
+    } catch (error) {
+      if (error instanceof AccessBlockedError || error instanceof AccountUsageLimitError || error instanceof ProfileNotReadyError) throw error;
+      throw new ProfileNotReadyError('Could not confirm all reference images in the composer.', { cause: error });
+    }
+  }
+  return readyAttachments;
+}
+
+// Reopen the saved conversation with a GET before downloading. Never resubmit a prompt.
+async function saveReply(chat: Chat, submitted: string, output: string, artifacts: string) {
+  const { page, origin, options, actionOptions, waitUntil, readyTimeoutMs, hasRequiredPlan, stopped, guard, turns } = chat;
+  const saved = new URL(page.url());
+  if (saved.origin !== origin || !/^\/c\/[a-z0-9-]+$/i.test(saved.pathname)) {
+    throw new ProfileNotReadyError('Cannot identify the saved image conversation.');
+  }
+  options.beforeRequest?.();
+  await page.goto(origin + saved.pathname, { waitUntil: 'domcontentloaded', ...actionOptions });
+  await waitUntil(async () => {
+    if (new URL(page.url()).pathname !== saved.pathname) throw new ProfileNotReadyError('Saved conversation changed.');
+    return hasRequiredPlan() && !(await stopped.isVisible()) && chat.replyComplete(submitted);
+  }, readyTimeoutMs, 'Saved image reply');
+  await guard();
+  if (!hasRequiredPlan()) throw new ProfileNotReadyError('Account can no longer be confirmed.');
+  options.beforeRequest?.();
+  await downloadImage(turns.last(), output, artifacts);
+}
+
 export async function generateImage(profile: Profile, promptFile: string, destination: string, referenceFiles: string[] = []): Promise<string> {
   let state = 'Not sent';
   let hint = 'Choose a readable, nonempty UTF-8 brief file.';
@@ -103,17 +154,17 @@ export async function generateImage(profile: Profile, promptFile: string, destin
       if (!releaseOutput) throw new ImageError('Another image command is using this output path.');
       if (lstatSync(output, { throwIfNoEntry: false })) throw new ImageError(hint);
       hint = 'Check that the dedicated browser profile is closed and available to the current user.';
-      const artifacts = await mkdtemp(resolve(`${process.env.DEV_ROOT}/tmp/chatgpt-image-`));
+      const artifacts = await mkdtemp(join(tempRoot(), 'chatgpt-image-'));
       try {
         const browser = await launchProfile(profile, artifacts);
         try {
           hint = 'Check the signed-in Plus account and the new chat.';
           await runChat(browser.page, {
             prompt: { id: 'image', text: `Generate exactly one image from this brief:\n\n${brief}` },
-            ...(emailPattern.test(profile.name) && { expectedEmail: profile.name }),
-            references,
-            save: turn => downloadImage(turn, output, artifacts),
+            prepare: chat => attachReferences(chat, references),
+            save: (chat, submitted) => saveReply(chat, submitted, output, artifacts),
           }, {
+            ...(emailPattern.test(profile.name) && { expectedEmail: profile.name }),
             ...manualVerification(browser),
             beforeRequest: () => checkAccessCooldown(root),
             onEvent: event => {
@@ -135,7 +186,7 @@ export async function generateImage(profile: Profile, promptFile: string, destin
     }
     return output;
   } catch (error) {
-    // Do not print browser call logs, ledger rows, signed URLs or prompt contents.
+    // Do not print browser call logs, signed URLs or prompt contents.
     const reason = error instanceof ImageError || error instanceof ProfileNotReadyError ||
       error instanceof AccountUsageLimitError || error instanceof AccessStateError ? error.message : hint;
     throw new Error(`${state}: ${reason}${state === 'Sent' || state === 'Submission unconfirmed' ? ' Check chat history before retrying.' : ''}`, { cause: error });

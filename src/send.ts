@@ -3,20 +3,23 @@ import { appendFileSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, BusinessAccountError, LoginRequiredError, runChat } from './chat.ts';
-import { accessCooldownMs, availableForVisit, checkAccessCooldown, deferAccess, manualVerification, nextVisitAt, waitForVisit } from './browser/access.ts';
+import { accessCooldownMs, checkAccessCooldown, deferAccess } from './browser/access.ts';
 import { AccessBlockedError, AccountUsageLimitError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
-import { assertDedicatedDirectory, listProfiles, removeProfile, selectProfiles } from './browser/profiles.ts';
+import { manualVerification } from './browser/notice.ts';
+import { assertDedicatedDirectory, assertIdentity, listProfiles, removeProfile, type Profile } from './browser/profiles.ts';
 import { generateSessions, sessionCount, type Prompt } from './prompts/generate.ts';
-import { accountKey, promptHistoryFor, promptHistoryForAccount, readSendHistory } from './storage/history.ts';
+import { accountKey, readSendHistory, type SendHistory } from './storage/history.ts';
 import { tryAcquirePathLock } from './storage/lock.ts';
 
-const minReadGapMs = 10_000;
-const readJitterMs = 15_000;
-const landingDelayMs = () => randomInt(2_000, 5_001);
-const minClosePauseMs = 3_000;
-const closeJitterMs = 4_000;
 const dayMs = 24 * 60 * 60_000;
+const nextVisitAt = (since: number) => since + randomInt(30_000, 50_001);
+
+async function waitUntil(target: number) {
+  const delay = target - Date.now();
+  if (delay > 0) await setTimeout(delay);
+}
+
 class SkipAccountError extends Error {
   readonly reason: 'duplicate-account' | 'usage-limit';
   constructor(reason: SkipAccountError['reason'], until?: number) {
@@ -25,308 +28,326 @@ class SkipAccountError extends Error {
   }
 }
 
-export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {
-  const startedAt = Date.now();
-  const base = dirname(root);
-  const collection = listProfiles(root);
-  const selectedProfiles = selectProfiles(collection, profileName);
-  if (!selectedProfiles.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
-  const logs = join(base, 'logs');
-  if (!dryRun) {
-    await assertStandardUser();
-    checkAccessCooldown(root);
-  }
-  const history = readSendHistory(logs);
+interface Batch {
+  profile: Profile;
+  details: { profile: string; profileId: string; session: number };
+  release?: () => Promise<void>;
+  account?: { id: string; email: string; sessions: Prompt[][] };
+}
+
+interface Visit {
+  sent: boolean;
+  limit?: { accountId: string | undefined; usageLimitedUntil: string };
+}
+
+type Outcome = 'completed' | 'failed' | 'skipped' | 'continue';
+
+function selectTargets(selected: Profile[], history: SendHistory, explicit: boolean, startedAt: number) {
   // History can defer a visit, never authorize a submission. Only live observations renew the deferral.
   const deferred: { profile: string; profileId: string; reason: string; until?: string }[] = [];
-  const profiles = selectedProfiles.filter(profile => {
+  const profiles = selected.filter(profile => {
     const until = history.usageLimitedUntil.get(profile.id);
     if (until && until > startedAt) {
       deferred.push({ profile: profile.name, profileId: profile.id, reason: 'usage-limit', until: new Date(until).toISOString() });
       return false;
     }
     const latest = history.latestById.get(profile.id);
-    if (profileName !== undefined || !latest || latest.name !== profile.name.toLowerCase() ||
+    if (explicit || !latest || latest.name !== profile.name.toLowerCase() ||
         latest.result === 'eligible' || startedAt - latest.time >= dayMs) return true;
     deferred.push({ profile: profile.name, profileId: profile.id, reason: latest.result });
     return false;
   });
+  return { profiles, deferred };
+}
+
+function preview({ profiles, deferred }: ReturnType<typeof selectTargets>, history: SendHistory, seed: string) {
   const usedCases = new Set<string>();
-  if (dryRun) {
-    console.log(JSON.stringify({
-      seed,
-      profiles: profiles.map(profile => ({
-        name: profile.name,
-        sessions: generateSessions(profile.id, seed, promptHistoryFor(history, profile), usedCases),
-      })),
-      ...(deferred.length && { deferred: deferred.map(({ profile, reason }) => ({ name: profile, reason })) }),
-      accounts: 'unverified',
-      prompts: 'examples; actual prompts depend on verified accounts',
-    }, null, 2));
-    return;
-  }
-  const batches = profiles.map(profile => ({
-    profile,
-    details: { profile: profile.name, profileId: profile.id, session: 1 },
-    accountId: undefined as string | undefined,
-    email: undefined as string | undefined,
-    releaseProfile: undefined as (() => Promise<void>) | undefined,
-    sessions: [] as Prompt[][],
-  }));
+  console.log(JSON.stringify({
+    seed,
+    profiles: profiles.map(profile => ({
+      name: profile.name,
+      sessions: generateSessions(profile.id, seed, history.prompts.get(profile.id), usedCases),
+    })),
+    ...(deferred.length && { deferred: deferred.map(({ profile, reason }) => ({ name: profile, reason })) }),
+    accounts: 'unverified',
+    prompts: 'examples; actual prompts depend on verified accounts',
+  }, null, 2));
+}
+
+async function startRun(root: string, logs: string, seed: string, startedAt: number, explicit: boolean, targets: ReturnType<typeof selectTargets>) {
+  const { profiles, deferred } = targets;
   const { isProfileRunning } = await import('./browser/processes.ts');
   mkdirSync(logs, { recursive: true });
   const logFile = join(logs, `${new Date().toISOString().replaceAll(':', '-')}-${randomUUID()}.jsonl`);
   const log = (event: string, details: Record<string, unknown> = {}) => {
     appendFileSync(logFile, JSON.stringify({ time: new Date().toISOString(), event, ...details }) + '\n', 'utf8');
   };
-  log('started', { command: 'send', seed, profiles: selectedProfiles.length, logFile });
+  log('started', { command: 'send', seed, profiles: profiles.length + deferred.length, logFile });
   for (const entry of deferred) {
     log('profile-deferred', entry);
     console.error(entry.until ? `${entry.profile}: usage limit until ${entry.until}.`
       : `${entry.profile}: not reopened after recent ${entry.reason}.`);
   }
-  const accountLocks = new Map<string, () => Promise<void>>();
-  let completed = 0;
-  let failed = profileName === undefined ? 0 : deferred.length;
-  let stopReason: string | undefined;
-  const checkSharedAccess = () => {
-    try { checkAccessCooldown(root); }
-    catch (error) {
-      stopReason = 'Shared access check failed; stopping all sends.';
-      throw error;
-    }
+  return {
+    root, logs, seed, startedAt, explicit, logFile, log, isProfileRunning,
+    accountLocks: new Map<string, () => Promise<void>>(), usedCases: new Set<string>(),
+    offers: new Map<string, number>(), lastVisitEnd: 0, lastSend: 0, lastCompleted: 0, stopReason: '',
   };
-  const waitForNextVisit = async () => {
-    await waitForVisit(Date.now());
-    checkSharedAccess();
-  };
-  let lastVisitEnd: number | undefined;
-  let lastSend = 0;
-  let lastCompleted = 0;
-  const dropBatch = async (batch: (typeof batches)[number]) => {
-    const index = batches.indexOf(batch);
-    if (index === -1) return;
-    batches.splice(index, 1);
-    // Keep the verified account locked until the run finishes, even after an uncertain submission.
-    await batch.releaseProfile?.();
-  };
-  try {
-    sending: while (batches.length) {
-      for (const batch of [...batches]) {
-        const { profile, details } = batch;
-        let visited = false;
-        let sentInVisit = false;
-        let freshChat = true;
-        let usageLimit: { accountId: string | undefined; usageLimitedUntil: string } | undefined;
-        try {
-          if (!batch.releaseProfile) {
-            const release = await tryAcquirePathLock(profile.path);
-            if (!release) {
-              await dropBatch(batch);
-              if (profileName !== undefined) failed++;
-              log('profile-skipped', { ...details, reason: 'in-use' });
-              console.error(`${profile.name}: skipped because another chatgpt-cli command is using this profile.`);
-              continue;
-            }
-            batch.releaseProfile = release;
-          }
-          assertDedicatedDirectory(profile.path, false);
-          if (!lstatSync(profile.path, { throwIfNoEntry: false })) {
-            await dropBatch(batch);
-            if (profileName !== undefined) {
-              throw new Error('Dedicated profile directory is missing. Run chatgpt-cli login to create a profile.');
-            }
-            log('profile-skipped', { ...details, reason: 'missing' });
-            console.error(`${profile.name}: skipped because the profile directory was removed or renamed.`);
-            continue;
-          }
-          if (!await availableForVisit(profile, lastVisitEnd)) {
-            await dropBatch(batch);
-            failed++;
-            log('profile-skipped', { ...details, reason: 'in-use' });
-            console.error(`${profile.name}: close the dedicated browser before sending.`);
-            continue;
-          }
-          checkSharedAccess();
-          const startSession = () => {
-            log('session-started', details);
-            console.error(`${profile.name}: session ${details.session}/${sessionCount}.`);
-          };
-          visited = true;
-          const browser = await launchProfile(profile);
-          try {
-            const { page } = browser;
-            startSession();
-            const expectedEmail = batch.email ?? (emailPattern.test(profile.name) ? profile.name : undefined);
-            // An offer can obscure the composer. Reserve the same verified account before either interaction.
-            const prepareBatch = async (email: string) => {
-              const id = accountKey(email);
-              if (batch.accountId === id) return;
-              if (batch.accountId) throw new Error('Account changed between visits.');
-              if (accountLocks.has(id)) throw new SkipAccountError('duplicate-account');
+}
 
-              const releaseAccount = await tryAcquirePathLock(join(base, '.send-account', id));
-              if (!releaseAccount) throw new SkipAccountError('duplicate-account');
-              accountLocks.set(id, releaseAccount);
-              let latestHistory;
-              try {
-                latestHistory = readSendHistory(logs, startedAt);
-              } catch (error) {
-                stopReason = 'Cannot read shared send history; stopping all sends.';
-                throw error;
-              }
-              if (latestHistory.overlappingAccounts.has(id)) {
-                accountLocks.delete(id);
-                await releaseAccount();
-                throw new SkipAccountError('duplicate-account');
-              }
-              const limits = latestHistory.usageLimitedUntil;
-              const until = Math.max(limits.get(id) ?? 0, limits.get(profile.id) ?? 0);
-              if (until > Date.now()) throw new SkipAccountError('usage-limit', until);
-              batch.accountId = id;
-              batch.email = email;
-              history.notifiedOffers = latestHistory.notifiedOffers;
-              batch.sessions = generateSessions(id, seed, promptHistoryForAccount(latestHistory, email), usedCases);
-            };
-            await runChat(page, async email => {
-              await prepareBatch(email);
-              return batch.sessions[details.session - 1]!;
-            }, {
-              ...(expectedEmail && { expectedEmail }),
-              ...manualVerification(browser, event => log('challenge', { ...details, ...event })),
-              beforeRequest: checkSharedAccess,
-              beforeSend: async () => {
-                const now = Date.now();
-                const target = Math.max(
-                  freshChat ? now + landingDelayMs() : 0,
-                  lastSend ? nextVisitAt(lastSend) : 0,
-                  lastCompleted ? lastCompleted + minReadGapMs + randomInt(readJitterMs + 1) : 0,
-                );
-                const delay = Math.max(0, target - now);
-                if (delay) await setTimeout(delay);
-              },
-              // Only consecutive visits can share Edge without changing round-robin order.
-              nextSession: async () => {
-                if (batches.length !== 1 || details.session === sessionCount) return;
-                log('session-completed', details);
-                await waitForNextVisit();
-                details.session++;
-                freshChat = true;
-                startSession();
-                return batch.sessions[details.session - 1]!;
-              },
-              onOffer: async (email, text) => {
-                await prepareBatch(email);
-                const accountId = batch.accountId!;
-                const offerId = createHash('sha256').update(accountId).update(text.toLowerCase()).digest('hex');
-                if (Date.now() - (history.notifiedOffers.get(offerId) ?? 0) < dayMs) return;
-                await browser.onOffer(text);
-                history.notifiedOffers.set(offerId, Date.now());
-                log('offer-notified', { ...details, accountId, offerId });
-              },
-              onEvent: (event, prompt, round, personalPlan, reasoning) => {
-                if (event === 'sending') {
-                  sentInVisit = true;
-                  freshChat = false;
-                  lastSend = Date.now();
-                } else if (event === 'completed') {
-                  lastCompleted = Date.now();
-                }
-                log(event, {
-                  ...details,
-                  ...(batch.accountId && { accountId: batch.accountId }),
-                  plan: personalPlan === 'plus' ? 'plus' : 'free',
-                  reasoning,
-                  round,
-                  promptId: prompt.id,
-                  url: page.url(),
-                });
-              },
-            });
-            if (sentInVisit) await setTimeout(minClosePauseMs + randomInt(closeJitterMs + 1));
-          } catch (error) {
-            if (error instanceof AccountUsageLimitError) {
-              usageLimit = {
-                accountId: error.email ? accountKey(error.email) : batch.accountId,
-                usageLimitedUntil: new Date(Date.now() + accessCooldownMs).toISOString(),
-              };
-            } else if (error instanceof AccessBlockedError) {
-              stopReason = 'Access blocked; stopping all sends.';
-              const until = await deferAccess(root, error.retryAt);
-              stopReason = `Access blocked; stopping all sends until ${until}. Check ChatGPT manually.`;
-            }
-            throw error;
-          } finally {
-            await browser.close();
-          }
-          log('session-completed', details);
-          if (details.session === sessionCount) {
-            await dropBatch(batch);
-            log('profile-completed', details);
-            completed++;
-          } else {
-            details.session++;
-          }
-        } catch (caught) {
-          let error: unknown = caught;
-          if (error instanceof SkipAccountError || error instanceof AccountMismatchError) {
-            await dropBatch(batch);
-            if (error instanceof SkipAccountError && profileName !== undefined) failed++;
-            const reason = error instanceof SkipAccountError ? error.reason : 'account-mismatch';
-            log('profile-skipped', { ...details, reason });
-            console.error(`${profile.name}: skipped because of ${error instanceof SkipAccountError ? error.message : reason}.`);
-            continue;
-          }
-          if (error instanceof BusinessAccountError) {
-            await dropBatch(batch);
-            log('profile-skipped', { ...details, ...(error.email && { accountId: accountKey(error.email) }), reason: 'business-workspace' });
-            console.error(`${profile.name}: skipped because a Business workspace is present.`);
-            continue;
-          }
-          if (error instanceof LoginRequiredError) {
-            let deleted = false;
-            try {
-              if (isProfileRunning(profile)) throw new Error('Profile is in use; it was not deleted.');
-              removeProfile(profile);
-              log('profile-deleted', { ...details, reason: 'logged-out' });
-              console.error(`${profile.name}: deleted the signed-out browser profile.`);
-              deleted = true;
-            } catch (deletionError) {
-              error = deletionError;
-            }
-            if (deleted && !sentInVisit) {
-              await dropBatch(batch);
-              if (profileName !== undefined) failed++;
-              continue;
-            }
-            if (deleted) error = new Error('Signed out after submission.');
-          }
-          failed++;
-          log('profile-failed', { ...details, ...usageLimit, error: String(error) });
-          await dropBatch(batch);
-          const reason = stopReason ?? (usageLimit ? `Account paused until ${usageLimit.usageLimitedUntil}.`
-            : sentInVisit ? 'Review the result before sending again.' : 'Skipping this profile.');
-          console.error(`${profile.name}: ${error instanceof Error ? error.message : String(error)} ${reason}`);
-          if (stopReason) {
-            log('batch-stopped', { ...details, reason: stopReason });
-            break sending;
-          }
-        } finally {
-          if (visited) lastVisitEnd = Date.now();
-        }
+type Run = Awaited<ReturnType<typeof startRun>>;
+
+function checkSharedAccess(run: Run) {
+  try { checkAccessCooldown(run.root); }
+  catch (error) {
+    run.stopReason = 'Shared access check failed; stopping all sends.';
+    throw error;
+  }
+}
+
+// Reserve the verified account before either an offer or the first prompt. Keep the lock through the end of the run.
+async function reserveAccount(run: Run, batch: Batch, email: string) {
+  const id = accountKey(email);
+  if (batch.account?.id === id) return batch.account;
+  if (batch.account) throw new Error('Account changed between visits.');
+  const { accountLocks, root, logs, startedAt, seed, usedCases } = run;
+  if (accountLocks.has(id)) throw new SkipAccountError('duplicate-account');
+  const release = await tryAcquirePathLock(join(dirname(root), '.send-account', id));
+  if (!release) throw new SkipAccountError('duplicate-account');
+  accountLocks.set(id, release);
+  let history;
+  try {
+    history = readSendHistory(logs, startedAt);
+  } catch (error) {
+    run.stopReason = 'Cannot read shared send history; stopping all sends.';
+    throw error;
+  }
+  if (history.overlappingAccounts.has(id)) {
+    accountLocks.delete(id);
+    await release();
+    throw new SkipAccountError('duplicate-account');
+  }
+  const limits = history.usageLimitedUntil;
+  const until = Math.max(limits.get(id) ?? 0, limits.get(batch.profile.id) ?? 0);
+  if (until > Date.now()) throw new SkipAccountError('usage-limit', until);
+  const sessions = generateSessions(id, seed, history.prompts.get(id), usedCases);
+  run.offers = history.notifiedOffers;
+  batch.account = { id, email, sessions };
+  return batch.account;
+}
+
+async function runSessions(run: Run, batch: Batch, visit: Visit, browser: Awaited<ReturnType<typeof launchProfile>>, only: boolean) {
+  const { profile, details } = batch;
+  const { log } = run;
+  const { page } = browser;
+  const expectedEmail = batch.account?.email ?? (emailPattern.test(profile.name) ? profile.name : undefined);
+  let freshChat = true;
+  const startSession = () => {
+    log('session-started', details);
+    console.error(`${profile.name}: session ${details.session}/${sessionCount}.`);
+  };
+  startSession();
+  await runChat(page, async email => {
+    const account = await reserveAccount(run, batch, email);
+    return account.sessions[details.session - 1]!;
+  }, {
+    ...(expectedEmail && { expectedEmail }),
+    ...manualVerification(browser, event => log('challenge', { ...details, ...event })),
+    beforeRequest: () => checkSharedAccess(run),
+    beforeSend: () => waitUntil(Math.max(
+      freshChat ? Date.now() + randomInt(2_000, 5_001) : 0,
+      nextVisitAt(run.lastSend),
+      run.lastCompleted + randomInt(10_000, 25_001),
+    )),
+    // Only consecutive visits can share Edge without changing round-robin order.
+    nextSession: async () => {
+      if (!only || !batch.account || details.session === sessionCount) return;
+      log('session-completed', details);
+      await waitUntil(nextVisitAt(Date.now()));
+      checkSharedAccess(run);
+      details.session++;
+      freshChat = true;
+      startSession();
+      return batch.account.sessions[details.session - 1];
+    },
+    onOffer: async (email, text) => {
+      const { id: accountId } = await reserveAccount(run, batch, email);
+      const { offers } = run;
+      const offerId = createHash('sha256').update(accountId).update(text.toLowerCase()).digest('hex');
+      if (Date.now() - (offers.get(offerId) ?? 0) < dayMs) return;
+      await browser.onOffer(text);
+      offers.set(offerId, Date.now());
+      log('offer-notified', { ...details, accountId, offerId });
+    },
+    onEvent: (event, prompt, round, personalPlan, reasoning) => {
+      if (!batch.account) throw new Error('Cannot send before reserving the account.');
+      if (event === 'sending') {
+        visit.sent = true;
+        freshChat = false;
+        run.lastSend = Date.now();
+      } else if (event === 'completed') {
+        run.lastCompleted = Date.now();
+      }
+      log(event, {
+        ...details, accountId: batch.account.id, plan: personalPlan === 'plus' ? 'plus' : 'free',
+        reasoning, round, promptId: prompt.id, url: page.url(),
+      });
+    },
+  });
+  if (visit.sent) await setTimeout(randomInt(3_000, 7_001));
+}
+
+async function visitProfile(run: Run, batch: Batch, visit: Visit, only: boolean) {
+  const browser = await launchProfile(batch.profile);
+  try {
+    await runSessions(run, batch, visit, browser, only);
+  } catch (error) {
+    // Record limits before closing: a failed close must not mask an access restriction.
+    if (error instanceof AccountUsageLimitError) {
+      visit.limit = {
+        accountId: error.email ? accountKey(error.email) : batch.account?.id,
+        usageLimitedUntil: new Date(Date.now() + accessCooldownMs).toISOString(),
+      };
+    } else if (error instanceof AccessBlockedError) {
+      run.stopReason = 'Access blocked; stopping all sends.';
+      const until = await deferAccess(run.root, error.retryAt);
+      run.stopReason = `Access blocked; stopping all sends until ${until}. Check ChatGPT manually.`;
+    }
+    throw error;
+  } finally {
+    await browser.close();
+  }
+}
+
+function classifyFailure(run: Run, batch: Batch, visit: Visit, error: unknown): Outcome {
+  const { profile, details } = batch;
+  const { log, explicit, stopReason } = run;
+  if (error instanceof SkipAccountError || error instanceof AccountMismatchError) {
+    const reason = error instanceof SkipAccountError ? error.reason : 'account-mismatch';
+    log('profile-skipped', { ...details, reason });
+    console.error(`${profile.name}: skipped because of ${error instanceof SkipAccountError ? error.message : reason}.`);
+    return explicit && error instanceof SkipAccountError ? 'failed' : 'skipped';
+  }
+  if (error instanceof BusinessAccountError) {
+    log('profile-skipped', { ...details, ...(error.email && { accountId: accountKey(error.email) }), reason: 'business-workspace' });
+    console.error(`${profile.name}: skipped because a Business workspace is present.`);
+    return 'skipped';
+  }
+  if (error instanceof LoginRequiredError) {
+    try {
+      if (run.isProfileRunning(profile)) throw new Error('Profile is in use; it was not deleted.');
+      removeProfile(profile);
+      log('profile-deleted', { ...details, reason: 'logged-out' });
+      console.error(`${profile.name}: deleted the signed-out browser profile.`);
+      if (!visit.sent) return explicit ? 'failed' : 'skipped';
+      error = new Error('Signed out after submission.');
+    } catch (deletionError) {
+      error = deletionError;
+    }
+  }
+  log('profile-failed', { ...details, ...visit.limit, error: String(error) });
+  const reason = stopReason || (visit.limit ? `Account paused until ${visit.limit.usageLimitedUntil}.`
+    : visit.sent ? 'Review the result before sending again.' : 'Skipping this profile.');
+  console.error(`${profile.name}: ${error instanceof Error ? error.message : String(error)} ${reason}`);
+  if (stopReason) log('batch-stopped', { ...details, reason: stopReason });
+  return 'failed';
+}
+
+async function nextVisit(run: Run, batch: Batch, only: boolean): Promise<Outcome> {
+  const { profile, details } = batch;
+  const { log, explicit, isProfileRunning } = run;
+  const visit: Visit = { sent: false };
+  try {
+    if (!batch.release) {
+      const release = await tryAcquirePathLock(profile.path);
+      if (!release) {
+        log('profile-skipped', { ...details, reason: 'in-use' });
+        console.error(`${profile.name}: skipped because another chatgpt-cli command is using this profile.`);
+        return explicit ? 'failed' : 'skipped';
+      }
+      batch.release = release;
+    }
+    assertDedicatedDirectory(profile.path, false);
+    if (!lstatSync(profile.path, { throwIfNoEntry: false })) {
+      if (explicit) throw new Error('Dedicated profile directory is missing. Run chatgpt-cli login to create a profile.');
+      log('profile-skipped', { ...details, reason: 'missing' });
+      console.error(`${profile.name}: skipped because the profile directory was removed or renamed.`);
+      return 'skipped';
+    }
+    // Edge can be opened outside the CLI while the profile lock is held.
+    assertIdentity(profile);
+    let busy = isProfileRunning(profile);
+    if (!busy && run.lastVisitEnd) {
+      await waitUntil(nextVisitAt(run.lastVisitEnd));
+      assertIdentity(profile);
+      busy = isProfileRunning(profile);
+    }
+    if (busy) {
+      log('profile-skipped', { ...details, reason: 'in-use' });
+      console.error(`${profile.name}: close the dedicated browser before sending.`);
+      return 'failed';
+    }
+    checkSharedAccess(run);
+    try {
+      await visitProfile(run, batch, visit, only);
+    } finally {
+      run.lastVisitEnd = Date.now();
+    }
+    log('session-completed', details);
+    if (details.session === sessionCount) {
+      log('profile-completed', details);
+      return 'completed';
+    }
+    details.session++;
+    return 'continue';
+  } catch (error) {
+    return classifyFailure(run, batch, visit, error);
+  }
+}
+
+export async function send(root: string, profileName?: string, seed: string = randomUUID(), dryRun = false): Promise<void> {
+  const startedAt = Date.now();
+  const selected = listProfiles(root, profileName);
+  if (!selected.length) throw new Error('No dedicated profiles. Run chatgpt-cli login to create one.');
+  const logs = join(dirname(root), 'logs');
+  if (!dryRun) {
+    await assertStandardUser();
+    checkAccessCooldown(root);
+  }
+  const history = readSendHistory(logs);
+  const explicit = profileName !== undefined;
+  const targets = selectTargets(selected, history, explicit, startedAt);
+  if (dryRun) return preview(targets, history, seed);
+
+  const run = await startRun(root, logs, seed, startedAt, explicit, targets);
+  const pending = new Set<Batch>(targets.profiles.map(profile => ({
+    profile, details: { profile: profile.name, profileId: profile.id, session: 1 },
+  })));
+  let completed = 0;
+  let failed = explicit ? targets.deferred.length : 0;
+  try {
+    while (pending.size && !run.stopReason) {
+      for (const batch of pending) {
+        const outcome = await nextVisit(run, batch, pending.size === 1);
+        if (outcome === 'continue') continue;
+        await batch.release?.();
+        pending.delete(batch);
+        if (outcome === 'completed') completed++;
+        if (outcome === 'failed') failed++;
+        if (run.stopReason) break;
       }
     }
-    const remaining = batches.length;
-    const skipped = selectedProfiles.length - completed - failed - remaining;
-    log('finished', { success: !failed, completed, failed, skipped, remaining });
+    const remaining = pending.size;
+    const skipped = selected.length - completed - failed - remaining;
+    run.log('finished', { success: !failed, completed, failed, skipped, remaining });
     if (failed) process.exitCode = 1;
     const summary = `${completed} completed, ${failed} failed, ${skipped} skipped, ${remaining} remaining.`;
-    const status = stopReason ? 'stopped' : failed ? 'finished with errors' : 'complete';
-    console.log(`Send ${status}. ${summary} Log: ${logFile}`);
+    const status = run.stopReason ? 'stopped' : failed ? 'finished with errors' : 'complete';
+    console.log(`Send ${status}. ${summary} Log: ${run.logFile}`);
   } finally {
     await Promise.allSettled([
-      ...batches.map(batch => batch.releaseProfile?.()),
-      ...[...accountLocks.values()].map(release => release()),
+      ...[...pending].map(batch => batch.release?.()),
+      ...[...run.accountLocks.values()].map(release => release()),
     ]);
   }
 }

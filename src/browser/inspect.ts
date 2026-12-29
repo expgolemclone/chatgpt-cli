@@ -1,10 +1,11 @@
 import { dirname } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { Page } from 'playwright';
-import { AccessStateError, checkAccessCooldown, claimAccess, deferAccess, manualVerification } from './access.ts';
+import { AccessStateError, checkAccessCooldown, deferAccess } from './access.ts';
 import { AccountUsageLimitError, accessBlock, assertAccess, emailPattern, isAllowedOrigin, isLoginSurface, observeAccount,
   type AccessOptions, type Account } from './account.ts';
 import { launchProfile } from './chromium.ts';
+import { manualVerification } from './notice.ts';
 import { assertIdentity, type Profile } from './profiles.ts';
 
 export interface Inspection {
@@ -83,9 +84,10 @@ export async function inspectPage(page: Page, account: Account, origin: string,
 }
 
 /** Observe one profile without submitting messages or issuing private API requests. */
-export async function observeProfile(profile: Profile, options: AccessOptions & { url?: string; readyTimeoutMs?: number } = {},
-  expectedEmail?: string): Promise<Inspection> {
+export async function inspectProfile(profile: Profile): Promise<Inspection> {
   const root = dirname(profile.path);
+  checkAccessCooldown(root);
+  const expectedEmail = emailPattern.test(profile.name) ? profile.name : undefined;
   let stage = 'browser_launch';
   let browser: Awaited<ReturnType<typeof launchProfile>> | undefined;
   let observation: ReturnType<typeof observeAccount> | undefined;
@@ -94,10 +96,9 @@ export async function observeProfile(profile: Profile, options: AccessOptions & 
     browser = await launchProfile(profile);
     const { page } = browser;
     page.setDefaultTimeout(5000);
-    const url = options.url ?? 'https://chatgpt.com/#settings/Account';
+    const url = 'https://chatgpt.com/#settings/Account';
     const origin = new URL(url).origin;
-    const { onChallenge, ...settings } = options;
-    const access = { ...manualVerification(browser, onChallenge), ...settings };
+    const access = manualVerification(browser);
     observation = observeAccount(page, origin, access.onChallenge);
     stage = 'profile';
     checkAccessCooldown(root);
@@ -119,18 +120,6 @@ export async function observeProfile(profile: Profile, options: AccessOptions & 
     observation?.dispose();
     await browser?.close();
   }
-}
-
-export async function inspectProfile(profile: Profile, options: AccessOptions & { url?: string; readyTimeoutMs?: number } = {}): Promise<Inspection> {
-  checkAccessCooldown(dirname(profile.path));
-  try {
-    assertIdentity(profile);
-    claimAccess(profile.path);
-  } catch (error) {
-    const reason = error instanceof AccessStateError ? error.message : error instanceof Error ? error.name : 'Error';
-    return result('unknown', `browser_launch:${reason}`);
-  }
-  return observeProfile(profile, options, emailPattern.test(profile.name) ? profile.name : undefined);
 }
 
 export const profileInUse = result('unknown', 'profile_in_use');

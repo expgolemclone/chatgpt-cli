@@ -5,16 +5,16 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { generateSessions } from '../src/prompts/generate.ts';
+import { tempRoot } from '../src/storage/files.ts';
 import { accountKey } from '../src/storage/history.ts';
 import { createNamedProfile } from './fixtures/profiles.ts';
 import { acquirePathLock } from '../src/storage/lock.ts';
 
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 const sendUrl = new URL('../src/send.ts', import.meta.url).href;
-const accessUrl = new URL('../src/browser/access.ts', import.meta.url).href;
 
 function fixture() {
-  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-send-`);
+  const directory = mkdtempSync(join(tempRoot(), 'chatgpt-send-'));
   const localAppData = join(directory, 'localappdata');
   const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
@@ -66,7 +66,7 @@ function fixture() {
       const plan = plans[page.name] || '無料';
       if (process.env.FIXTURE_OFFER) await options.onOffer(email, process.env.FIXTURE_OFFER);
       const reasoning = plan === 'plus' ? 'instant' : undefined;
-      let prompts = await selectPrompts(email, plan);
+      let prompts = await selectPrompts(email);
       const timeout = process.env.FIXTURE_TIMEOUT === page.name && ++timeoutVisits === 2;
       if (process.env.FIXTURE_HOLD_FILE) {
         const { existsSync, writeFileSync } = await import('node:fs');
@@ -105,7 +105,7 @@ function fixture() {
         }
         if (specifier === './browser/processes.ts' || specifier === './processes.ts') return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:chat', shortCircuit: true };
-        if (specifier === 'node:timers/promises' && ${JSON.stringify([sendUrl, accessUrl])}.includes(context.parentURL)) {
+        if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(sendUrl)}) {
           return { url: 'fixture:pacing', shortCircuit: true };
         }
         return next(specifier, context);

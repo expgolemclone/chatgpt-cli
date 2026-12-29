@@ -8,7 +8,8 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { launchProfile, parseEndpoint } from '../src/browser/chromium.ts';
-import { showOfferNotice } from '../src/browser/offer.ts';
+import { tempRoot } from '../src/storage/files.ts';
+import { showOfferNotice } from '../src/browser/notice.ts';
 import { createProfile } from '../src/browser/profiles.ts';
 
 test('CDP endpoint metadata accepts only a loopback browser path and valid port', () => {
@@ -22,7 +23,7 @@ test('CDP endpoint metadata accepts only a loopback browser path and valid port'
 });
 
 test('changed identities and linked CDP metadata cannot launch or redirect inspection', async () => {
-  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-edge-boundary-`);
+  const temporary = mkdtempSync(join(tempRoot(), 'gpt-edge-boundary-'));
   try {
     const profile = createProfile(join(temporary, 'profiles'));
     const identity = join(profile.path, '.chatgpt-cli-id');
@@ -43,14 +44,15 @@ test('changed identities and linked CDP metadata cannot launch or redirect inspe
 });
 
 test('verification prompts once per interactive challenge and ends the notice on recovery or close', async t => {
-  const directory = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-verification-`);
+  const directory = mkdtempSync(join(tempRoot(), 'chatgpt-verification-'));
   const notices: string[] = [];
   try {
     const browser = await launchProfile(createProfile(directory));
     try {
       const verifyBy = new Date(2026, 11, 19, 8, 5, 42);
-      t.mock.method(childProcess, 'execFile', (_file: string, args: string[]) => {
-        assert.match(args.at(-1)!, /08:05:42/);
+      t.mock.method(childProcess, 'execFile', (_file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+        assert.equal(options.env.CHATGPT_CLI_DEADLINE, '08:05:42');
+        assert.ok(!args.join(' ').includes('08:05:42'));
         notices.push('show');
         return { stdin: { end: () => notices.push('dismiss') } };
       });
@@ -105,7 +107,7 @@ test('an offer only restores Edge on review and minimizes it before resuming', a
 
 for (const exits of [true, false]) {
   test(`owned Edge process cleanup tolerates taskkill errors only after exit: exits=${exits}`, async t => {
-    const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/gpt-browser-cleanup-`);
+    const temporary = mkdtempSync(join(tempRoot(), 'gpt-browser-cleanup-'));
     const profile = createProfile(join(temporary, 'profiles'));
     const child = new ChildProcess();
     Object.defineProperty(child, 'pid', { value: 32123 });

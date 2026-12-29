@@ -207,7 +207,7 @@ if (report.rows.some(r=>differences.get(r).length)) $('notes').append(el('p','�
 if (report.unmatched.length) {
   const list=el('div');
   for(const n of report.unmatched) list.append(el('p',n));
-  $('notes').append(block('台帳・履歴などの今回未照合候補 · '+report.unmatched.length+' 件',list));
+  $('notes').append(block('プロファイルと履歴の未照合候補 · '+report.unmatched.length+' 件',list));
 }
 $('profiles').querySelector('summary').textContent = 'プロファイル別の巡回結果 · '+report.profiles.length+' 件';
 for(const p of report.profiles) {

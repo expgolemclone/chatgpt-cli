@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { claimAccess } from '../src/browser/access.ts';
+import { deferAccess } from '../src/browser/access.ts';
+import { tempRoot } from '../src/storage/files.ts';
 import { assertDedicatedDirectory, createProfile, listProfiles } from '../src/browser/profiles.ts';
 import { acquirePathLock } from '../src/storage/lock.ts';
 import { generateSessions, type Prompt } from '../src/prompts/generate.ts';
@@ -13,7 +14,7 @@ import { createNamedProfile } from './fixtures/profiles.ts';
 const cli = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 
 test('the standalone CLI discovers dedicated Edge profiles and validates each command before side effects', async t => {
-  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-cli-test-`);
+  const temporary = mkdtempSync(join(tempRoot(), 'chatgpt-cli-test-'));
   const localAppData = join(temporary, 'localappdata');
   const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const logs = join(localAppData, 'chatgpt-cli', 'logs');
@@ -86,7 +87,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
     await t.test('usage keeps busy profiles visible and reuses an in-progress report without launching Edge', async () => {
       const file = join(localAppData, 'chatgpt-cli', 'usage.html');
       const collect = () => spawnSync(process.execPath, [cli, 'usage', '--no-open'], {
-        encoding: 'utf8', timeout: 10_000, env: { ...env, REPOMAP_ROOT: '' },
+        encoding: 'utf8', timeout: 10_000, env,
       });
       const releases = await Promise.all(profiles.map(p => acquirePathLock(p.path)));
       try {
@@ -105,10 +106,10 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
       } finally { await Promise.all(releases.map(release => release())); }
     });
 
-    await t.test('a shared cooldown preserves the last report and stops usage before touching Edge', () => {
+    await t.test('a shared cooldown preserves the last report and stops usage before touching Edge', async () => {
       const file = join(localAppData, 'chatgpt-cli', 'usage.html');
       const before = readFileSync(file, 'utf8');
-      claimAccess(root);
+      await deferAccess(root);
       const blocked = run('usage', '--no-open');
       assert.equal(blocked.status, 1);
       assert.match(blocked.stderr, /access_cooldown_until_/);
@@ -144,7 +145,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
 });
 
 test('dedicated directories reject normal browser data, files, and links', () => {
-  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-dedicated-dir-`);
+  const temporary = mkdtempSync(join(tempRoot(), 'chatgpt-dedicated-dir-'));
   try {
     const local = process.env.LOCALAPPDATA!;
     const normalEdge = join(local, 'Microsoft', 'Edge', 'User Data');
@@ -165,7 +166,7 @@ test('dedicated directories reject normal browser data, files, and links', () =>
 });
 
 function parallelCli() {
-  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-cli-parallel-`);
+  const temporary = mkdtempSync(join(tempRoot(), 'chatgpt-cli-parallel-'));
   const localAppData = join(temporary, 'localappdata');
   const root = join(localAppData, 'chatgpt-cli', 'edge-profiles');
   const trace = join(temporary, 'trace.jsonl');

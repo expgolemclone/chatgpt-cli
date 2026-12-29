@@ -1,4 +1,18 @@
+param([ValidateSet('Verification', 'Offer')][string]$Kind)
 $ErrorActionPreference = 'Stop'
+if ($Kind -eq 'Verification') {
+  Add-Type -AssemblyName System.Windows.Forms
+  $icon = [Windows.Forms.NotifyIcon]::new()
+  try {
+    $icon.Icon = [Drawing.SystemIcons]::Information
+    $icon.Text = "chatgpt-cli: 専用 Edge で本人確認 $env:CHATGPT_CLI_DEADLINE まで"
+    $icon.Visible = $true
+    $icon.ShowBalloonTip(15000, 'chatgpt-cli', "$env:CHATGPT_CLI_DEADLINE までに専用 Edge を開いて Cloudflare の本人確認をしてください. 確認後に処理を再開します.", 'Info')
+    [void][Console]::ReadLine()
+  } finally { $icon.Dispose() }
+  return
+}
+
 Add-Type -AssemblyName PresentationFramework
 $window = [Windows.Markup.XamlReader]::Parse(@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"

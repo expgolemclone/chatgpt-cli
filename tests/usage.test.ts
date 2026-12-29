@@ -1,19 +1,18 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import type { Page } from 'playwright';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkAccessCooldown } from '../src/browser/access.ts';
 import { launchProfile } from '../src/browser/chromium.ts';
 import { createProfile } from '../src/browser/profiles.ts';
-import { readRegularFile, replaceRegularFile } from '../src/storage/files.ts';
+import { readRegularFile, replaceRegularFile, tempRoot } from '../src/storage/files.ts';
 import { accountKey } from '../src/storage/history.ts';
 import { readAdminUsage } from '../src/usage/admin.ts';
 import { Capture, observeUsage, source, workspaces } from '../src/usage/capture.ts';
 import { collectSession } from '../src/usage/collect.ts';
 import { html, previous, tracker, type Report } from '../src/usage/report.ts';
-import { readLedger } from '../src/usage/ledger.ts';
 
 const fixtureUser = { id: 'A', email: 'a@example.test', name: '</script><script>throw 1</script>' };
 const personal = { account: { structure: 'personal', account_id: 'home', plan_type: 'free', is_deactivated: false } };
@@ -77,14 +76,15 @@ test('admin throttling is isolated from ChatGPT and stops new admin visits until
   };
   const owner = { ...workspaces(mixed)[1]!, role: 'account-owner' };
   let visits = 0;
+  const read = (space = owner) => readAdminUsage(f.temporary, browser, space, () => {}, new AbortController().signal);
   try {
-    assert.equal(await readAdminUsage(f.temporary, browser, { ...owner, role: 'standard-user' }, () => {}), undefined);
+    assert.equal(await read({ ...owner, role: 'standard-user' }), undefined);
     const started = Date.now();
-    const denied = await readAdminUsage(f.temporary, browser, owner, () => {});
+    const denied = await read();
     assert.match(String(denied?.status), /429/);
     assert.doesNotThrow(() => checkAccessCooldown(f.root));
     assert.throws(() => checkAccessCooldown(join(f.temporary, 'admin-access'), started + 7_000_000), /cooldown/);
-    await readAdminUsage(f.temporary, browser, owner, () => {});
+    await read();
     assert.equal(visits, 1);
   } finally { f.dispose(); }
 });
@@ -95,7 +95,7 @@ test('the switcher visits both logins, separates a shared team and restores each
   const report: Report = { started: 1, updated: 2, finished: false, notices: [], rows: [],
     profiles: [{ name: 'test', state: 'running', notes: [] }], unmatched: [] };
   try {
-    const browser = await launchProfile(f.profiles[0]!);
+    const browser = await launchProfile(f.profile);
     try {
       await browser.page.context().route('**/*', route => {
         const req = route.request();
@@ -180,7 +180,7 @@ test('the switcher visits both logins, separates a shared team and restores each
 test('remaining tokens use the tighter current allowance per member, independent of filters and credits', async () => {
   const f = fixture();
   try {
-    const browser = await launchProfile(f.profiles[0]!);
+    const browser = await launchProfile(f.profile);
     try {
       const { page } = browser;
       const time = Date.UTC(2026, 0, 30);
@@ -245,12 +245,26 @@ test('a delayed response cannot cross navigation to another login on the same wo
   const frame = {};
   const page = Object.assign(events, { mainFrame: () => frame }) as unknown as Page;
   const observation = observeUsage(page, 'https://chatgpt.com');
-  const request = { isNavigationRequest: () => false, url: () => 'https://chatgpt.com/backend-api/wham/usage',
-    headers: () => ({ 'chatgpt-account-id': 'org' }) };
+  const get = (key: string) => ({
+    isNavigationRequest: () => false, url: () => 'https://chatgpt.com/backend-api/' + key,
+    headers: () => ({ 'chatgpt-account-id': 'org' }),
+  });
+  const respond = (request: ReturnType<typeof get>, json: () => Promise<object>) => {
+    events.emit('request', request);
+    events.emit('response', { request: () => request, url: request.url, status: () => 200, ok: () => true, headers: () => ({}), json });
+  };
+  let reads = 0;
+  respond(get('me'), async () => { reads++; return fixtureUser; });
+  respond(get('accounts/check/v4'), async () => { reads++; return mixed; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
+  assert.equal(observation.account.identity?.email, fixtureUser.email);
+  assert.equal(observation.current.user?.id, fixtureUser.id);
+  assert.equal(observation.account.plan?.sending, 'business');
+  assert.equal(observation.current.spaces.length, 2);
   let resolve!: (value: object) => void;
   const promise = new Promise<object>(done => { resolve = done; });
-  events.emit('request', request);
-  events.emit('response', { request: () => request, ok: () => true, json: () => promise });
+  respond(get('wham/usage'), () => promise);
   const first = observation.current;
   events.emit('request', { isNavigationRequest: () => true, frame: () => frame, url: () => 'https://chatgpt.com/' });
   const current = observation.current;
@@ -305,51 +319,24 @@ test('usage handles shared workspaces per login, coalesces duplicate profiles, a
   assert.throws(() => previous('<html>private report</html>'), /Refusing/);
 });
 
-const fixtureCsv = 'kind,value,state\nemail,a@example.test,無料\nemail,other@example.test,不明\ncard,1234,使用済み\nphone,0123456789,使用中\n';
-
 function fixture() {
-  const temporary = mkdtempSync(`${process.env.DEV_ROOT}/tmp/chatgpt-usage-test-`);
+  const temporary = mkdtempSync(join(tempRoot(), 'chatgpt-usage-test-'));
   const root = join(temporary, 'profiles');
-  const ledger = join(temporary, 'private-data', 'ledger.csv');
-  mkdirSync(join(temporary, 'private-data'));
-  writeFileSync(ledger, fixtureCsv);
-  const profiles = [createProfile(root), createProfile(root)];
-  for (const profile of profiles) writeFileSync(join(profile.path, 'cookies.txt'), 'existing browser data');
-  return { temporary, root, ledger, profiles, dispose: () => rmSync(temporary, { recursive: true, force: true }) };
+  const profile = createProfile(root);
+  return { temporary, root, profile, dispose: () => rmSync(temporary, { recursive: true, force: true }) };
 }
-
-test('standard CSV parsing preserves unrelated quoted and multiline fields and validates the email inventory', () => {
-  const f = fixture();
-  try {
-    writeFileSync(f.ledger, '\uFEFFkind,value,state\r\nemail,a@example.test,不明\r\ncard,"12,34","line one\nline two"\r\n');
-    assert.deepEqual(readLedger(f.ledger).rows, [
-      { kind: 'email', value: 'a@example.test', state: '不明' },
-      { kind: 'card', value: '12,34', state: 'line one\nline two' },
-    ]);
-    for (const contents of [
-      '', 'email,state\na@example.test,plus\n', fixtureCsv + 'email,A@example.test,plus\n',
-      'kind,value,state\nemail,invalid,plus\n', 'kind,value,state\nemail,a@example.test,pro\n',
-      'kind,value,state\ncard,,不明\n', 'kind,value,state\ncard,1234\n',
-      'kind,value,state\ncard,"unfinished,不明\n',
-    ]) {
-      writeFileSync(f.ledger, contents);
-      assert.throws(() => readLedger(f.ledger));
-    }
-    const missing = join(f.temporary, 'missing.csv');
-    assert.throws(() => readLedger(missing), /existing ledger/);
-    const link = join(f.temporary, 'linked');
-    symlinkSync(join(f.temporary, 'private-data'), link, 'junction');
-    assert.throws(() => readLedger(join(link, 'ledger.csv')), /unlinked/);
-  } finally { f.dispose(); }
-});
 
 test('atomic file replacement rejects concurrent edits instead of clobbering them', () => {
   const f = fixture();
   try {
-    const before = readRegularFile(f.ledger);
-    writeFileSync(f.ledger, fixtureCsv + 'card,5678,未使用\n');
-    assert.throws(() => replaceRegularFile(f.ledger, 'must not be written', before), /changed during/);
-    assert.equal(readFileSync(f.ledger, 'utf8'), fixtureCsv + 'card,5678,未使用\n');
+    const path = join(f.temporary, 'usage.html');
+    const before = readRegularFile(path);
+    writeFileSync(path, 'other report');
+    assert.throws(() => replaceRegularFile(path, 'lost update', before), /changed during/);
+    assert.equal(readFileSync(path, 'utf8'), 'other report');
+    replaceRegularFile(path, 'updated', 'other report');
+    assert.throws(() => replaceRegularFile(path, 'lost update', 'other report'), /changed during/);
+    assert.equal(readFileSync(path, 'utf8'), 'updated');
   } finally { f.dispose(); }
 });
 

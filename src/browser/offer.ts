@@ -1,7 +1,3 @@
-import { execFile } from 'node:child_process';
-import { once } from 'node:events';
-import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import type { Page } from 'playwright';
 
 const surfaces = [
@@ -47,31 +43,4 @@ export async function visibleOffer(page: Page, seen: string[] = []): Promise<{ t
     }
     return banner;
   }, seen);
-}
-
-// The window is non-activating. Restore only this Edge session, and only on the user's request.
-export async function showOfferNotice(page: Page, profile: string, text: string,
-  setWindow: (state: 'normal' | 'minimized') => Promise<void>): Promise<void> {
-  const notice = execFile('mise.exe', ['exec', '--', 'pwsh', '-NoProfile', '-NonInteractive', '-STA',
-    '-File', fileURLToPath(new URL('./offer.ps1', import.meta.url))], {
-    windowsHide: true, env: { ...process.env, CHATGPT_CLI_PROFILE: profile, CHATGPT_CLI_OFFER: text },
-  });
-  const dismiss = () => notice.stdin?.end();
-  page.once('close', dismiss);
-  let reviewing = false;
-  const review = async () => {
-    for await (const command of createInterface({ input: notice.stdout! })) {
-      if (command !== 'review' || reviewing) continue;
-      await setWindow('normal');
-      reviewing = true;
-    }
-  };
-  try {
-    const [[code]] = await Promise.all([once(notice, 'close'), review()]);
-    if (code !== 0) throw new Error('Could not display the ChatGPT offer window.');
-  } finally {
-    page.off('close', dismiss);
-    dismiss();
-    if (reviewing && !page.isClosed()) await setWindow('minimized');
-  }
 }

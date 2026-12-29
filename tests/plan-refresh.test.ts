@@ -136,16 +136,34 @@ test('verified identity selects prompts before filling, and a duplicate can stop
     setTimeout(() => selected.respond(pending, 200, body('plus')), 10);
   };
   const sent: string[] = [];
-  await runChat(selected.page, async (email, plan) => {
+  await runChat(selected.page, async email => {
     assert.equal(email, 'fixture@example.test');
-    assert.equal(plan, 'plus');
     assert.equal(selected.state.text, '');
     return [prompt, { id: 'selected', text: 'account-specific message' }];
-  }, { ...options, onEvent: (event, current, round) => {
+  }, { ...options, onEvent: (event, current, round, plan) => {
+    assert.equal(plan, 'plus');
     if (event === 'sending') sent.push(`${round}:${current.id}:${selected.state.text}`);
   } });
   assert.equal(selected.state.sent, 2);
   assert.deepEqual(sent, ['1:fixture:fixture message', '2:selected:account-specific message']);
+});
+
+test('an image turn requires Plus before attaching and rechecks attachments before the only click', async () => {
+  for (const plan of ['free', 'plus']) {
+    const f = fixture();
+    let prepared = false;
+    await assert.rejects(runChat(f.page, {
+      prompt,
+      async prepare() {
+        prepared = true;
+        return async () => false;
+      },
+      async save() { assert.fail('Unexpected save'); },
+    }, { ...options, beforeSend: async () => f.respond(f.start(accountPath), 200, body(plan)) }),
+    plan === 'free' ? /Personal Plus/ : /attachments changed/);
+    assert.equal(prepared, plan === 'plus');
+    assert.equal(f.state.sent, 0);
+  }
 });
 
 test('an in-flight native plan refresh resolves before a single submission for both Free and Plus', async () => {

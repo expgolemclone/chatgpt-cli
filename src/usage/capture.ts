@@ -1,5 +1,5 @@
 import type { Page, Request, Response } from 'playwright';
-import { emailPattern } from '../browser/account.ts';
+import { observeAccount, parseIdentity, type AccessOptions } from '../browser/account.ts';
 
 export type Fields = Record<string, unknown>;
 export interface User { id: string; name: string; email: string }
@@ -113,9 +113,8 @@ export class Capture {
         this.codex = [];
       }
       delete this.user;
-      if (str(data.id) && emailPattern.test(str(data.email))) {
-        this.user = { id: str(data.id), name: str(data.name), email: str(data.email) };
-      }
+      const { email } = parseIdentity(data);
+      if (str(data.id) && email) this.user = { id: str(data.id), name: str(data.name), email };
       return;
     }
     if (key.startsWith('accounts/check/')) {
@@ -192,13 +191,12 @@ export class Capture {
 }
 
 /** Bind responses at request time so that late bodies cannot leak across a switch, even to the same workspace. */
-export function observeUsage(page: Page, origin: string) {
+export function observeUsage(page: Page, origin: string, onChallenge?: AccessOptions['onChallenge']) {
   let current = new Capture();
   let sequence = 0;
   const pending = new WeakMap<Request, { capture: Capture; key: string; workspace: string; seq: number }>();
-  const request = (req: Request) => {
+  const request = (req: Request, url: URL) => {
     if (req.isNavigationRequest() && req.frame() === page.mainFrame()) current = new Capture();
-    const url = new URL(req.url());
     if (url.origin !== origin) return;
     const key = source(url);
     if (!key) return;
@@ -214,7 +212,7 @@ export function observeUsage(page: Page, origin: string) {
     item.capture.pending--;
     if (req.failure()?.errorText !== 'net::ERR_ABORTED') item.capture.failed(item.key, item.workspace, 0, item.seq);
   };
-  const response = async (res: Response) => {
+  const response = async (res: Response, json: () => Promise<unknown>) => {
     const req = res.request();
     const item = pending.get(req);
     if (!item) return;
@@ -222,7 +220,7 @@ export function observeUsage(page: Page, origin: string) {
     const { capture, key, workspace, seq } = item;
     try {
       if (current !== capture) return;
-      if (res.ok()) capture.accept(key, workspace, await res.json(), seq);
+      if (res.ok()) capture.accept(key, workspace, await json(), seq);
       else capture.failed(key, workspace, res.status(), seq);
     } catch {
       capture.failed(key, workspace, 0, seq);
@@ -230,15 +228,6 @@ export function observeUsage(page: Page, origin: string) {
       capture.pending--;
     }
   };
-  page.on('request', request);
-  page.on('requestfailed', failed);
-  page.on('response', response);
-  return {
-    get current() { return current; },
-    dispose() {
-      page.off('request', request);
-      page.off('requestfailed', failed);
-      page.off('response', response);
-    },
-  };
+  const { account, dispose } = observeAccount(page, origin, onChallenge, { source, request, failed, response });
+  return { account, dispose, get current() { return current; } };
 }
