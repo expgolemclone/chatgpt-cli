@@ -47,10 +47,10 @@ function fixture() {
   `;
   const chat = `
     import * as access from ${JSON.stringify(new URL('../src/browser/account.ts', import.meta.url).href)};
+    import { AccountMismatchError, BusinessAccountError, CanceledWorkspaceError, LoginRequiredError }
+      from ${JSON.stringify(new URL('../src/chat.ts', import.meta.url).href)};
+    export { AccountMismatchError, BusinessAccountError };
     let timeoutVisits = 0;
-    export class AccountMismatchError extends Error {}
-    export class LoginRequiredError extends Error {}
-    export class BusinessAccountError extends Error {}
     export async function runChat(page, selectPrompts, options) {
       if (process.env.FIXTURE_BLOCKED === page.name) throw new access.CloudflareChallengeError('Cloudflare challenge timed out');
       if (process.env.FIXTURE_RETRY_AT) {
@@ -59,6 +59,7 @@ function fixture() {
       if (process.env.FIXTURE_MISMATCH === page.name) throw new AccountMismatchError('account changed');
       if (process.env.FIXTURE_BUSINESS === page.name) throw new BusinessAccountError('business');
       if (process.env.FIXTURE_LOGOUT === page.name) throw new LoginRequiredError('signed out');
+      if (process.env.FIXTURE_CANCELED === page.name) throw new CanceledWorkspaceError('canceled workspace');
       if (process.env.FIXTURE_UNCERTAIN === page.name) throw new Error('sign-in uncertain');
       const accounts = JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}');
       const plans = JSON.parse(process.env.FIXTURE_PLANS || '{}');
@@ -174,6 +175,23 @@ test('expired business observations are checked again, and confirmed signed-out 
     assert.ok(records.some(record => record.event === 'profile-deleted' && record.reason === 'logged-out'));
     assert.equal(records.some(record => record.event === 'sending'), false);
     assert.equal(readFileSync(join(f.logs, 'old.jsonl'), 'utf8'), oldLog);
+  } finally { f.dispose(); }
+});
+
+test('send deletes only the canceled workspace profile after close and records a distinct reason', () => {
+  const f = fixture();
+  try {
+    const canceled = createNamedProfile(f.root, 'canceled');
+    const active = createNamedProfile(f.root, 'active');
+    const result = f.run(['send'], { FIXTURE_CANCELED: canceled.name, FIXTURE_BUSINESS: active.name });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /0 completed, 0 failed, 2 skipped/);
+    assert.equal(existsSync(canceled.path), false);
+    assert.equal(existsSync(active.path), true);
+    const records = f.records();
+    assert.deepEqual(records.filter(r => r.event === 'profile-deleted').map(r => [r.profileId, r.reason]),
+      [[canceled.id, 'canceled-workspace']]);
+    assert.equal(records.some(r => r.event === 'sending'), false);
   } finally { f.dispose(); }
 });
 

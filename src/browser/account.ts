@@ -92,7 +92,7 @@ export interface Identity {
 export interface Plan {
   status: number; settled: boolean;
   personal: '無料' | 'plus' | '不明';
-  sending: 'unknown' | 'eligible' | 'business';
+  sending: 'unknown' | 'eligible' | 'business' | 'canceled-workspace';
 }
 export interface Account {
   identity?: Identity; plan?: Plan;
@@ -124,21 +124,30 @@ const isBusinessAccount = (account: Record<string, unknown>): boolean =>
   account.structure === 'workspace' ||
   (typeof account.plan_type === 'string' && /^(?:team|business|enterprise)$/i.test(account.plan_type));
 
+// A deactivated membership alone is not proof of cancellation. A scheduled cancellation can still be active.
+function isCanceledWorkspace(entry: unknown): boolean {
+  if (!record(entry)) return false;
+  const { account, entitlement, last_active_subscription: subscription } = entry;
+  return record(account) && account.structure === 'workspace' && account.is_deactivated === true &&
+    record(entitlement) && entitlement.has_active_subscription === false &&
+    record(subscription) && subscription.will_renew === false && subscription.cancellation_outcome === 'deactivate';
+}
+
 export function parsePlan(value: unknown, selectedId?: string): Pick<Plan, 'personal' | 'sending'> {
   const result: Pick<Plan, 'personal' | 'sending'> = { personal: '不明', sending: 'unknown' };
   if (!record(value) || !record(value.accounts)) return result;
-  const accounts = Object.values(value.accounts)
-    .map(entry => record(entry) && record(entry.account) ? entry.account : {})
+  const entries = Object.values(value.accounts);
+  const accounts = entries.map(entry => record(entry) && record(entry.account) ? entry.account : {})
     .filter(account => account.is_deactivated !== true);
-  const business = accounts.some(isBusinessAccount);
-  if (business) result.sending = 'business';
+  if (entries.some(isCanceledWorkspace)) result.sending = 'canceled-workspace';
+  else if (accounts.some(isBusinessAccount)) result.sending = 'business';
   const entry = value.accounts.default;
   if (!record(entry) || !record(entry.account) || entry.account.structure !== 'personal' ||
       entry.account.is_deactivated !== false) return result;
   const personal = entry.account;
   result.personal = personal.plan_type === 'free' ? '無料' : personal.plan_type === 'plus' ? 'plus' : '不明';
   // Personal plan reporting is independent of membership. Sending requires a personal-only account.
-  if (business || result.personal === '不明' || (selectedId && selectedId !== personal.account_id)) return result;
+  if (result.sending !== 'unknown' || result.personal === '不明' || (selectedId && selectedId !== personal.account_id)) return result;
   if (accounts.every(account => account.structure === 'personal' &&
       (account.plan_type === 'free' || account.plan_type === 'plus'))) result.sending = 'eligible';
   return result;

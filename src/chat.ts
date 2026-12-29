@@ -12,6 +12,7 @@ import { visibleOffer } from './browser/offer.ts';
 export class ProfileNotReadyError extends Error {}
 export class LoginRequiredError extends ProfileNotReadyError {}
 export class AccountMismatchError extends ProfileNotReadyError {}
+export class CanceledWorkspaceError extends ProfileNotReadyError {}
 export class BusinessAccountError extends Error {
   readonly email: string | undefined;
   constructor(message: string, email?: string) { super(message); this.email = email; }
@@ -94,8 +95,6 @@ function observeChat(page: Page, options: ChatOptions, image: ImageTurn | undefi
   const hasDraft = async () => Boolean((await composerText(composer)).trim() || await attachments.count());
   const { account, dispose } = observeAccount(page, origin, onChallenge);
 
-  const businessAccount = () => new BusinessAccountError('Business account detected; this profile will be skipped.',
-    account.identity?.settled ? account.identity.email ?? undefined : undefined);
   const hasRequiredPlan = () => {
     const { identity, plan } = account;
     if (!identity?.settled || !identity.email) return false;
@@ -107,7 +106,10 @@ function observeChat(page: Page, options: ChatOptions, image: ImageTurn | undefi
       if (inspection.status !== 'logged_in') return false;
       if (inspection.state !== 'plus') throw new ProfileNotReadyError('Personal Plus is not confirmed; check the selected account.');
     } else {
-      if (plan.sending === 'business') throw businessAccount();
+      if (plan.sending === 'canceled-workspace') throw new CanceledWorkspaceError('Workspace cancellation confirmed.');
+      if (plan.sending === 'business') {
+        throw new BusinessAccountError('Business account detected; this profile will be skipped.', identity.email);
+      }
       if (plan.sending !== 'eligible') return false;
     }
     expectedEmail = email;
@@ -143,8 +145,7 @@ function observeChat(page: Page, options: ChatOptions, image: ImageTurn | undefi
       if (inspection.status !== 'logged_in') throw new ProfileNotReadyError(`Cannot confirm sign-in: ${inspection.reason}.`);
     }
     if (new URL(page.url()).origin !== origin) throw new ProfileNotReadyError('Chat origin changed; check the selected profile.');
-    if (!image && account.identity?.settled && account.identity.email && account.plan?.settled &&
-        account.plan.sending === 'business') throw businessAccount();
+    if (!image) hasRequiredPlan();
     return pausedMs;
   };
   const guard = async () => {

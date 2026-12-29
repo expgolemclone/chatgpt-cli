@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import type { Page, Request, Response } from 'playwright';
-import { AccessBlockedError } from '../src/browser/account.ts';
-import { BusinessAccountError, ProfileNotReadyError, runChat } from '../src/chat.ts';
+import { AccessBlockedError, parsePlan } from '../src/browser/account.ts';
+import { AccountMismatchError, BusinessAccountError, CanceledWorkspaceError, ProfileNotReadyError, runChat } from '../src/chat.ts';
 
 const origin = 'https://chatgpt.com';
 const accountPath = '/backend-api/accounts/check/refresh';
@@ -207,6 +207,43 @@ test('active Business membership blocks personal Free and Plus before filling an
       assert.equal(f.state.text, late ? prompt.text : '');
       assert.equal(f.state.sent, 0);
     }
+  }
+});
+
+test('only a verified workspace cancellation takes precedence over other Business memberships', async () => {
+  const account = { account_id: 'old', structure: 'workspace', is_deactivated: true, plan_type: 'team' };
+  const entitlement = { has_active_subscription: false };
+  const subscription = { will_renew: false, cancellation_outcome: 'deactivate' };
+  const canceled = { account, entitlement, last_active_subscription: subscription };
+  const active = { account: { ...account, account_id: 'active', is_deactivated: false } };
+  const mixed = (old: unknown) => ({ accounts: { ...body('free').accounts, active, old } });
+
+  assert.deepEqual(parsePlan({ accounts: { ...body('plus').accounts, canceled } }),
+    { personal: 'plus', sending: 'canceled-workspace' });
+  for (const old of [
+    { ...canceled, account: { ...account, structure: 'personal' } },
+    { ...canceled, account: { ...account, is_deactivated: false } },
+    { ...canceled, entitlement: { has_active_subscription: true } },
+    { ...canceled, last_active_subscription: { ...subscription, will_renew: true } },
+    { ...canceled, last_active_subscription: { will_renew: false } },
+    { account, entitlement }, { account, last_active_subscription: subscription },
+  ]) assert.equal(parsePlan(mixed(old)).sending, 'business');
+
+  for (const [mode, expected] of [
+    ['confirmed', CanceledWorkspaceError], ['mismatch', AccountMismatchError],
+    ['blocked', AccessBlockedError], ['superseded', BusinessAccountError],
+  ] as const) {
+    const f = fixture();
+    await assert.rejects(runChat(f.page, () => [prompt], {
+      ...options, beforeSend: async () => {
+        if (mode === 'mismatch') f.respond(f.start('/backend-api/me'), 200, { email: 'other@example.test' });
+        f.respond(f.start(accountPath), 200, mixed(canceled));
+        if (mode === 'blocked') f.respond(f.start('/backend-api/sentinel/test'), 403, {});
+        if (mode === 'superseded') f.respond(f.start(accountPath), 200, mixed({ account }));
+      },
+    }), expected, mode);
+    assert.equal(f.state.sent, 0);
+    assert.equal(f.state.text, '');
   }
 });
 

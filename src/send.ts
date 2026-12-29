@@ -2,7 +2,8 @@ import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { appendFileSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { AccountMismatchError, BusinessAccountError, LoginRequiredError, runChat } from './chat.ts';
+import { AccountMismatchError, BusinessAccountError, runChat } from './chat.ts';
+import { profileDeletion } from './profile-deletion.ts';
 import { accessCooldownMs, checkAccessCooldown, deferAccess } from './browser/access.ts';
 import { AccessBlockedError, AccountUsageLimitError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
@@ -233,14 +234,15 @@ function classifyFailure(run: Run, batch: Batch, visit: Visit, error: unknown): 
     console.error(`${profile.name}: skipped because a Business workspace is present.`);
     return 'skipped';
   }
-  if (error instanceof LoginRequiredError) {
+  const deletion = profileDeletion(error);
+  if (deletion) {
     try {
       if (run.isProfileRunning(profile)) throw new Error('Profile is in use; it was not deleted.');
       removeProfile(profile);
-      log('profile-deleted', { ...details, reason: 'logged-out' });
-      console.error(`${profile.name}: deleted the signed-out browser profile.`);
+      log('profile-deleted', { ...details, reason: deletion.reason });
+      console.error(`${profile.name}: deleted the ${deletion.description}.`);
       if (!visit.sent) return explicit ? 'failed' : 'skipped';
-      error = new Error('Signed out after submission.');
+      error = new Error(deletion.afterSubmission);
     } catch (deletionError) {
       error = deletionError;
     }
