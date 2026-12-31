@@ -5,7 +5,7 @@ import { checkAccessCooldown } from '../browser/access.ts';
 import { AccessBlockedError, accessBlock, assertAccess, emailPattern } from '../browser/account.ts';
 import { manualVerification } from '../browser/notice.ts';
 import { launchProfile } from '../browser/chromium.ts';
-import { inspectPage } from '../browser/inspect.ts';
+import { inspectPage, type Inspection } from '../browser/inspect.ts';
 import type { Profile } from '../browser/profiles.ts';
 import { observeUsage, type Capture, type Snapshot, type User, type Workspace } from './capture.ts';
 import { readAdminUsage } from './admin.ts';
@@ -171,8 +171,7 @@ function observeSession(root: string, browser: BrowserSession, progress: Progres
     if (account.block || account.challengeLimit) throw accessBlock(account, 'usage', null)!;
     if (new URL(page.url()).origin !== origin) throw new VisitError('ログインが必要です');
   };
-  const inspect = async (): Promise<Login> => {
-    const result = await inspectPage(page, account, origin, options);
+  const requireLogin = (result: Inspection): Login => {
     if (result.status === 'logged_out') throw new VisitError('未ログイン');
     guard();
     const capture = usage.current;
@@ -205,11 +204,11 @@ function observeSession(root: string, browser: BrowserSession, progress: Progres
       activate(entry.item),
     ]);
     await navigation.waitForLoadState('domcontentloaded', { timeout: 20_000 });
-    const next = await selection(await inspect());
+    const next = await selection(requireLogin(await inspectPage(page, account, origin, options)));
     if (normal(next.user.email) !== address || (id && next.space.id !== id)) throw new VisitError('切替先の照合に失敗');
     return next;
   };
-  return { root, browser, page, progress, options, usage, guard, inspect, selection, change };
+  return { root, browser, page, progress, options, usage, guard, requireLogin, selection, change };
 }
 
 type Session = ReturnType<typeof observeSession>;
@@ -321,19 +320,22 @@ async function restoreAccount(session: Session, initial: Selection) {
 }
 
 export async function collectSession(profile: Profile, browser: BrowserSession, progress: Progress,
-  signal: AbortSignal): Promise<'done' | 'canceled-workspace'> {
+  signal: AbortSignal): Promise<'done' | 'canceled-workspace' | 'logged-out'> {
   const root = dirname(profile.path);
   const session = observeSession(root, browser, progress, signal);
-  const { page, usage, inspect, selection, change, guard } = session;
+  const { page, usage, options, requireLogin, selection, change, guard } = session;
   const { account } = usage;
   try {
     signal.throwIfAborted();
     checkAccessCooldown(root);
     await page.goto(origin + usagePath, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     // Only the original login can authorize deletion. A canceled workspace may have no selectable usage page.
-    const login = await inspect();
+    const inspection = await inspectPage(page, account, origin, options);
+    if (usage.current.identityChanged) throw new VisitError('読込中にアカウントが変化しました');
+    if (inspection.status === 'logged_out') return 'logged-out';
+    if (inspection.status === 'canceled_workspace' && !emailPattern.test(profile.name)) return 'canceled-workspace';
+    const login = requireLogin(inspection);
     if (account.plan?.settled && account.plan.sending === 'canceled-workspace') {
-      if (login.capture.identityChanged) throw new VisitError('読込中にアカウントが変化しました');
       if (!emailPattern.test(profile.name) || normal(profile.name) === normal(login.user.email)) {
         progress.discover(login.user, []);
         return 'canceled-workspace';

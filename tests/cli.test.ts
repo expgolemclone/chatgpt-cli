@@ -202,15 +202,22 @@ function parallelCli() {
                 isVisible: () => false, evaluateAll: () => [] };
               Object.assign(this, { url: () => url, isClosed: () => false, title: () => '', frames: () => [],
                 getByText: () => hidden, locator: () => hidden, getByRole: () => hidden });
-              const respond = (path, body) => {
+              const respond = (path, body, status = 200) => {
                 const request = { url: () => new URL(path || url, url).href, isNavigationRequest: () => !path,
                   frame: () => this, headers: () => ({}), method: () => 'GET' };
                 this.emit('request', request);
-                this.emit('response', { ...request, request: () => request, status: () => 200, ok: () => true,
+                this.emit('response', { ...request, request: () => request, status: () => status, ok: () => status === 200,
                   json: async () => body });
               };
               respond('', {});
-              respond('/backend-api/me', { id: profile.id, email: 'owner@example.test' });
+              const deactivated = profile.name === 'deactivated';
+              if (deactivated) {
+                this.url = () => 'https://chatgpt.com/workspace/deactivated';
+                this.getByRole = role => role === 'dialog' ? { getByRole: () => ({
+                  first() { return this }, isVisible: () => true,
+                }) } : hidden;
+              }
+              respond('/backend-api/me', { id: profile.id, email: 'owner@example.test' }, deactivated ? 402 : 200);
               // No selected workspace or usage response is available after cancellation.
               const path = '/backend-api/accounts/check/v4';
               const account = { structure: 'workspace', is_deactivated: true, account_id: 'org' };
@@ -307,6 +314,7 @@ test('usage deletes a confirmed cancellation only after a safe close and drops s
   const { temporary, root, start } = parallelCli();
   try {
     const profile = createNamedProfile(root, 'Owner@example.test');
+    const deactivated = createNamedProfile(root, 'deactivated');
     const file = join(dirname(root), 'usage.html');
     const row = { user: { id: 'old' }, space: { id: 'org' }, profiles: [profile.name], data: {} };
     const saved = { rows: [row], profiles: [], notices: [] };
@@ -317,6 +325,7 @@ test('usage deletes a confirmed cancellation only after a safe close and drops s
     assert.match(result.stdout, /deleted .*canceled workspace/);
     assert.match(result.stdout, /0 unavailable profiles, .*0 unconfirmed candidates/);
     assert.equal(existsSync(profile.path), false);
+    assert.equal(existsSync(deactivated.path), false);
     const report = readFileSync(file, 'utf8');
     assert.match(report, /"state":"deleted"/);
     assert.match(report, /"rows":\[\]/);

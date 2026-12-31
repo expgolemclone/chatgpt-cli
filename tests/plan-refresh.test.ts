@@ -109,7 +109,7 @@ function fixture(overlapAtStartup = false) {
     waitForResponse: async () => ({ ok: () => true, status: () => 200 }),
     evaluateHandle: async () => { state.snapshots++; return { dispose: async () => { state.disposed++; } }; },
   }) as unknown as Page;
-  return { page, state, start, respond, fail };
+  return { page, state, start, respond, fail, emitter };
 }
 
 const options = { url: origin + '/', pollMs: 1, readyTimeoutMs: 100, answerTimeoutMs: 100 };
@@ -244,6 +244,33 @@ test('only a verified workspace cancellation takes precedence over other Busines
     }), expected, mode);
     assert.equal(f.state.sent, 0);
     assert.equal(f.state.text, '');
+  }
+});
+
+test('the deactivation page needs both a canceled subscription and a live confirmation when /me returns 402', async () => {
+  for (const mode of ['confirmed', 'no-dialog', 'wrong-path', 'not-canceled', 'named', 'server-error']) {
+    const f = fixture();
+    const { page } = f;
+    const button = { first() { return this; }, isVisible: async () => mode !== 'no-dialog' };
+    const originalRole = page.getByRole;
+    page.getByRole = ((role, options) => role === 'dialog' ? { getByRole: () => button }
+      : originalRole(role, options)) as Page['getByRole'];
+    page.url = () => origin + (mode === 'wrong-path' ? '/' : '/workspace/deactivated');
+    page.goto = async () => {
+      const req = { url: page.url, isNavigationRequest: () => true };
+      f.emitter.emit('response', { url: page.url, request: () => req, status: () => 200, frame: page.mainFrame,
+        ok: () => true, headers: () => ({}) } as unknown as Response);
+      f.respond(f.start('/backend-api/me'), mode === 'server-error' ? 500 : 402, {});
+      f.respond(f.start(accountPath), 200, { accounts: { old: {
+        account: { structure: 'workspace', is_deactivated: true },
+        entitlement: { has_active_subscription: false },
+        last_active_subscription: { will_renew: false, cancellation_outcome: mode === 'not-canceled' ? null : 'deactivate' },
+      } } });
+      return null;
+    };
+    await assert.rejects(runChat(page, [prompt], { ...options, ...(mode === 'named' && { expectedEmail: 'a@example.test' }) }),
+      error => (error instanceof CanceledWorkspaceError) === (mode === 'confirmed'), mode);
+    assert.equal(f.state.sent, 0);
   }
 });
 

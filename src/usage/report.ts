@@ -170,7 +170,7 @@ async function collectProfiles(root: string, profiles: Profile[], report: Report
           return;
         }
         const result = await collectProfile(profile, tracker(report, visit, candidates, update), stop);
-        if (result === 'canceled-workspace') {
+        if (result === 'canceled-workspace' || result === 'logged-out') {
           // The owned Edge has closed, but a user can reopen the directory while we hold the CLI lock.
           stop.signal.throwIfAborted();
           checkAccessCooldown(root);
@@ -181,12 +181,13 @@ async function collectProfiles(root: string, profiles: Profile[], report: Report
           try { removeProfile(profile); }
           catch {
             visit.state = 'failed';
-            visit.notes.push('解約を確認しましたが, プロファイルを削除できませんでした');
+            visit.notes.push('プロファイルを削除できませんでした');
             continue;
           }
           visit.state = 'deleted';
           for (const row of report.rows) row.profiles = row.profiles.filter(name => name !== profile.name);
-          console.log(`${profile.name}: deleted the browser profile with a canceled workspace.`);
+          const reason = result === 'logged-out' ? 'signed-out browser profile' : 'browser profile with a canceled workspace';
+          console.log(`${profile.name}: deleted the ${reason}.`);
         } else visit.state = 'done';
       } catch (error) {
         visit.state = 'failed';

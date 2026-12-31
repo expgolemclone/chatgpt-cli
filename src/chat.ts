@@ -5,7 +5,7 @@ import type { Prompt } from './prompts/generate.ts';
 import { AccountUsageLimitError, accessBlock, assertAccess, isLoginSurface, observeAccount,
   type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
 import { browseReply, hoverElement, humanClick, pause, typePrompt } from './browser/human.ts';
-import { classifyProfile, inspectPage } from './browser/inspect.ts';
+import { canceledWorkspacePage, classifyProfile, inspectPage } from './browser/inspect.ts';
 import { readReasoning, selectMinimum, type Reasoning } from './browser/reasoning.ts';
 import { visibleOffer } from './browser/offer.ts';
 
@@ -145,7 +145,12 @@ function observeChat(page: Page, options: ChatOptions, image: ImageTurn | undefi
       if (inspection.status !== 'logged_in') throw new ProfileNotReadyError(`Cannot confirm sign-in: ${inspection.reason}.`);
     }
     if (new URL(page.url()).origin !== origin) throw new ProfileNotReadyError('Chat origin changed; check the selected profile.');
-    if (!image) hasRequiredPlan();
+    if (!image) {
+      if (!expectedEmail && await canceledWorkspacePage(page, account)) {
+        throw new CanceledWorkspaceError('Workspace cancellation confirmed.');
+      }
+      hasRequiredPlan();
+    }
     return pausedMs;
   };
   const guard = async () => {

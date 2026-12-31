@@ -9,7 +9,7 @@ import { manualVerification } from './notice.ts';
 import { assertIdentity, type Profile } from './profiles.ts';
 
 export interface Inspection {
-  status: 'logged_in' | 'logged_out' | 'unknown';
+  status: 'logged_in' | 'logged_out' | 'canceled_workspace' | 'unknown';
   email_address: string | null;
   state: '無料' | 'plus' | '不明';
   reason: string;
@@ -47,6 +47,24 @@ export function classifyProfile(account: Account, loginVisible: boolean, expecte
   return result('logged_out', 'login_surface_without_authenticated_identity');
 }
 
+// When the selected workspace has ended, /me can return 402 instead of an
+// identity. Neither that status nor a deactivation dialog alone proves cancellation.
+export async function canceledWorkspacePage(page: Page, account: Account): Promise<boolean> {
+  const { identity, plan } = account;
+  if (!identity?.settled || identity.status !== 402 || !plan?.settled || plan.status !== 200 ||
+      plan.sending !== 'canceled-workspace' || account.navigationStatus !== 200) return false;
+  const atDeactivation = () => {
+    const url = new URL(page.url());
+    return url.origin === 'https://chatgpt.com' && url.pathname === '/workspace/deactivated';
+  };
+  if (!atDeactivation()) return false;
+  const visible = await page.getByRole('dialog').getByRole('button', {
+    name: /^(?:ワークスペースを再有効化|Reactivate (?:your )?workspace)$/i,
+  }).first().isVisible();
+  return visible && atDeactivation() && account.identity === identity && account.plan === plan &&
+    !account.block && !account.challengeLimit && !account.challenges?.size;
+}
+
 /** Classify the current page only after navigation, access, and login signals settle. */
 export async function inspectPage(page: Page, account: Account, origin: string,
   options: AccessOptions & { readyTimeoutMs?: number } = {}, expectedEmail?: string): Promise<Inspection> {
@@ -74,6 +92,9 @@ export async function inspectPage(page: Page, account: Account, origin: string,
       throw new InspectionError(`navigation_http_${account.navigationStatus}`);
     }
     if (!isAllowedOrigin(page.url(), origin)) throw new InspectionError('navigation_origin_changed');
+    if (!visible && !expectedEmail && await canceledWorkspacePage(page, account)) {
+      return result('canceled_workspace', 'deactivated_workspace_with_canceled_subscription');
+    }
     if (now >= deadline || (account.identity?.status === 200 && account.identity.settled && account.plan?.settled)) {
       const inspection = classifyProfile(account, visible, expectedEmail);
       return inspection.status === 'logged_out' && (loginSince === undefined || now - loginSince < 1500)

@@ -33,6 +33,7 @@ const noProfiles = 'No dedicated profiles. Run chatgpt-cli login to create one.'
 
 function describeInspection(inspection: Inspection): string {
   if (inspection.status === 'logged_out') return 'Signed out.';
+  if (inspection.status === 'canceled_workspace') return 'Workspace cancellation confirmed.';
   if (inspection.status === 'unknown') return `Could not confirm sign-in (${inspection.reason}).`;
   const plan = inspection.state === 'plus' ? 'Plus' : inspection.state === '無料' ? 'Free' : 'unknown plan';
   return `Signed in as ${inspection.email_address} (${plan}).`;
@@ -103,7 +104,7 @@ const commands: Record<string, Command> = {
     notes: [
       'Use a non-elevated terminal. Busy profiles are reported, not closed. Running usage again opens the current report.',
       'Reads Usage and Analytics in up to five dedicated Edge profiles at once. Restores the initial selection after switching.',
-      'A confirmed workspace cancellation on the initial login deletes the dedicated profile and its data, even if another workspace is active.',
+      'Confirmed sign-out or workspace cancellation on the initial login deletes the dedicated profile and its data, even if another workspace is active.',
       'Scheduled cancellations, personal cancellations and mismatched profile emails do not trigger deletion.',
       'The private report in %LOCALAPPDATA%/chatgpt-cli/usage.html includes email addresses, usage and plan details.',
     ].join('\n'),
