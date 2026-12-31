@@ -198,9 +198,11 @@ function parallelCli() {
           setDefaultTimeout() {},
           mainFrame() { return this; },
           async goto(url) {
-            if (url.endsWith('/settings/usage')) {
+            const recheck = url === 'https://chatgpt.com/' && profile.name.includes('@');
+            const mode = recheck ? process.env.RECHECK || 'multiple' : '';
+            if (url.endsWith('/settings/usage') || recheck) {
               const hidden = { or() { return this }, filter() { return this }, first() { return this },
-                isVisible: () => false, evaluateAll: () => [] };
+                last() { return this }, waitFor() {}, isVisible: () => false, evaluateAll: () => [] };
               Object.assign(this, { url: () => url, isClosed: () => false, title: () => '', frames: () => [],
                 getByText: () => hidden, locator: () => hidden, getByRole: () => hidden });
               const respond = (path, body, status = 200) => {
@@ -218,13 +220,22 @@ function parallelCli() {
                   first() { return this }, isVisible: () => true,
                 }) } : hidden;
               }
-              respond('/backend-api/me', { id: profile.id, email: 'owner@example.test' }, deactivated ? 402 : 200);
+              if (recheck) {
+                const labels = ['owner@example.test', 'Personal account', 'Active team'];
+                if (mode === 'multiple') labels.push('second@example.test');
+                const items = { ...hidden, evaluateAll: () => labels.map(label => ({ label })) };
+                this.locator = selector => selector === '[role="menu"]:visible'
+                  ? { count: () => 2, nth: () => ({ locator: () => items }) } : hidden;
+              }
+              respond('/backend-api/me', { id: mode === 'changed-id' ? 'different' : profile.id,
+                email: mode === 'changed-email' ? 'different@example.test' : 'owner@example.test' }, deactivated ? 402 : 200);
               // No selected workspace or usage response is available after cancellation.
               const path = '/backend-api/accounts/check/v4';
               const account = { structure: 'workspace', is_deactivated: true, account_id: 'org' };
               respond(path, { accounts: {
                 org: { account, entitlement: { has_active_subscription: false },
-                  last_active_subscription: { will_renew: false, cancellation_outcome: 'deactivate' } },
+                  last_active_subscription: { will_renew: mode === 'active', cancellation_outcome: 'deactivate' } },
+                active: { account: { structure: 'workspace', is_deactivated: false, account_id: 'active' } },
               } });
               await Promise.resolve();
               if (profile.name === 'superseded') respond(path, { accounts: { org: { account } } });
@@ -240,7 +251,9 @@ function parallelCli() {
         }),
         close: async () => {
           appendFileSync(process.env.TRACE, JSON.stringify({ event: 'close', name: profile.name }) + '\\n');
-          if (profile.name === 'close-failed') throw new Error('close failed');
+          if (profile.name === 'close-failed' || (process.env.RECHECK === 'failed-close' && globalThis.closed.has(profile.name))) {
+            throw new Error('close failed');
+          }
           if (profile.name === 'replaced') writeFileSync(join(profile.path, '.chatgpt-cli-id'), '0'.repeat(32));
           globalThis.closed.add(profile.name);
         },
@@ -375,11 +388,40 @@ test('usage deletes a confirmed cancellation only after a safe close and drops s
     assert.equal(failed.status, 1, failed.stderr);
     for (const p of keep) assert.ok(existsSync(p.path), p.name);
     const retained = readFileSync(file, 'utf8');
-    assert.match(failed.stderr, /プロファイル名とログインが異なるため削除しませんでした/);
+    assert.match(failed.stderr, /other@example.test: kept, account-mismatch/);
+    assert.match(retained, /単一ログインの再確認または削除ができませんでした/);
     assert.match(retained, /読込中にアカウントが変化しました/);
     assert.match(retained, /"state":"busy"/);
     assert.match(retained, /専用 Edge の終了を確認できません/);
     assert.match(retained, /プロファイルを削除できませんでした/);
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+test('usage requires the same sole user and a second cancellation on restart despite other active memberships', async () => {
+  const { temporary, root, start, trace } = parallelCli();
+  try {
+    const profile = createNamedProfile(root, 'old@example.test');
+    const file = join(dirname(root), 'usage.html');
+    const row = { user: { id: 'previous' }, space: { id: 'org' }, profiles: [profile.name], data: {} };
+    writeFileSync(file, '<script id="report" type="application/json">' +
+      JSON.stringify({ rows: [row], profiles: [], notices: [] }) + '</script>');
+    const run = (RECHECK: string) => start(['usage', '--no-open'], { RECHECK }).done;
+    for (const mode of ['multiple', 'changed-id', 'changed-email', 'active', 'failed-close']) {
+      const result = await run(mode);
+      assert.equal(result.status, 1, mode);
+      assert.equal(existsSync(profile.path), true, mode);
+      assert.match(readFileSync(file, 'utf8'), /"id":"previous"/);
+    }
+    writeFileSync(trace, '');
+    const confirmed = await run('same');
+    assert.equal(confirmed.status, 0, confirmed.stderr);
+    assert.deepEqual(readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).event),
+      ['launch', 'close', 'launch', 'close']);
+    assert.equal(existsSync(profile.path), false);
+    assert.match(confirmed.stdout, /0 unavailable profiles, .*0 unconfirmed candidates/);
+    const report = readFileSync(file, 'utf8');
+    assert.match(report, /"state":"deleted"/);
+    assert.match(report, /"rows":\[\]/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 

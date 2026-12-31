@@ -118,6 +118,31 @@ test('a different account cannot receive a profile batch', async () => {
   const f = fixture();
   await assert.rejects(runChat(f.page, [prompt], { ...options, expectedEmail: 'other@example.test' }), /Account changed/);
   assert.equal(f.state.sent, 0);
+
+  for (const replacement of [undefined, 'old@example.test', 'actual@example.test']) {
+    const first = fixture();
+    first.page.goto = async () => {
+      const req = { url: first.page.url, isNavigationRequest: () => true };
+      first.emitter.emit('response', { url: first.page.url, request: () => req, status: () => 200,
+        frame: first.page.mainFrame, ok: () => true, headers: () => ({}) });
+      first.respond(first.start('/backend-api/me'), 200, { id: 'user-1', email: 'Actual@example.test' });
+      const plan = first.start(accountPath);
+      first.state.onEditable = () => {
+        delete first.state.onEditable;
+        if (replacement) first.respond(first.start('/backend-api/me'), 200, { id: 'user-2', email: replacement });
+        first.respond(plan, 200, body('free'));
+      };
+      return null;
+    };
+    await assert.rejects(runChat(first.page, () => assert.fail('mismatched account selected prompts'), {
+      ...options, expectedEmail: 'old@example.test',
+    }), error => {
+      assert.ok(error instanceof AccountMismatchError);
+      assert.deepEqual(error.login, replacement ? undefined : { email: 'actual@example.test', userId: 'user-1', canceled: false });
+      return true;
+    });
+    assert.equal(first.state.sent, 0);
+  }
 });
 
 test('verified identity selects prompts before filling, and a duplicate can stop before submission', async () => {

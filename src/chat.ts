@@ -2,8 +2,9 @@ import { randomInt } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import type { JSHandle, Locator, Page, Response } from 'playwright';
 import type { Prompt } from './prompts/generate.ts';
+import type { LoginObservation } from './profile-maintenance.ts';
 import { AccountUsageLimitError, accessBlock, assertAccess, isLoginSurface, observeAccount,
-  type AccessOptions, type ChallengeEvent, type Plan } from './browser/account.ts';
+  type AccessOptions, type ChallengeEvent, type Identity, type Plan } from './browser/account.ts';
 import { browseReply, hoverElement, humanClick, pause, typePrompt } from './browser/human.ts';
 import { canceledWorkspacePage, classifyProfile, inspectPage } from './browser/inspect.ts';
 import { readReasoning, selectMinimum, type Reasoning } from './browser/reasoning.ts';
@@ -11,7 +12,10 @@ import { visibleOffer } from './browser/offer.ts';
 
 export class ProfileNotReadyError extends Error {}
 export class LoginRequiredError extends ProfileNotReadyError {}
-export class AccountMismatchError extends ProfileNotReadyError {}
+export class AccountMismatchError extends ProfileNotReadyError {
+  readonly login: LoginObservation | undefined;
+  constructor(message: string, login?: LoginObservation) { super(message); this.login = login; }
+}
 export class CanceledWorkspaceError extends ProfileNotReadyError {}
 export class BusinessAccountError extends Error {
   readonly email: string | undefined;
@@ -85,6 +89,7 @@ function observeChat(page: Page, options: ChatOptions, image: ImageTurn | undefi
   const onChallenge = (event: ChallengeEvent): void | Promise<void> => options.onChallenge?.({ ...event, stage: chat.stage });
   const accessOptions = { ...options, onChallenge };
   let expectedEmail = options.expectedEmail?.toLowerCase();
+  let initial: Identity | undefined;
   const stopped = page.getByTestId('stop-button').or(page.getByRole('button', { name: stopName })).filter({ visible: true }).first();
   // New chat keeps the previous conversation mounted in a hidden history pane.
   const turns = page.locator('[data-talvt-turn-state]').filter({ visible: true });
@@ -100,7 +105,16 @@ function observeChat(page: Page, options: ChatOptions, image: ImageTurn | undefi
     const { identity, plan } = account;
     if (!identity?.settled || !identity.email) return false;
     const email = identity.email.toLowerCase();
-    if (expectedEmail && email !== expectedEmail) throw new AccountMismatchError('Account changed; check the selected profile.');
+    initial ??= identity;
+    const changed = initial.email?.toLowerCase() !== email || initial.id !== identity.id;
+    if (changed || (expectedEmail && email !== expectedEmail)) {
+      // Only the initial login can be checked after closing Edge, even if the plan arrives late.
+      const userId = !image && !changed && account.navigationStatus === 200 ? identity.id : undefined;
+      if (userId && !plan?.settled) return false;
+      const login = userId && plan?.status === 200 && plan.sending !== 'unknown'
+        ? { email, userId, canceled: plan.sending === 'canceled-workspace' } : undefined;
+      throw new AccountMismatchError('Account changed; check the selected profile.', login);
+    }
     if (!plan?.settled) return false;
     if (image) {
       const inspection = classifyProfile(account, false);

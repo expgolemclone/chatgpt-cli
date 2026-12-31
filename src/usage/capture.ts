@@ -115,8 +115,8 @@ export class Capture {
         this.codex = [];
       }
       delete this.user;
-      const { email } = parseIdentity(data);
-      if (str(data.id) && email) this.user = { id: str(data.id), name: str(data.name), email };
+      const { email, id } = parseIdentity(data);
+      if (id && email) this.user = { id, name: str(data.name), email };
       return;
     }
     if (key.startsWith('accounts/check/')) {

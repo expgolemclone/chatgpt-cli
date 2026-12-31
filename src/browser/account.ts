@@ -87,7 +87,7 @@ export interface AccessOptions {
 }
 
 export interface Identity {
-  status: number | null; settled: boolean; validJson: boolean; email: string | null;
+  status: number | null; settled: boolean; validJson: boolean; email: string | null; id?: string;
 }
 export interface Plan {
   status: number; settled: boolean;
@@ -115,9 +115,13 @@ export function accessBlock(account: Account, stage: string, error: unknown): Ac
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
-export function parseIdentity(value: unknown): Pick<Identity, 'validJson' | 'email'> {
-  return { validJson: record(value), email: record(value) && typeof value.email === 'string' &&
-    emailPattern.test(value.email) ? value.email : null };
+export function parseIdentity(value: unknown): Pick<Identity, 'validJson' | 'email' | 'id'> {
+  if (!record(value)) return { validJson: false, email: null };
+  return {
+    validJson: true,
+    email: typeof value.email === 'string' && emailPattern.test(value.email) ? value.email : null,
+    ...(typeof value.id === 'string' && value.id.trim() && { id: value.id }),
+  };
 }
 
 const isBusinessAccount = (account: Record<string, unknown>): boolean =>

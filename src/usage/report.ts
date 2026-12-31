@@ -5,7 +5,7 @@ import { AccessBlockedError, emailPattern } from '../browser/account.ts';
 import { openUsageReport } from '../browser/chromium.ts';
 import { assertIdentity, assertProfileDirectory, listProfiles, removeProfile, type Profile } from '../browser/profiles.ts';
 import { accountKey, readSendHistory } from '../storage/history.ts';
-import { maintainProfiles } from '../profile-maintenance.ts';
+import { maintainProfiles, type LoginObservation } from '../profile-maintenance.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
 import { tryAcquirePathLock } from '../storage/lock.ts';
 import type { Snapshot, User, Workspace } from './capture.ts';
@@ -135,7 +135,7 @@ function finish(report: Report) {
 
 async function collectProfiles(root: string, profiles: Profile[], report: Report, update: (force?: boolean) => void) {
   const candidates = inventory(dirname(root), profiles, report.notices);
-  const observed = new Map<Profile, string>();
+  const observed = new Map<Profile, LoginObservation>();
   report.unmatched = [...candidates.values()];
   const stop = new AbortController();
   const { browserHeadroom, isProfileRunning } = await import('../browser/processes.ts');
@@ -191,8 +191,9 @@ async function collectProfiles(root: string, profiles: Profile[], report: Report
           const reason = result === 'logged-out' ? 'signed-out browser profile' : 'browser profile with a canceled workspace';
           console.log(`${profile.name}: deleted the ${reason}.`);
         } else {
-          observed.set(profile, result.email);
-          visit.state = 'done';
+          observed.set(profile, result);
+          // A canceled mismatch has not yielded usage data. Keep its last report until deletion succeeds.
+          visit.state = result.canceled ? 'failed' : 'done';
         }
       } catch (error) {
         visit.state = 'failed';
@@ -224,13 +225,20 @@ async function collectProfiles(root: string, profiles: Profile[], report: Report
         const name = change.profile.name;
         const visit = report.profiles.find(p => p.name === name)!;
         if (change.action === 'kept') {
-          visit.notes.push(change.reason);
+          visit.notes.push(observed.get(change.profile)?.canceled
+            ? '解約を確認しましたが, 単一ログインの再確認または削除ができませんでした' : change.reason);
           console.error(`${name}: kept, ${change.reason}.`);
           return;
         }
+        candidates.delete(accountKey(name));
+        report.unmatched = [...candidates.values()];
         if (change.action === 'renamed') {
           visit.name = change.name;
           console.log(`${name}: renamed to ${change.name}.`);
+        } else if (change.action === 'canceled') {
+          visit.state = 'deleted';
+          visit.notes.push('ログインと解約を再確認して削除');
+          console.log(`${name}: deleted the browser profile after reconfirming the login and workspace cancellation.`);
         } else {
           visit.state = 'deleted';
           visit.notes.push('重複のため削除');

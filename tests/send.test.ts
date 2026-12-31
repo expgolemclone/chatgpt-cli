@@ -56,7 +56,8 @@ function fixture() {
       if (process.env.FIXTURE_RETRY_AT) {
         throw new access.AccessBlockedError({ status: 429, path: '/', retryAt: Number(process.env.FIXTURE_RETRY_AT) });
       }
-      if (process.env.FIXTURE_MISMATCH === page.name) throw new AccountMismatchError('account changed');
+      if (process.env.FIXTURE_MISMATCH === page.name) throw new AccountMismatchError('account changed',
+        JSON.parse(process.env.FIXTURE_INITIAL || 'null'));
       if (process.env.FIXTURE_BUSINESS === page.name) throw new BusinessAccountError('business',
         JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}')[page.name]);
       if (process.env.FIXTURE_LOGOUT === page.name) throw new LoginRequiredError('signed out');
@@ -203,6 +204,36 @@ test('send keeps an existing email-named profile and never overwrites or merges 
     assert.equal(result.status, 0, result.stderr);
     assert.equal(readFileSync(join(named.path, '.chatgpt-cli-id'), 'utf8').trim(), named.id);
     assert.equal(existsSync(other.path), false);
+  } finally { f.dispose(); }
+});
+
+test('send never submits after a mismatch and reconciles only the same confirmed login after close', () => {
+  const f = fixture();
+  try {
+    const profile = createNamedProfile(f.root, 'old@example.test');
+    const email = 'actual@example.test';
+    const run = (user: string | null, canceled = false, extra: Record<string, string> = {}) =>
+      f.run(['send', '--profile', profile.name], {
+        FIXTURE_MISMATCH: profile.name, FIXTURE_INITIAL: JSON.stringify({ email, userId: 'expected', canceled }),
+        FIXTURE_LOGINS: JSON.stringify({ [profile.name]: user && { user, spaces: ['one'] } }), ...extra,
+      });
+    for (const user of [null, 'other']) {
+      assert.match(run(user).stderr, /kept, account-mismatch/);
+      assert.match(run(user, true).stderr, /kept, account-mismatch/);
+      assert.ok(existsSync(profile.path));
+    }
+    run('expected', true, { FIXTURE_CLOSE_FAIL: profile.name });
+    run('expected', true, { FIXTURE_IN_USE_AFTER_CLOSE: profile.name });
+    assert.ok(existsSync(profile.path));
+    const active = run('expected');
+    assert.match(active.stdout, /renamed to actual@example.test/);
+    assert.equal(readFileSync(join(f.root, email, '.chatgpt-cli-id'), 'utf8').trim(), profile.id);
+    const canceled = createNamedProfile(f.root, profile.name);
+    assert.match(run('expected', true).stdout, /reconfirming the login and workspace cancellation/);
+    assert.equal(existsSync(canceled.path), false);
+    assert.equal(readFileSync(join(f.root, email, '.chatgpt-cli-id'), 'utf8').trim(), profile.id);
+    assert.ok(f.records().some(r => r.profileId === canceled.id && r.event === 'profile-deleted' && r.reason === 'canceled-workspace'));
+    assert.equal(f.records().some(r => r.event === 'sending'), false);
   } finally { f.dispose(); }
 });
 

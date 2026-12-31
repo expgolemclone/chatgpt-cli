@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, BusinessAccountError, runChat } from './chat.ts';
 import { profileDeletion } from './profile-deletion.ts';
-import { maintainProfiles } from './profile-maintenance.ts';
+import { maintainProfiles, type LoginObservation } from './profile-maintenance.ts';
 import { accessCooldownMs, checkAccessCooldown, deferAccess } from './browser/access.ts';
 import { AccessBlockedError, AccountUsageLimitError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
@@ -92,7 +92,7 @@ async function startRun(root: string, logs: string, seed: string, startedAt: num
       : `${entry.profile}: not reopened after recent ${entry.reason}.`);
   }
   return {
-    root, logs, seed, startedAt, explicit, logFile, log, isProfileRunning, observed: new Map<Profile, string>(),
+    root, logs, seed, startedAt, explicit, logFile, log, isProfileRunning, observed: new Map<Profile, LoginObservation>(),
     accountLocks: new Map<string, () => Promise<void>>(), usedCases: new Set<string>(),
     offers: new Map<string, number>(), lastVisitEnd: 0, lastSend: 0, lastCompleted: 0, stopReason: '',
   };
@@ -221,14 +221,17 @@ async function visitProfile(run: Run, batch: Batch, visit: Visit, only: boolean)
     throw error;
   } finally {
     await browser.close();
-    if (visit.email) run.observed.set(batch.profile, visit.email);
+    if (visit.email) run.observed.set(batch.profile, { email: visit.email });
   }
 }
 
 function classifyFailure(run: Run, batch: Batch, visit: Visit, error: unknown): Outcome {
   const { profile, details } = batch;
   const { log, explicit, stopReason } = run;
-  if (error instanceof AccountMismatchError) run.observed.delete(profile);
+  if (error instanceof AccountMismatchError) {
+    run.observed.delete(profile);
+    if (error.login && details.session === 1 && !batch.account && !visit.sent) run.observed.set(profile, error.login);
+  }
   if (error instanceof SkipAccountError || error instanceof AccountMismatchError) {
     const reason = error instanceof SkipAccountError ? error.reason : 'account-mismatch';
     log('profile-skipped', { ...details, reason });
@@ -236,7 +239,7 @@ function classifyFailure(run: Run, batch: Batch, visit: Visit, error: unknown): 
     return explicit && error instanceof SkipAccountError ? 'failed' : 'skipped';
   }
   if (error instanceof BusinessAccountError) {
-    if (error.email) run.observed.set(profile, error.email);
+    if (error.email) run.observed.set(profile, { email: error.email });
     log('profile-skipped', { ...details, ...(error.email && { accountId: accountKey(error.email) }), reason: 'business-workspace' });
     console.error(`${profile.name}: skipped because a Business workspace is present.`);
     return 'skipped';
@@ -353,6 +356,9 @@ export async function send(root: string, profileName?: string, seed: string = ra
       if (change.action === 'renamed') {
         run.log('profile-renamed', { profile, profileId, name: change.name });
         console.log(`${profile}: renamed to ${change.name}.`);
+      } else if (change.action === 'canceled') {
+        run.log('profile-deleted', { profile, profileId, reason: 'canceled-workspace' });
+        console.log(`${profile}: deleted the browser profile after reconfirming the login and workspace cancellation.`);
       } else if (change.action === 'duplicate') {
         run.log('profile-deleted', { profile, profileId, reason: 'duplicate-account', keptId: change.kept.id });
         console.log(`${profile}: removed duplicate, kept ${change.kept.name}.`);

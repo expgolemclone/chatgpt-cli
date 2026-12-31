@@ -7,6 +7,7 @@ import { manualVerification } from '../browser/notice.ts';
 import { launchProfile } from '../browser/chromium.ts';
 import { inspectPage, type Inspection } from '../browser/inspect.ts';
 import type { Profile } from '../browser/profiles.ts';
+import type { LoginObservation } from '../profile-maintenance.ts';
 import { observeUsage, type Capture, type Snapshot, type User, type Workspace } from './capture.ts';
 import { readAdminUsage } from './admin.ts';
 
@@ -83,10 +84,10 @@ async function switcher(page: Page, user: User) {
   };
 }
 
-// For duplicate checks and OAuth handoff, with all involved directories locked.
+// For profile maintenance and OAuth handoff, with all involved directories locked.
 // Use a new observation: neither a historical report nor the first selected
 // login tells us whether a profile also contains someone else's session.
-export async function verifySingleLogin(profile: Profile, expectedEmail: string) {
+export async function verifySingleLogin(profile: Profile, expectedEmail: string, expectCanceled = false) {
   const root = dirname(profile.path);
   checkAccessCooldown(root);
   const browser = await launchProfile(profile);
@@ -100,9 +101,10 @@ export async function verifySingleLogin(profile: Profile, expectedEmail: string)
     const inspection = await inspectPage(page, account, origin, options, expectedEmail);
     const capture = usage.current;
     const { user } = capture;
-    if (inspection.status !== 'logged_in' || !user || normal(user.email) !== normal(expectedEmail) ||
-        !account.plan?.settled || account.plan.status !== 200 || !['eligible', 'business'].includes(account.plan.sending)) return;
     const { identity, plan } = account;
+    if (inspection.status !== 'logged_in' || !user || identity?.id !== user.id || normal(user.email) !== normal(expectedEmail) ||
+        !plan?.settled || plan.status !== 200 || plan.sending === 'unknown' ||
+        (plan.sending === 'canceled-workspace') !== expectCanceled) return;
     const menu = await switcher(page, user);
     await assertAccess(page, account, options);
     const spaces = capture.spaces.map(space => space.id).sort();
@@ -360,7 +362,7 @@ async function restoreAccount(session: Session, initial: Selection) {
 }
 
 export async function collectSession(profile: Profile, browser: BrowserSession, progress: Progress,
-  signal: AbortSignal): Promise<{ email: string } | 'canceled-workspace' | 'logged-out'> {
+  signal: AbortSignal): Promise<LoginObservation | 'canceled-workspace' | 'logged-out'> {
   const root = dirname(profile.path);
   const session = observeSession(root, browser, progress, signal);
   const { page, usage, options, requireLogin, selection, change, guard } = session;
@@ -375,12 +377,13 @@ export async function collectSession(profile: Profile, browser: BrowserSession, 
     if (inspection.status === 'logged_out') return 'logged-out';
     if (inspection.status === 'canceled_workspace' && !emailPattern.test(profile.name)) return 'canceled-workspace';
     const login = requireLogin(inspection);
-    if (account.plan?.settled && account.plan.sending === 'canceled-workspace') {
-      if (!emailPattern.test(profile.name) || normal(profile.name) === normal(login.user.email)) {
-        progress.discover(login.user, []);
-        return 'canceled-workspace';
-      }
-      progress.note('解約を確認しましたが, プロファイル名とログインが異なるため削除しませんでした');
+    const { email, id: userId } = login.user;
+    const mismatch = emailPattern.test(profile.name) && normal(profile.name) !== normal(email);
+    const sending = account.plan?.settled && account.plan.status === 200 ? account.plan.sending : 'unknown';
+    if (sending === 'canceled-workspace') {
+      progress.discover(login.user, []);
+      // No workspace selection is needed. Maintenance must confirm this login in a new Edge process.
+      return mismatch ? { email, userId, canceled: true } : 'canceled-workspace';
     }
     const initial = await selection(login);
     const others = await visitAccount(session, initial);
@@ -396,7 +399,7 @@ export async function collectSession(profile: Profile, browser: BrowserSession, 
         await restoreAccount(session, initial);
       }
     }
-    return { email: login.user.email };
+    return mismatch && !others.length && sending !== 'unknown' ? { email, userId, canceled: false } : { email };
   } catch (error) {
     if (signal.aborted && !account.block && !account.challengeLimit) signal.throwIfAborted();
     throw accessBlock(account, 'usage', error) ?? error;
