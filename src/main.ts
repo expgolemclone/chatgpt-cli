@@ -127,7 +127,8 @@ const commands: Record<string, Command> = {
     },
     subcommands: {
       authorize: {
-        description: 'Open Pi OAuth in one closed Edge profile using its ID, name and authorization URL from JSON stdin.',
+        description: 'Verify the selected Edge login and open the OpenAI authorization requested by Pi.',
+        notes: 'Start from /accounts repair in Pi. The caller sends the ID, name and URL as one JSON line, then replies open to verified.',
         async run(root) {
           await assertStandardUser();
           const { authorizeProfile } = await import('./browser/authorize.ts');

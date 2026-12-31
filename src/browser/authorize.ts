@@ -1,3 +1,4 @@
+import { createInterface } from 'node:readline';
 import { checkAccessCooldown } from './access.ts';
 import { emailPattern } from './account.ts';
 import { openProfile } from './chromium.ts';
@@ -22,38 +23,49 @@ function authorizationUrl(value: unknown): string {
   return url.href;
 }
 
-export async function authorizeProfile(root: string) {
-  let id: string, name: string, url: string;
+function parseRequest(input: unknown) {
   try {
-    if (process.stdin.isTTY) throw new Error();
-    let input = '';
-    for await (const chunk of process.stdin.setEncoding('utf8')) {
-      input += chunk;
-      if (input.length > 16384) throw new Error();
-    }
+    if (typeof input !== 'string' || input.length > 16384) throw new Error();
     const request = JSON.parse(input);
     if (typeof request.name !== 'string' || !emailPattern.test(request.name) ||
         typeof request.id !== 'string' || !/^[0-9a-f]{32}$/.test(request.id)) throw new Error();
-    id = request.id;
-    name = request.name;
-    url = authorizationUrl(request.url);
+    return { id: request.id, name: request.name, url: authorizationUrl(request.url) };
   } catch {
     throw new Error('Expected a dedicated profile and OpenAI authorization request on stdin.');
   }
-  const profile = listProfiles(root).find(p => p.id === id && p.name === name);
-  if (!profile) throw new Error('Profile changed. Check the selected login.');
-  const release = await tryAcquirePathLock(profile.path);
-  if (!release) throw new Error('Profile in use.');
+}
+
+export async function authorizeProfile(root: string) {
+  if (process.stdin.isTTY) throw new Error('Start authorization from Pi.');
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const lines = input[Symbol.asyncIterator]();
+  let release;
   try {
+    const { id, name, url } = parseRequest((await lines.next()).value);
+    const profile = listProfiles(root).find(p => p.id === id && p.name === name);
+    if (!profile) throw new Error('Profile changed. Check the selected login.');
+    release = await tryAcquirePathLock(profile.path);
+    if (!release) throw new Error('Profile in use.');
     checkAccessCooldown(root);
     assertIdentity(profile);
     if (isProfileRunning(profile)) throw new Error('Profile already open.');
     // A directory name or a previous usage report cannot prove who is signed in now.
     if (!await verifySingleLogin(profile, name)) throw new Error('Could not verify a single matching ChatGPT login.');
+    // Reconfirm that the Pi dialog is still waiting after the live browser check.
+    console.log('verified');
+    const timer = setTimeout(() => input.close(), 10_000);
+    try {
+      if ((await lines.next()).value !== 'open') throw new Error('Authorization canceled.');
+    } finally {
+      clearTimeout(timer);
+    }
     checkAccessCooldown(root);
+    assertIdentity(profile);
     if (isProfileRunning(profile)) throw new Error('Profile already open.');
     await openProfile(profile, url);
   } finally {
-    await release();
+    input.close();
+    process.stdin.destroy();
+    await release?.();
   }
 }

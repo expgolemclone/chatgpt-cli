@@ -301,7 +301,10 @@ function parallelCli() {
       stdio: ['pipe', 'pipe', 'pipe'], timeout: 15_000,
       env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...extra },
     });
-    child.stdin.end(input);
+    if (input && !extra.CANCEL) {
+      child.stdin.write(input + '\n');
+      child.stdout.once('data', chunk => child.stdin.end(String(chunk).trim() === 'verified' ? 'open\n' : ''));
+    } else child.stdin.end(input);
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -336,6 +339,9 @@ test('OAuth handoff requires a matching closed profile and a loopback-bound Open
     const mismatch = await start(['profiles', 'authorize'], { MISMATCH: '1' }, JSON.stringify({ id, name, url })).done;
     assert.equal(mismatch.status, 1);
     assert.match(mismatch.stderr, /single matching/);
+    const cancel = await start(['profiles', 'authorize'], { CANCEL: '1' }, JSON.stringify({ id, name, url })).done;
+    assert.equal(cancel.status, 1);
+    assert.match(cancel.stderr, /canceled/);
     assert.equal(existsSync(trace), false);
     const result = await run({});
     assert.equal(result.status, 0, result.stderr);

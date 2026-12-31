@@ -83,7 +83,7 @@ async function switcher(page: Page, user: User) {
   };
 }
 
-// Called only for possible duplicates, with all involved directories locked.
+// For duplicate checks and OAuth handoff, with all involved directories locked.
 // Use a new observation: neither a historical report nor the first selected
 // login tells us whether a profile also contains someone else's session.
 export async function verifySingleLogin(profile: Profile, expectedEmail: string) {
