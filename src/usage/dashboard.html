@@ -142,7 +142,7 @@ function pair(key, value) {
   line.append(el('small',key),el('span',fmt(value)));
   return line;
 }
-const labels = {previous:'前回値',waiting:'待機中',loading:'取得中',running:'巡回中',done:'取得済み',disabled:'無効',failed:'取得失敗',busy:'使用中',stopped:'中断'};
+const labels = {previous:'前回値',waiting:'待機中',loading:'取得中',running:'巡回中',done:'取得済み',deleted:'解約確認により削除済み',disabled:'無効',failed:'取得失敗',busy:'使用中',stopped:'中断'};
 const live = report.rows.filter(r => r.state === 'done');
 const complete = report.profiles.filter(p => !['waiting','running','stopped'].includes(p.state)).length;
 const verifying = report.profiles.filter(p => p.state==='running' && p.verifyBy && p.verifyBy>Date.now());

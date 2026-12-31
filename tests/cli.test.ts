@@ -181,8 +181,11 @@ function parallelCli() {
   };
   const browserFixture = `
     import { EventEmitter } from 'node:events';
-    import { appendFileSync } from 'node:fs';
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    globalThis.closed = new Set();
     export async function assertStandardUser() {}
+    export async function openUsageReport() { throw new Error('Unexpected report window'); }
     export async function openProfile(profile, url) {
       appendFileSync(process.env.TRACE, JSON.stringify({ event: 'open', name: profile.name, url }) + '\\n');
     }
@@ -194,6 +197,32 @@ function parallelCli() {
           setDefaultTimeout() {},
           mainFrame() { return this; },
           async goto(url) {
+            if (url.endsWith('/settings/usage')) {
+              const hidden = { or() { return this }, filter() { return this }, first() { return this },
+                isVisible: () => false, evaluateAll: () => [] };
+              Object.assign(this, { url: () => url, isClosed: () => false, title: () => '', frames: () => [],
+                getByText: () => hidden, locator: () => hidden, getByRole: () => hidden });
+              const respond = (path, body) => {
+                const request = { url: () => new URL(path || url, url).href, isNavigationRequest: () => !path,
+                  frame: () => this, headers: () => ({}), method: () => 'GET' };
+                this.emit('request', request);
+                this.emit('response', { ...request, request: () => request, status: () => 200, ok: () => true,
+                  json: async () => body });
+              };
+              respond('', {});
+              respond('/backend-api/me', { id: profile.id, email: 'owner@example.test' });
+              // No selected workspace or usage response is available after cancellation.
+              const path = '/backend-api/accounts/check/v4';
+              const account = { structure: 'workspace', is_deactivated: true, account_id: 'org' };
+              respond(path, { accounts: {
+                org: { account, entitlement: { has_active_subscription: false },
+                  last_active_subscription: { will_renew: false, cancellation_outcome: 'deactivate' } },
+              } });
+              await Promise.resolve();
+              if (profile.name === 'superseded') respond(path, { accounts: { org: { account } } });
+              if (profile.name === 'switched') respond('/backend-api/me', { id: 'other', email: 'other@example.test' });
+              return;
+            }
             this.emit('response', {
               url: () => url, request: () => ({ isNavigationRequest: () => true }), frame: () => this,
               status: () => 403, ok: () => false, headers: () => ({ 'retry-after': process.env.RETRY_AFTER }),
@@ -201,13 +230,20 @@ function parallelCli() {
             throw new Error('Navigation interrupted');
           },
         }),
-        close: async () => { appendFileSync(process.env.TRACE, JSON.stringify({ event: 'close', name: profile.name }) + '\\n'); },
+        close: async () => {
+          appendFileSync(process.env.TRACE, JSON.stringify({ event: 'close', name: profile.name }) + '\\n');
+          if (profile.name === 'close-failed') throw new Error('close failed');
+          if (profile.name === 'replaced') writeFileSync(join(profile.path, '.chatgpt-cli-id'), '0'.repeat(32));
+          globalThis.closed.add(profile.name);
+        },
       };
     }
   `;
   const processesFixture = `
+    export function browserHeadroom() { return 8 * 1024 ** 3; }
     export function isProfileRunning(profile) {
-      return JSON.parse(process.env.IN_USE || '[]').includes(profile.name);
+      return JSON.parse(process.env.IN_USE || '[]').includes(profile.name) ||
+        (profile.name === 'reopened' && globalThis.closed.has(profile.name));
     }
   `;
   const chatFixture = `
@@ -237,8 +273,8 @@ function parallelCli() {
     })};
     registerHooks({
       resolve(specifier, context, next) {
-        if (specifier === './browser/chromium.ts' || specifier === './chromium.ts') return { url: 'fixture:browser', shortCircuit: true };
-        if (specifier === './browser/processes.ts' || specifier === './processes.ts') return { url: 'fixture:processes', shortCircuit: true };
+        if (specifier.endsWith('/chromium.ts')) return { url: 'fixture:browser', shortCircuit: true };
+        if (specifier.endsWith('/processes.ts')) return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(imageUrl)}) return { url: 'fixture:chat', shortCircuit: true };
         return next(specifier, context);
       },
@@ -266,6 +302,38 @@ function parallelCli() {
   };
   return { temporary, root, trace, start, waitFor };
 }
+
+test('usage deletes a confirmed cancellation only after a safe close and drops stale memberships', async () => {
+  const { temporary, root, start } = parallelCli();
+  try {
+    const profile = createNamedProfile(root, 'Owner@example.test');
+    const file = join(dirname(root), 'usage.html');
+    const row = { user: { id: 'old' }, space: { id: 'org' }, profiles: [profile.name], data: {} };
+    const saved = { rows: [row], profiles: [], notices: [] };
+    writeFileSync(file, '<script id="report" type="application/json">' + JSON.stringify(saved) + '</script>');
+    const run = () => start(['usage', '--no-open']).done;
+    const result = await run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /deleted .*canceled workspace/);
+    assert.match(result.stdout, /0 unavailable profiles, .*0 unconfirmed candidates/);
+    assert.equal(existsSync(profile.path), false);
+    const report = readFileSync(file, 'utf8');
+    assert.match(report, /"state":"deleted"/);
+    assert.match(report, /"rows":\[\]/);
+
+    const keep = ['other@example.test', 'close-failed', 'reopened', 'replaced', 'superseded', 'switched']
+      .map(name => createNamedProfile(root, name));
+    const failed = await run();
+    assert.equal(failed.status, 1, failed.stderr);
+    for (const p of keep) assert.ok(existsSync(p.path), p.name);
+    const retained = readFileSync(file, 'utf8');
+    assert.match(failed.stderr, /プロファイル名とログインが異なるため削除しませんでした/);
+    assert.match(retained, /読込中にアカウントが変化しました/);
+    assert.match(retained, /"state":"busy"/);
+    assert.match(retained, /専用 Edge の終了を確認できません/);
+    assert.match(retained, /プロファイルを削除できませんでした/);
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
 
 test('parallel login, open, profiles check, and image commands coordinate per profile without global blocking', async () => {
   const { temporary, root, trace, start, waitFor } = parallelCli();

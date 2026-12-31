@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { AccessStateError, checkAccessCooldown, deferAccess } from '../browser/access.ts';
 import { AccessBlockedError, emailPattern } from '../browser/account.ts';
 import { openUsageReport } from '../browser/chromium.ts';
-import { assertIdentity, assertProfileDirectory, listProfiles, type Profile } from '../browser/profiles.ts';
+import { assertIdentity, assertProfileDirectory, listProfiles, removeProfile, type Profile } from '../browser/profiles.ts';
 import { accountKey, readSendHistory } from '../storage/history.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
 import { tryAcquirePathLock } from '../storage/lock.ts';
@@ -16,7 +16,7 @@ interface Row {
   data?: Snapshot;
 }
 interface Visit {
-  name: string; state: 'waiting' | 'running' | 'done' | 'busy' | 'failed' | 'stopped';
+  name: string; state: 'waiting' | 'running' | 'done' | 'deleted' | 'busy' | 'failed' | 'stopped';
   notes: string[];
   verifyBy?: number;
 }
@@ -114,7 +114,10 @@ export function tracker(report: Report, visit: Visit, candidates: Map<string, st
       else delete visit.verifyBy;
       update(true);
     },
-    note(message) { visit.notes.push(message); },
+    note(message) {
+      visit.notes.push(message);
+      console.error(`${visit.name}: ${message}`);
+    },
   };
 }
 
@@ -166,8 +169,25 @@ async function collectProfiles(root: string, profiles: Profile[], report: Report
           }
           return;
         }
-        await collectProfile(profile, tracker(report, visit, candidates, update), stop);
-        visit.state = 'done';
+        const result = await collectProfile(profile, tracker(report, visit, candidates, update), stop);
+        if (result === 'canceled-workspace') {
+          // The owned Edge has closed, but a user can reopen the directory while we hold the CLI lock.
+          stop.signal.throwIfAborted();
+          checkAccessCooldown(root);
+          if (isProfileRunning(profile)) {
+            visit.state = 'busy';
+            continue;
+          }
+          try { removeProfile(profile); }
+          catch {
+            visit.state = 'failed';
+            visit.notes.push('解約を確認しましたが, プロファイルを削除できませんでした');
+            continue;
+          }
+          visit.state = 'deleted';
+          for (const row of report.rows) row.profiles = row.profiles.filter(name => name !== profile.name);
+          console.log(`${profile.name}: deleted the browser profile with a canceled workspace.`);
+        } else visit.state = 'done';
       } catch (error) {
         visit.state = 'failed';
         if (error instanceof AccessBlockedError) {
@@ -201,7 +221,7 @@ async function collectProfiles(root: string, profiles: Profile[], report: Report
 function summarize(report: Report) {
   const done = report.rows.filter(r => r.state === 'done');
   const users = new Set(done.map(r => r.user.id)).size;
-  const failed = report.profiles.filter(p => p.state !== 'done').length;
+  const failed = report.profiles.filter(p => p.state !== 'done' && p.state !== 'deleted').length;
   const partial = done.filter(r => r.data?.issues.length || r.data?.details.admin?.status).length;
   console.log(`${users} accounts, ${done.length}/${report.rows.length} memberships, ${failed} unavailable profiles, ` +
     `${partial} with incomplete details, ${report.unmatched.length} unconfirmed candidates, ` +

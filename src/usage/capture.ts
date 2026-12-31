@@ -89,6 +89,7 @@ export function source(url: URL): string | undefined {
 
 export class Capture {
   user?: User;
+  identityChanged = false;
   selected = '';
   private chat: Workspace[] = [];
   private codex: Workspace[] = [];
@@ -107,6 +108,7 @@ export class Capture {
     if (!this.isCurrent(key, workspace, sequence)) return;
     if (key === 'me') {
       if (this.user && (this.user.id !== data.id || this.user.email !== data.email)) {
+        this.identityChanged = true;
         this.details.clear();
         this.selected = '';
         this.chat = [];

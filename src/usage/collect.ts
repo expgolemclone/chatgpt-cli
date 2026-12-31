@@ -83,7 +83,8 @@ async function switcher(page: Page, user: User) {
   };
 }
 
-type Selection = { user: User; space: Workspace; capture: Capture };
+type Login = { user: User; capture: Capture };
+type Selection = Login & { space: Workspace };
 
 async function readUsage(page: Page, c: Capture, guard: () => void, signal: AbortSignal): Promise<Snapshot> {
   if (new URL(page.url()).pathname !== usagePath) {
@@ -132,12 +133,13 @@ async function readUsage(page: Page, c: Capture, guard: () => void, signal: Abor
 }
 
 /** One isolated, locked Edge profile. Only the site's own menus change account and workspace. */
-export async function collectProfile(profile: Profile, progress: Progress, stop: AbortController): Promise<void> {
+export async function collectProfile(profile: Profile, progress: Progress, stop: AbortController) {
   const browser = await launchProfile(profile).catch(() => { throw new VisitError('専用 Edge を起動できません'); });
   let collected = false;
   try {
-    await collectSession(dirname(profile.path), browser, progress, stop.signal);
+    const result = await collectSession(profile, browser, progress, stop.signal);
     collected = true;
+    return result;
   } catch (error) {
     // Stop other workers before waiting for the owned browser to exit.
     if (error instanceof AccessBlockedError) stop.abort();
@@ -169,18 +171,25 @@ function observeSession(root: string, browser: BrowserSession, progress: Progres
     if (account.block || account.challengeLimit) throw accessBlock(account, 'usage', null)!;
     if (new URL(page.url()).origin !== origin) throw new VisitError('ログインが必要です');
   };
-  const selection = async (): Promise<Selection> => {
+  const inspect = async (): Promise<Login> => {
     const result = await inspectPage(page, account, origin, options);
     if (result.status === 'logged_out') throw new VisitError('未ログイン');
     guard();
     const capture = usage.current;
+    const { user } = capture;
+    if (result.status !== 'logged_in' || !user || result.email_address !== user.email) {
+      throw new VisitError('ログインまたは所属先を確認できません');
+    }
+    return { user, capture };
+  };
+  const selection = async ({ user, capture }: Login): Promise<Selection> => {
     const deadline = Date.now() + 3000;
-    while (!(capture.active && capture.user) && Date.now() < deadline && result.status === 'logged_in') {
+    while (!capture.active && Date.now() < deadline) {
       guard();
       await setTimeout(100, undefined, { signal });
     }
-    const { user, active } = capture;
-    if (capture !== usage.current || !user || result.email_address !== user.email || !active) {
+    const { active } = capture;
+    if (capture !== usage.current || capture.user?.id !== user.id || capture.user.email !== user.email || !active) {
       throw new VisitError('ログインまたは所属先を確認できません');
     }
     return { user, space: active, capture };
@@ -196,11 +205,11 @@ function observeSession(root: string, browser: BrowserSession, progress: Progres
       activate(entry.item),
     ]);
     await navigation.waitForLoadState('domcontentloaded', { timeout: 20_000 });
-    const next = await selection();
+    const next = await selection(await inspect());
     if (normal(next.user.email) !== address || (id && next.space.id !== id)) throw new VisitError('切替先の照合に失敗');
     return next;
   };
-  return { root, browser, page, progress, options, usage, guard, selection, change };
+  return { root, browser, page, progress, options, usage, guard, inspect, selection, change };
 }
 
 type Session = ReturnType<typeof observeSession>;
@@ -311,15 +320,27 @@ async function restoreAccount(session: Session, initial: Selection) {
   }
 }
 
-export async function collectSession(root: string, browser: BrowserSession, progress: Progress, signal: AbortSignal): Promise<void> {
+export async function collectSession(profile: Profile, browser: BrowserSession, progress: Progress,
+  signal: AbortSignal): Promise<'done' | 'canceled-workspace'> {
+  const root = dirname(profile.path);
   const session = observeSession(root, browser, progress, signal);
-  const { page, usage, selection, change, guard } = session;
+  const { page, usage, inspect, selection, change, guard } = session;
   const { account } = usage;
   try {
     signal.throwIfAborted();
     checkAccessCooldown(root);
     await page.goto(origin + usagePath, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    const initial = await selection();
+    // Only the original login can authorize deletion. A canceled workspace may have no selectable usage page.
+    const login = await inspect();
+    if (account.plan?.settled && account.plan.sending === 'canceled-workspace') {
+      if (login.capture.identityChanged) throw new VisitError('読込中にアカウントが変化しました');
+      if (!emailPattern.test(profile.name) || normal(profile.name) === normal(login.user.email)) {
+        progress.discover(login.user, []);
+        return 'canceled-workspace';
+      }
+      progress.note('解約を確認しましたが, プロファイル名とログインが異なるため削除しませんでした');
+    }
+    const initial = await selection(login);
     const others = await visitAccount(session, initial);
     for (const address of others) if (emailPattern.test(address)) progress.candidate(address);
     for (const other of others) {
@@ -333,6 +354,7 @@ export async function collectSession(root: string, browser: BrowserSession, prog
         await restoreAccount(session, initial);
       }
     }
+    return 'done';
   } catch (error) {
     if (signal.aborted && !account.block && !account.challengeLimit) signal.throwIfAborted();
     throw accessBlock(account, 'usage', error) ?? error;

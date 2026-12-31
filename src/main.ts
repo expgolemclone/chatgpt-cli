@@ -103,6 +103,8 @@ const commands: Record<string, Command> = {
     notes: [
       'Use a non-elevated terminal. Busy profiles are reported, not closed. Running usage again opens the current report.',
       'Reads Usage and Analytics in up to five dedicated Edge profiles at once. Restores the initial selection after switching.',
+      'A confirmed workspace cancellation on the initial login deletes the dedicated profile and its data, even if another workspace is active.',
+      'Scheduled cancellations, personal cancellations and mismatched profile emails do not trigger deletion.',
       'The private report in %LOCALAPPDATA%/chatgpt-cli/usage.html includes email addresses, usage and plan details.',
     ].join('\n'),
     async run(root, { 'no-open': noOpen }) {

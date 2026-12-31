@@ -143,7 +143,9 @@ test('the switcher visits both logins, separates a shared team and restores each
         } });
         return route.fulfill({ json: {} });
       });
-      await collectSession(f.root, browser, tracker(report, report.profiles[0]!, new Map(), () => {}), new AbortController().signal);
+      const progress = tracker(report, report.profiles[0]!, new Map(), () => {});
+      const result = await collectSession(f.profile, browser, progress, new AbortController().signal);
+      assert.equal(result, 'done');
       assert.deepEqual(changes, ['a:home-a', 'a:org', 'a:home-a', 'b:home-b', 'b:org', 'b:home-b', 'a:home-a']);
       assert.equal(report.rows.length, 4);
       assert.deepEqual(report.rows.filter(r => r.space.id === 'org').map(r => r.data?.usage.credits),
