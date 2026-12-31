@@ -61,6 +61,25 @@ export function assertIdentity(profile: Profile): void {
   }
 }
 
+export function profileEmailPath(root: string, email: string): string {
+  // Server-provided email addresses are not necessarily valid Windows file names.
+  if (!/^[^@\\/<>:"|?*\s\p{Cc}]+@[^@\\/<>:"|?*\s\p{Cc}]+$/u.test(email) || email.endsWith('.') ||
+      /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(email) || email.length > 254) {
+    throw new Error('Email cannot be used as a profile name.');
+  }
+  return join(root, email);
+}
+
+export function renameProfile(profile: Profile, email: string): Profile {
+  const path = profileEmailPath(dirname(profile.path), email);
+  assertIdentity(profile);
+  if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('Profile name already in use.');
+  renameSync(profile.path, path);
+  const renamed = { ...profile, name: email, path };
+  assertIdentity(renamed);
+  return renamed;
+}
+
 export function removeProfile(profile: Profile): void {
   assertIdentity(profile);
   rmSync(profile.path, { recursive: true, maxRetries: 10, retryDelay: 200 });

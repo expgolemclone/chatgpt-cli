@@ -5,6 +5,7 @@ import { AccessBlockedError, emailPattern } from '../browser/account.ts';
 import { openUsageReport } from '../browser/chromium.ts';
 import { assertIdentity, assertProfileDirectory, listProfiles, removeProfile, type Profile } from '../browser/profiles.ts';
 import { accountKey, readSendHistory } from '../storage/history.ts';
+import { maintainProfiles } from '../profile-maintenance.ts';
 import { readRegularFile, replaceRegularFile } from '../storage/files.ts';
 import { tryAcquirePathLock } from '../storage/lock.ts';
 import type { Snapshot, User, Workspace } from './capture.ts';
@@ -134,6 +135,7 @@ function finish(report: Report) {
 
 async function collectProfiles(root: string, profiles: Profile[], report: Report, update: (force?: boolean) => void) {
   const candidates = inventory(dirname(root), profiles, report.notices);
+  const observed = new Map<Profile, string>();
   report.unmatched = [...candidates.values()];
   const stop = new AbortController();
   const { browserHeadroom, isProfileRunning } = await import('../browser/processes.ts');
@@ -188,7 +190,10 @@ async function collectProfiles(root: string, profiles: Profile[], report: Report
           for (const row of report.rows) row.profiles = row.profiles.filter(name => name !== profile.name);
           const reason = result === 'logged-out' ? 'signed-out browser profile' : 'browser profile with a canceled workspace';
           console.log(`${profile.name}: deleted the ${reason}.`);
-        } else visit.state = 'done';
+        } else {
+          observed.set(profile, result.email);
+          visit.state = 'done';
+        }
       } catch (error) {
         visit.state = 'failed';
         if (error instanceof AccessBlockedError) {
@@ -213,6 +218,34 @@ async function collectProfiles(root: string, profiles: Profile[], report: Report
     }
   }
   const results = await Promise.allSettled(Array.from({ length: workers }, worker));
+  if (!stop.signal.aborted) {
+    try {
+      await maintainProfiles(root, observed, change => {
+        const name = change.profile.name;
+        const visit = report.profiles.find(p => p.name === name)!;
+        if (change.action === 'kept') {
+          visit.notes.push(change.reason);
+          console.error(`${name}: kept, ${change.reason}.`);
+          return;
+        }
+        if (change.action === 'renamed') {
+          visit.name = change.name;
+          console.log(`${name}: renamed to ${change.name}.`);
+        } else {
+          visit.state = 'deleted';
+          visit.notes.push('重複のため削除');
+          console.log(`${name}: removed duplicate, kept ${change.kept.name}.`);
+        }
+        for (const row of report.rows) {
+          row.profiles = row.profiles.flatMap(p => p !== name ? p : change.action === 'renamed' ? change.name : []);
+        }
+      });
+    } catch (error) {
+      if (!(error instanceof AccessBlockedError || error instanceof AccessStateError)) throw error;
+      report.notices.push('アクセス制限のためプロファイル整理を中止しました');
+      process.exitCode = 1;
+    }
+  }
   finish(report);
   update(true);
   const rejected = results.find(r => r.status === 'rejected');

@@ -57,7 +57,8 @@ function fixture() {
         throw new access.AccessBlockedError({ status: 429, path: '/', retryAt: Number(process.env.FIXTURE_RETRY_AT) });
       }
       if (process.env.FIXTURE_MISMATCH === page.name) throw new AccountMismatchError('account changed');
-      if (process.env.FIXTURE_BUSINESS === page.name) throw new BusinessAccountError('business');
+      if (process.env.FIXTURE_BUSINESS === page.name) throw new BusinessAccountError('business',
+        JSON.parse(process.env.FIXTURE_ACCOUNTS || '{}')[page.name]);
       if (process.env.FIXTURE_LOGOUT === page.name) throw new LoginRequiredError('signed out');
       if (process.env.FIXTURE_CANCELED === page.name) throw new CanceledWorkspaceError('canceled workspace');
       if (process.env.FIXTURE_UNCERTAIN === page.name) throw new Error('sign-in uncertain');
@@ -105,6 +106,7 @@ function fixture() {
           return { url: 'fixture:edge', shortCircuit: true };
         }
         if (specifier === './browser/processes.ts' || specifier === './processes.ts') return { url: 'fixture:processes', shortCircuit: true };
+        if (specifier === './usage/collect.ts') return { url: 'fixture:verify', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(sendUrl)}) return { url: 'fixture:chat', shortCircuit: true };
         if (specifier === 'node:timers/promises' && context.parentURL === ${JSON.stringify(sendUrl)}) {
           return { url: 'fixture:pacing', shortCircuit: true };
@@ -112,6 +114,8 @@ function fixture() {
         return next(specifier, context);
       },
       load(url, context, next) {
+        if (url === 'fixture:verify') return { format: 'module', shortCircuit: true,
+          source: "export async function verifySingleLogin(profile) {return JSON.parse(process.env.FIXTURE_LOGINS || '{}')[profile.name]}" };
         const sources = ${JSON.stringify({ 'fixture:edge': edge, 'fixture:processes': processes, 'fixture:chat': chat, 'fixture:pacing': pacing })};
         return Object.hasOwn(sources, url) ? { format: 'module', source: sources[url], shortCircuit: true } : next(url, context);
       },
@@ -151,6 +155,69 @@ async function waitFor(path: string) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
 }
+
+test('after send, rename the verified keeper before deleting a single-login duplicate, including Business', () => {
+  const f = fixture();
+  try {
+    const first = createNamedProfile(f.root, '未ログイン-004');
+    const second = createNamedProfile(f.root, '未ログイン-006');
+    const account = 'owner@example.test';
+    const login = { user: 'same', spaces: ['one', 'two'] };
+    const env = {
+      FIXTURE_ACCOUNTS: JSON.stringify({ [first.name]: account, [second.name]: account.toUpperCase() }),
+      FIXTURE_LOGINS: JSON.stringify({ [first.name]: login, [second.name]: login }),
+      FIXTURE_PLANS: JSON.stringify({ [second.name]: 'plus' }), FIXTURE_BUSINESS: first.name,
+    };
+    assert.equal(f.run(['send', '--dry-run'], env).status, 0);
+    assert.ok(existsSync(first.path) && existsSync(second.path));
+    for (const other of [null, { ...login, user: 'other' }, { ...login, spaces: ['other'] }]) {
+      const checked = f.run(['send'], { ...env,
+        FIXTURE_LOGINS: JSON.stringify({ [first.name]: login, [second.name]: other }) });
+      assert.match(checked.stderr, /duplicate-not-confirmed/);
+      assert.ok(existsSync(first.path) && existsSync(second.path));
+      // Recheck the Business profile on each independent run.
+      rmSync(f.logs, { recursive: true });
+    }
+    const result = f.run(['send'], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(f.root, account, '.chatgpt-cli-id'), 'utf8').trim(), first.id);
+    assert.equal(existsSync(first.path) || existsSync(second.path), false);
+    assert.deepEqual(f.records().filter(r => r.event === 'profile-renamed' || r.event === 'profile-deleted')
+      .map(r => [r.event, r.profileId]), [['profile-renamed', first.id], ['profile-deleted', second.id]]);
+  } finally { f.dispose(); }
+});
+
+test('send keeps an existing email-named profile and never overwrites or merges an uncertain directory', () => {
+  const f = fixture();
+  try {
+    const account = 'keeper@example.test';
+    const named = createNamedProfile(f.root, account);
+    const other = createNamedProfile(f.root, '未ログイン-006');
+    const login = { user: 'same', spaces: ['one'] };
+    const env = { FIXTURE_ACCOUNTS: JSON.stringify({ [other.name]: account, [account]: account }),
+      FIXTURE_LOGINS: JSON.stringify({ [other.name]: login, [account]: login }) };
+    const targeted = f.run(['send', '--profile', other.name], env);
+    assert.match(targeted.stderr, /name-in-use/);
+    assert.ok(existsSync(named.path) && existsSync(other.path));
+    const result = f.run(['send'], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(named.path, '.chatgpt-cli-id'), 'utf8').trim(), named.id);
+    assert.equal(existsSync(other.path), false);
+  } finally { f.dispose(); }
+});
+
+test('a server email cannot escape the profile collection or move a busy or replaced profile', () => {
+  for (const option of ['invalid', 'FIXTURE_IN_USE_AFTER_CLOSE', 'FIXTURE_CHANGE_ID', 'FIXTURE_CLOSE_FAIL']) {
+    const f = fixture();
+    try {
+      const profile = createNamedProfile(f.root, '未ログイン-001');
+      const email = option === 'invalid' ? '../escape@example.test' : 'owner@example.test';
+      f.run(['send'], { [option]: profile.name, FIXTURE_ACCOUNTS: JSON.stringify({ [profile.name]: email }) });
+      assert.ok(existsSync(profile.path), option);
+      assert.equal(existsSync(join(f.root, email)), false);
+    } finally { f.dispose(); }
+  }
+});
 
 test('expired business observations are checked again, and confirmed signed-out profiles are deleted', () => {
   const f = fixture();

@@ -106,6 +106,7 @@ const commands: Record<string, Command> = {
       'Reads Usage and Analytics in up to five dedicated Edge profiles at once. Restores the initial selection after switching.',
       'Confirmed sign-out or workspace cancellation on the initial login deletes the dedicated profile and its data, even if another workspace is active.',
       'Scheduled cancellations, personal cancellations and mismatched profile emails do not trigger deletion.',
+      'Renames verified placeholder profiles to their email. Removes duplicates after checking the sole login and memberships.',
       'The private report in %LOCALAPPDATA%/chatgpt-cli/usage.html includes email addresses, usage and plan details.',
     ].join('\n'),
     async run(root, { 'no-open': noOpen }) {
@@ -152,6 +153,7 @@ const commands: Record<string, Command> = {
       'Each profile gets 5 sessions of 5 questions on engineering, data systems, Codex, API costs, and ChatGPT Business. Visits and submissions are spaced by at least 30 seconds plus jitter.',
       'Deletes dedicated browser profiles and their data on confirmed sign-out or confirmed workspace cancellation, even if another workspace is active.',
       'Scheduled cancellations and personal plan cancellations do not qualify. In-use and uncertain profiles are kept.',
+      'Renames verified placeholder profiles to their email. Removes duplicates after checking the sole login and memberships.',
       'Only personal Free and Plus accounts without an active Business, Team or Enterprise workspace are eligible, even with --profile.',
       'Before each message, select Instant or turn off Thinking on Free. Free without a control uses its default. Unconfirmed settings stop that profile.',
       'A new trial or discount pauses sending for 60 seconds. Review in Edge to stay paused until you continue. The same offer is shown once per account per 24 hours.',

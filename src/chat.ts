@@ -26,6 +26,7 @@ export interface ChatOptions extends AccessOptions {
   readyTimeoutMs?: number;
   answerTimeoutMs?: number;
   expectedEmail?: string;
+  onIdentity?: (email: string) => void;
   beforeRequest?: () => void;
   beforeSend?: () => Promise<void>;
   nextSession?: () => Promise<Prompt[] | undefined>;
@@ -107,6 +108,9 @@ function observeChat(page: Page, options: ChatOptions, image: ImageTurn | undefi
       if (inspection.state !== 'plus') throw new ProfileNotReadyError('Personal Plus is not confirmed; check the selected account.');
     } else {
       if (plan.sending === 'canceled-workspace') throw new CanceledWorkspaceError('Workspace cancellation confirmed.');
+      if (!expectedEmail && (plan.sending === 'business' || plan.sending === 'eligible')) {
+        options.onIdentity?.(identity.email);
+      }
       if (plan.sending === 'business') {
         throw new BusinessAccountError('Business account detected; this profile will be skipped.', identity.email);
       }

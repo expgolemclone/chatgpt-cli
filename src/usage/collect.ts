@@ -1,7 +1,7 @@
 import { dirname } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { Locator, Page } from 'playwright';
-import { checkAccessCooldown } from '../browser/access.ts';
+import { checkAccessCooldown, deferAccess } from '../browser/access.ts';
 import { AccessBlockedError, accessBlock, assertAccess, emailPattern } from '../browser/account.ts';
 import { manualVerification } from '../browser/notice.ts';
 import { launchProfile } from '../browser/chromium.ts';
@@ -81,6 +81,46 @@ async function switcher(page: Page, user: User) {
       return (space.structure === 'personal' ? personal.test(c.label) : c.label === space.name) ? [i] : [];
     })),
   };
+}
+
+// Called only for possible duplicates, with all involved directories locked.
+// Use a new observation: neither a historical report nor the first selected
+// login tells us whether a profile also contains someone else's session.
+export async function verifySingleLogin(profile: Profile, expectedEmail: string) {
+  const root = dirname(profile.path);
+  checkAccessCooldown(root);
+  const browser = await launchProfile(profile);
+  const { page } = browser;
+  page.setDefaultTimeout(5000);
+  const options = manualVerification(browser);
+  const usage = observeUsage(page, origin, options.onChallenge);
+  const { account } = usage;
+  try {
+    await page.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    const inspection = await inspectPage(page, account, origin, options, expectedEmail);
+    const capture = usage.current;
+    const { user } = capture;
+    if (inspection.status !== 'logged_in' || !user || normal(user.email) !== normal(expectedEmail) ||
+        !account.plan?.settled || account.plan.status !== 200 || !['eligible', 'business'].includes(account.plan.sending)) return;
+    const { identity, plan } = account;
+    const menu = await switcher(page, user);
+    await assertAccess(page, account, options);
+    const spaces = capture.spaces.map(space => space.id).sort();
+    if (usage.current !== capture || capture.identityChanged || capture.user !== user ||
+        identity !== account.identity || plan !== account.plan || !spaces.length ||
+        menu.addresses.length !== 1 || menu.addresses[0] !== normal(user.email)) return;
+    return { user: user.id, spaces };
+  } catch (error) {
+    const blocked = accessBlock(account, 'profile check', error);
+    if (blocked) {
+      await deferAccess(root, blocked.retryAt);
+      throw blocked;
+    }
+    throw error;
+  } finally {
+    usage.dispose();
+    await browser.close();
+  }
 }
 
 type Login = { user: User; capture: Capture };
@@ -320,7 +360,7 @@ async function restoreAccount(session: Session, initial: Selection) {
 }
 
 export async function collectSession(profile: Profile, browser: BrowserSession, progress: Progress,
-  signal: AbortSignal): Promise<'done' | 'canceled-workspace' | 'logged-out'> {
+  signal: AbortSignal): Promise<{ email: string } | 'canceled-workspace' | 'logged-out'> {
   const root = dirname(profile.path);
   const session = observeSession(root, browser, progress, signal);
   const { page, usage, options, requireLogin, selection, change, guard } = session;
@@ -356,7 +396,7 @@ export async function collectSession(profile: Profile, browser: BrowserSession, 
         await restoreAccount(session, initial);
       }
     }
-    return 'done';
+    return { email: login.user.email };
   } catch (error) {
     if (signal.aborted && !account.block && !account.challengeLimit) signal.throwIfAborted();
     throw accessBlock(account, 'usage', error) ?? error;

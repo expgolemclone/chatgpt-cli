@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { AccountMismatchError, BusinessAccountError, runChat } from './chat.ts';
 import { profileDeletion } from './profile-deletion.ts';
+import { maintainProfiles } from './profile-maintenance.ts';
 import { accessCooldownMs, checkAccessCooldown, deferAccess } from './browser/access.ts';
 import { AccessBlockedError, AccountUsageLimitError, emailPattern } from './browser/account.ts';
 import { assertStandardUser, launchProfile } from './browser/chromium.ts';
@@ -38,6 +39,7 @@ interface Batch {
 
 interface Visit {
   sent: boolean;
+  email?: string;
   limit?: { accountId: string | undefined; usageLimitedUntil: string };
 }
 
@@ -90,7 +92,7 @@ async function startRun(root: string, logs: string, seed: string, startedAt: num
       : `${entry.profile}: not reopened after recent ${entry.reason}.`);
   }
   return {
-    root, logs, seed, startedAt, explicit, logFile, log, isProfileRunning,
+    root, logs, seed, startedAt, explicit, logFile, log, isProfileRunning, observed: new Map<Profile, string>(),
     accountLocks: new Map<string, () => Promise<void>>(), usedCases: new Set<string>(),
     offers: new Map<string, number>(), lastVisitEnd: 0, lastSend: 0, lastCompleted: 0, stopReason: '',
   };
@@ -149,10 +151,12 @@ async function runSessions(run: Run, batch: Batch, visit: Visit, browser: Awaite
   };
   startSession();
   await runChat(page, async email => {
+    visit.email = email;
     const account = await reserveAccount(run, batch, email);
     return account.sessions[details.session - 1]!;
   }, {
     ...(expectedEmail && { expectedEmail }),
+    onIdentity: email => { visit.email = email; },
     ...manualVerification(browser, event => log('challenge', { ...details, ...event })),
     beforeRequest: () => checkSharedAccess(run),
     beforeSend: () => waitUntil(Math.max(
@@ -217,12 +221,14 @@ async function visitProfile(run: Run, batch: Batch, visit: Visit, only: boolean)
     throw error;
   } finally {
     await browser.close();
+    if (visit.email) run.observed.set(batch.profile, visit.email);
   }
 }
 
 function classifyFailure(run: Run, batch: Batch, visit: Visit, error: unknown): Outcome {
   const { profile, details } = batch;
   const { log, explicit, stopReason } = run;
+  if (error instanceof AccountMismatchError) run.observed.delete(profile);
   if (error instanceof SkipAccountError || error instanceof AccountMismatchError) {
     const reason = error instanceof SkipAccountError ? error.reason : 'account-mismatch';
     log('profile-skipped', { ...details, reason });
@@ -230,12 +236,14 @@ function classifyFailure(run: Run, batch: Batch, visit: Visit, error: unknown): 
     return explicit && error instanceof SkipAccountError ? 'failed' : 'skipped';
   }
   if (error instanceof BusinessAccountError) {
+    if (error.email) run.observed.set(profile, error.email);
     log('profile-skipped', { ...details, ...(error.email && { accountId: accountKey(error.email) }), reason: 'business-workspace' });
     console.error(`${profile.name}: skipped because a Business workspace is present.`);
     return 'skipped';
   }
   const deletion = profileDeletion(error);
   if (deletion) {
+    run.observed.delete(profile);
     try {
       if (run.isProfileRunning(profile)) throw new Error('Profile is in use; it was not deleted.');
       removeProfile(profile);
@@ -259,6 +267,7 @@ async function nextVisit(run: Run, batch: Batch, only: boolean): Promise<Outcome
   const { profile, details } = batch;
   const { log, explicit, isProfileRunning } = run;
   const visit: Visit = { sent: false };
+  run.observed.delete(profile);
   try {
     if (!batch.release) {
       const release = await tryAcquirePathLock(profile.path);
@@ -339,6 +348,19 @@ export async function send(root: string, profileName?: string, seed: string = ra
         if (run.stopReason) break;
       }
     }
+    if (!run.stopReason) await maintainProfiles(root, run.observed, change => {
+      const { name: profile, id: profileId } = change.profile;
+      if (change.action === 'renamed') {
+        run.log('profile-renamed', { profile, profileId, name: change.name });
+        console.log(`${profile}: renamed to ${change.name}.`);
+      } else if (change.action === 'duplicate') {
+        run.log('profile-deleted', { profile, profileId, reason: 'duplicate-account', keptId: change.kept.id });
+        console.log(`${profile}: removed duplicate, kept ${change.kept.name}.`);
+      } else {
+        run.log('profile-kept', { profile, profileId, reason: change.reason });
+        console.error(`${profile}: kept, ${change.reason}.`);
+      }
+    });
     const remaining = pending.size;
     const skipped = selected.length - completed - failed - remaining;
     run.log('finished', { success: !failed, completed, failed, skipped, remaining });
