@@ -41,6 +41,7 @@ test('the standalone CLI discovers dedicated Edge profiles and validates each co
     const names = profiles.map(profile => profile.name);
     await t.test('preview uses owned profiles and supports an exact case-insensitive name', () => {
       assert.equal(run('profiles').stdout.trimEnd(), names.join('\n'));
+      assert.deepEqual(JSON.parse(run('profiles', '--json').stdout), profiles.map(({ id, name }) => ({ id, name })));
       const result = run('send', '--dry-run', '--seed', 'test-seed');
       assert.equal(result.status, 0, result.stderr);
       const usedCases = new Set<string>();
@@ -280,21 +281,27 @@ function parallelCli() {
     })};
     registerHooks({
       resolve(specifier, context, next) {
+        if (specifier === '../usage/collect.ts' && context.parentURL.endsWith('/browser/authorize.ts')) {
+          return { url: 'fixture:authorize-check', shortCircuit: true };
+        }
         if (specifier.endsWith('/chromium.ts')) return { url: 'fixture:browser', shortCircuit: true };
         if (specifier.endsWith('/processes.ts')) return { url: 'fixture:processes', shortCircuit: true };
         if (specifier === './chat.ts' && context.parentURL === ${JSON.stringify(imageUrl)}) return { url: 'fixture:chat', shortCircuit: true };
         return next(specifier, context);
       },
       load(url, context, next) {
+        if (url === 'fixture:authorize-check') return { format: 'module', shortCircuit: true,
+          source: 'export async function verifySingleLogin() { return !process.env.MISMATCH; }' };
         return Object.hasOwn(sources, url) ? { format: 'module', source: sources[url], shortCircuit: true } : next(url, context);
       },
     });
   `);
-  const start = (args: string[], extra: Record<string, string> = {}) => {
+  const start = (args: string[], extra: Record<string, string> = {}, input = '') => {
     const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, cli, ...args], {
-      stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000,
+      stdio: ['pipe', 'pipe', 'pipe'], timeout: 15_000,
       env: { ...process.env, LOCALAPPDATA: localAppData, TRACE: trace, ...extra },
     });
+    child.stdin.end(input);
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -309,6 +316,32 @@ function parallelCli() {
   };
   return { temporary, root, trace, start, waitFor };
 }
+
+test('OAuth handoff requires a matching closed profile and a loopback-bound OpenAI login', async () => {
+  const { temporary, root, start, trace } = parallelCli();
+  try {
+    const { name, id } = createNamedProfile(root, 'owner@example.test');
+    const url = 'https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client' +
+      '&response_type=code&redirect_uri=http://127.0.0.1:1455/auth/callback&state=private-state&code_challenge=example&code_challenge_method=S256';
+    const run = (data: object, busy = false) => start(['profiles', 'authorize'],
+      { IN_USE: JSON.stringify(busy ? [name] : []) }, JSON.stringify({ id, name, url, ...data })).done;
+    for (const bad of [{ id: '0'.repeat(32) }, { name: 'other@example.test' },
+      { url: url.replace('auth.openai.com', 'evil.test') }, { url: url.replace('127.0.0.1', 'evil.test') },
+      { url: url + '&redirect_uri=http://evil.test' }]) {
+      const result = await run(bad);
+      assert.equal(result.status, 1);
+      assert.doesNotMatch(result.stderr + result.stdout, /private-state/);
+    }
+    assert.equal((await run({}, true)).status, 1);
+    const mismatch = await start(['profiles', 'authorize'], { MISMATCH: '1' }, JSON.stringify({ id, name, url })).done;
+    assert.equal(mismatch.status, 1);
+    assert.match(mismatch.stderr, /single matching/);
+    assert.equal(existsSync(trace), false);
+    const result = await run({});
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(readFileSync(trace, 'utf8')).name, name);
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
 
 test('usage deletes a confirmed cancellation only after a safe close and drops stale memberships', async () => {
   const { temporary, root, start } = parallelCli();

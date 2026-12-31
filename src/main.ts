@@ -7,6 +7,7 @@ import { createProfile, listProfiles, profileRoot, type Profile } from './browse
 
 const flags = {
   profile: { type: 'string', metavar: 'NAME', description: 'Use one name from chatgpt-cli profiles.' },
+  json: { type: 'boolean', description: 'Print profile IDs and names as JSON.' },
   'no-open': { type: 'boolean', description: 'Write the dashboard without opening its Edge window.' },
   'dry-run': { type: 'boolean', description: 'Preview the plan without opening browsers or writing files.' },
   seed: { type: 'string', metavar: 'TEXT', description: 'Reproduce a preview with unchanged inputs.' },
@@ -118,11 +119,21 @@ const commands: Record<string, Command> = {
   profiles: {
     description: 'List profile names or check one profile.',
     notes: 'Only marked profiles in the dedicated Edge collection are used.',
-    run(root) {
+    options: { json: flags.json },
+    run(root, { json }) {
       const profiles = listProfiles(root);
+      if (json) return console.log(JSON.stringify(profiles.map(({ id, name }) => ({ id, name }))));
       console.log(profiles.length ? profiles.map(profile => profile.name).join('\n') : noProfiles);
     },
     subcommands: {
+      authorize: {
+        description: 'Open Pi OAuth in one closed Edge profile using its ID, name and authorization URL from JSON stdin.',
+        async run(root) {
+          await assertStandardUser();
+          const { authorizeProfile } = await import('./browser/authorize.ts');
+          await authorizeProfile(root);
+        },
+      },
       check: {
         description: 'Check one profile for sign-in and its personal plan.',
         options: { profile: flags.profile },
